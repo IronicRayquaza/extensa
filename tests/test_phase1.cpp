@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <numeric>
@@ -66,9 +67,14 @@ void test_fp8_quant_gpu() {
 }
 
 void test_real_qwen4_metadata_and_tokenizer() {
-    const std::string model_dir = "/path/to/.local/share/models/qwen4-35b-a3b-nvfp4";
-    if (!std::filesystem::exists(model_dir + "/tiktoken.model")) {
-        std::printf("[SKIP] real Qwen4 model tests (weights not found at %s)\n", model_dir.c_str());
+    std::string model_dir;
+    if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
+    }
+    if (model_dir.empty() || !std::filesystem::exists(model_dir + "/tiktoken.model")) {
+        std::printf("[SKIP] real Qwen4 model tests (set EXTENSA_TEST_MODEL_DIR to enable)\n");
         return;
     }
 
