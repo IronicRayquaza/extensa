@@ -1,0 +1,467 @@
+#include "extensa/models/qwen4_moe/dflash2.hpp"
+
+#include "extensa/core/json.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/ops/gemv.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cfloat>
+#include <cstring>
+#include <vector>
+
+namespace extensa::models::qwen4_moe {
+namespace {
+
+inline float bf16_to_f32_host(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std::string& err) {
+    const auto parsed = json::parse_file(dflash_dir + "/config.json");
+    if (!parsed.ok || !parsed.value.is_object()) {
+        err = "dflash2: failed to parse config.json: " + parsed.error;
+        return false;
+    }
+    const auto& root = parsed.value;
+    auto u32 = [&](const json::Value& obj, std::string_view k, uint32_t def) -> uint32_t {
+        const auto* v = obj.get(k);
+        return v ? static_cast<uint32_t>(v->as_i64(def)) : def;
+    };
+
+    out.num_hidden_layers = u32(root, "num_hidden_layers", 5);
+    out.hidden_size = u32(root, "hidden_size", 2048);
+    out.intermediate_size = u32(root, "intermediate_size", 6144);
+    out.vocab_size = u32(root, "vocab_size", 248320);
+    out.num_attention_heads = u32(root, "num_attention_heads", 16);
+    out.num_key_value_heads = u32(root, "num_key_value_heads", 2);
+    out.head_dim = u32(root, "head_dim", 128);
+    out.sliding_window = u32(root, "sliding_window", 2048);
+    out.is_causal = root.get("is_causal") ? root.get("is_causal")->as_bool(true) : true;
+    if (const auto* v = root.get("rms_norm_eps")) out.rms_norm_eps = static_cast<float>(v->as_f64(1e-6));
+    if (const auto* v = root.get("rope_theta")) out.rope_theta = v->as_f64(1e7);
+
+    const auto* dc = root.get("dflash_config");
+    if (!dc || !dc->is_object()) {
+        err = "dflash2: config.json missing dflash_config";
+        return false;
+    }
+    out.block_size = u32(*dc, "block_size", u32(root, "block_size", 8));
+    out.mask_token_id = static_cast<int32_t>(dc->get("mask_token_id") ? dc->get("mask_token_id")->as_i64(248077) : 248077);
+    out.conv_kernel_size = u32(*dc, "conv_kernel_size", 2);
+    out.conv_group_size = u32(*dc, "conv_group_size", 16);
+    out.selector_rank = u32(*dc, "selector_rank", 256);
+    out.selector_top_k = u32(*dc, "selector_top_k", 16);
+
+    out.target_layer_ids.clear();
+    if (const auto* tl = dc->get("target_layer_ids"); tl && tl->is_array()) {
+        for (const auto& item : tl->as_array()) {
+            out.target_layer_ids.push_back(static_cast<uint32_t>(item.as_i64(0)));
+        }
+    }
+    if (out.target_layer_ids.empty() || out.block_size < 2 || out.block_size > 16 ||
+        out.head_dim != 128 || out.conv_kernel_size != 2 || (out.hidden_size % out.conv_group_size) != 0) {
+        err = "dflash2: unsupported drafter config parameters";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
+                                       const float* cand_lp,
+                                       const float* sel_h,
+                                       const uint16_t* pred_cb,
+                                       const uint16_t* succ_cb,
+                                       int32_t anchor_tok,
+                                       uint32_t n_pos,
+                                       uint32_t top_k,
+                                       uint32_t rank,
+                                       int32_t* out_tokens) {
+    std::vector<float> ph(rank);
+    int32_t prev = anchor_tok;
+    for (uint32_t p = 0; p < n_pos; ++p) {
+        const uint16_t* pred_row = pred_cb + static_cast<size_t>(prev) * rank;
+        const float* h_row = sel_h + static_cast<size_t>(p) * rank;
+        for (uint32_t r = 0; r < rank; ++r) {
+            ph[r] = bf16_to_f32_host(pred_row[r]) * h_row[r];
+        }
+
+        float best_score = -FLT_MAX;
+        int32_t best_id = cand_ids[static_cast<size_t>(p) * top_k];
+        for (uint32_t c = 0; c < top_k; ++c) {
+            const int32_t cid = cand_ids[static_cast<size_t>(p) * top_k + c];
+            const uint16_t* succ_row = succ_cb + static_cast<size_t>(cid) * rank;
+            float dot = 0.0f;
+            for (uint32_t r = 0; r < rank; ++r) {
+                dot += ph[r] * bf16_to_f32_host(succ_row[r]);
+            }
+            const float score = cand_lp[static_cast<size_t>(p) * top_k + c] + dot;
+            if (score > best_score) {
+                best_score = score;
+                best_id = cid;
+            }
+        }
+        out_tokens[p] = best_id;
+        prev = best_id;
+    }
+}
+
+DFlash2Drafter::~DFlash2Drafter() { release(); }
+
+void DFlash2Drafter::release() {
+    if (h_pinned_) {
+        cuda_free_pinned_small(h_pinned_);
+        h_pinned_ = nullptr;
+    }
+    h_emb_ = nullptr;
+    h_cand_ids_ = nullptr;
+    h_cand_lp_ = nullptr;
+    h_sel_h_ = nullptr;
+    runtime_vram_.release();
+    weights_vram_.release();
+    host_pred_cb_.clear();
+    host_succ_cb_.clear();
+    layers_.clear();
+    d_ring_k_.clear();
+    d_ring_v_.clear();
+    loaded_ = false;
+}
+
+bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
+    using Clock = std::chrono::steady_clock;
+    release();
+    const auto t0 = Clock::now();
+
+    if (!load_dflash2_config(dflash_dir, cfg_, err)) return false;
+
+    SafeTensorsArchive ar;
+    if (!ar.open(dflash_dir, err)) return false;
+
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t NT = static_cast<uint32_t>(cfg_.target_layer_ids.size());
+    const uint32_t AQ = cfg_.num_attention_heads * cfg_.head_dim;
+    const uint32_t KV = cfg_.num_key_value_heads * cfg_.head_dim;
+    const uint32_t FF = cfg_.intermediate_size;
+    const uint32_t groups = H / cfg_.conv_group_size;
+    const uint32_t conv_out = 4u * groups;
+
+    // 1. Keep rank-256 selector codebooks in HOST RAM (0 MiB VRAM!).
+    auto load_host_cb = [&](const std::string& name, std::vector<uint16_t>& dst) -> bool {
+        const TensorInfo* t = ar.find(name);
+        if (!t || t->dtype != DType::BF16 ||
+            static_cast<uint64_t>(t->numel()) != static_cast<uint64_t>(cfg_.vocab_size) * cfg_.selector_rank) {
+            err = "dflash2: missing or malformed codebook " + name;
+            return false;
+        }
+        dst.resize(static_cast<size_t>(cfg_.vocab_size) * cfg_.selector_rank);
+        return ar.read_tensor(*t, dst.data(), err);
+    };
+    if (!load_host_cb("candidate_selector.predecessor_codebook", host_pred_cb_)) return false;
+    if (!load_host_cb("candidate_selector.successor_codebook", host_succ_cb_)) return false;
+
+    // 2. Allocate compact FP8 weight VRAM arena (~262 MiB) + small temporary BF16 staging (~42 MiB).
+    const uint64_t fc_bytes = static_cast<uint64_t>(H) * (H * NT);
+    const uint64_t per_layer_fp8 = static_cast<uint64_t>(AQ) * H + 2ull * KV * H + static_cast<uint64_t>(H) * AQ +
+                                   3ull * FF * H + 2ull * conv_out * H;
+    const uint64_t weights_cap = fc_bytes + static_cast<uint64_t>(cfg_.selector_rank) * H +
+                                 cfg_.num_hidden_layers * per_layer_fp8 + (12ull << 20);
+    if (!weights_vram_.init(weights_cap, err)) return false;
+
+    {
+        VramArena staging;
+        const uint64_t max_bf16 = std::max<uint64_t>(fc_bytes * 2u, static_cast<uint64_t>(FF) * H * 2u) + 4096u;
+        if (!staging.init(max_bf16, err)) return false;
+
+        auto load_fp8 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Fp8Matrix& out) -> bool {
+            const TensorInfo* t = ar.find(name);
+            if (!t || t->dtype != DType::BF16 || t->shape.size() != 2 ||
+                static_cast<uint32_t>(t->shape[0]) != rows || static_cast<uint32_t>(t->shape[1]) != cols) {
+                err = "dflash2: missing/mismatch FP8 tensor " + name;
+                return false;
+            }
+            const uint8_t* ptr = ar.tensor_ptr(*t, err);
+            if (!ptr) return false;
+            staging.reset();
+            void* tmp = staging.alloc(t->nbytes, 256);
+            if (!cuda_copy_h2d(tmp, ptr, t->nbytes, err)) return false;
+            out.rows = rows;
+            out.cols = cols;
+            out.data = static_cast<uint8_t*>(weights_vram_.alloc(out.data_bytes(), 256));
+            out.row_scales = static_cast<float*>(weights_vram_.alloc(out.scale_bytes(), 256));
+            return ops::quantize_bf16_to_fp8_rowwise(tmp, out.data, out.row_scales, rows, cols, err);
+        };
+
+        auto load_f32 = [&](const std::string& name, uint64_t expected_elems, float*& out_dev) -> bool {
+            const TensorInfo* t = ar.find(name);
+            if (!t || (t->dtype != DType::BF16 && t->dtype != DType::F32) ||
+                static_cast<uint64_t>(t->numel()) != expected_elems) {
+                err = "dflash2: missing/mismatch F32 tensor " + name;
+                return false;
+            }
+            const uint8_t* ptr = ar.tensor_ptr(*t, err);
+            if (!ptr) return false;
+            std::vector<float> host(static_cast<size_t>(expected_elems));
+            if (t->dtype == DType::BF16) {
+                const auto* src = reinterpret_cast<const uint16_t*>(ptr);
+                for (size_t i = 0; i < host.size(); ++i) host[i] = bf16_to_f32_host(src[i]);
+            } else {
+                std::memcpy(host.data(), ptr, expected_elems * sizeof(float));
+            }
+            out_dev = static_cast<float*>(weights_vram_.alloc(expected_elems * sizeof(float), 256));
+            return cuda_copy_h2d(out_dev, host.data(), expected_elems * sizeof(float), err);
+        };
+
+        if (!load_fp8("fc.weight", H, H * NT, fc_)) return false;
+        if (!load_fp8("candidate_selector.hidden_projection.weight", cfg_.selector_rank, H, sel_h_)) return false;
+        if (!load_f32("hidden_norm.weight", H, hidden_norm_)) return false;
+        if (!load_f32("norm.weight", H, norm_)) return false;
+
+        layers_.resize(cfg_.num_hidden_layers);
+        for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            auto& L = layers_[l];
+            if (!load_fp8(p + "self_attn.q_proj.weight", AQ, H, L.q)) return false;
+            if (!load_fp8(p + "self_attn.k_proj.weight", KV, H, L.k)) return false;
+            if (!load_fp8(p + "self_attn.v_proj.weight", KV, H, L.v)) return false;
+            if (!load_fp8(p + "self_attn.o_proj.weight", H, AQ, L.o)) return false;
+            if (!load_fp8(p + "mlp.gate_proj.weight", FF, H, L.gate)) return false;
+            if (!load_fp8(p + "mlp.up_proj.weight", FF, H, L.up)) return false;
+            if (!load_fp8(p + "mlp.down_proj.weight", H, FF, L.down)) return false;
+            if (!load_fp8(p + "attention_conv.kernel_projection.weight", conv_out, H, L.conv_a)) return false;
+            if (!load_fp8(p + "mlp_conv.kernel_projection.weight", conv_out, H, L.conv_f)) return false;
+            if (!load_f32(p + "input_layernorm.weight", H, L.input_ln)) return false;
+            if (!load_f32(p + "post_attention_layernorm.weight", H, L.post_ln)) return false;
+            if (!load_f32(p + "self_attn.q_norm.weight", cfg_.head_dim, L.q_norm)) return false;
+            if (!load_f32(p + "self_attn.k_norm.weight", cfg_.head_dim, L.k_norm)) return false;
+            if (!load_f32(p + "attention_conv.base_kernel", 4ull * H, L.base_a)) return false;
+            if (!load_f32(p + "mlp_conv.base_kernel", 4ull * H, L.base_f)) return false;
+        }
+        if (!cuda_sync(err)) return false;
+    }  // staging freed!
+    ar.close();
+
+    // 3. Allocate runtime VRAM (sliding-window BF16 KV ring + taps + block activations ≈ 15 MiB)
+    ring_cap_ = cfg_.sliding_window + 64u;
+    const uint64_t ring_plane = static_cast<uint64_t>(ring_cap_) * KV * sizeof(uint16_t);
+    const uint64_t ring_bytes = static_cast<uint64_t>(cfg_.num_hidden_layers) * 2u * align_up(ring_plane, 256);
+    const uint64_t runtime_cap = ring_bytes + (12ull << 20);
+    if (!runtime_vram_.init(runtime_cap, err)) return false;
+
+    d_ring_base_ = runtime_vram_.base();
+    d_ring_k_.resize(cfg_.num_hidden_layers);
+    d_ring_v_.resize(cfg_.num_hidden_layers);
+    for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        d_ring_k_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(ring_plane, 256));
+        d_ring_v_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(ring_plane, 256));
+    }
+    ring_total_bytes_ = runtime_vram_.used();
+
+    auto alloc_f32 = [&](uint64_t n) -> float* {
+        return static_cast<float*>(runtime_vram_.alloc(n * sizeof(float), 256));
+    };
+    const uint32_t B = cfg_.block_size;
+    d_taps_ = alloc_f32(static_cast<uint64_t>(kMaxTapBatch) * NT * H);
+    d_ctx_raw_ = alloc_f32(static_cast<uint64_t>(kMaxTapBatch) * H);
+    d_ctx_ = alloc_f32(static_cast<uint64_t>(kMaxTapBatch) * H);
+    d_kb_ = alloc_f32(static_cast<uint64_t>(kMaxTapBatch) * KV);
+    d_vb_ = alloc_f32(static_cast<uint64_t>(kMaxTapBatch) * KV);
+
+    d_emb_bf16_ = static_cast<uint16_t*>(runtime_vram_.alloc(static_cast<uint64_t>(B) * H * sizeof(uint16_t), 256));
+    d_x_ = alloc_f32(static_cast<uint64_t>(B) * H);
+    d_xn_ = alloc_f32(static_cast<uint64_t>(B) * H);
+    d_bh_ = alloc_f32(static_cast<uint64_t>(B) * H);
+    d_dyn_ = alloc_f32(static_cast<uint64_t>(B) * conv_out);
+    d_q_ = alloc_f32(static_cast<uint64_t>(B) * AQ);
+    d_qo_ = alloc_f32(static_cast<uint64_t>(B) * AQ);
+    d_ao_ = alloc_f32(static_cast<uint64_t>(B) * AQ);
+    d_tmp_ = alloc_f32(static_cast<uint64_t>(B) * H);
+    d_gate_ = alloc_f32(static_cast<uint64_t>(B) * FF);
+    d_up_ = alloc_f32(static_cast<uint64_t>(B) * FF);
+    d_mlp_h_ = alloc_f32(static_cast<uint64_t>(B) * FF);
+    d_sel_h_out_ = alloc_f32(static_cast<uint64_t>(B) * cfg_.selector_rank);
+    d_cand_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(B) * cfg_.selector_top_k * sizeof(int32_t), 256));
+    d_cand_lp_ = alloc_f32(static_cast<uint64_t>(B) * cfg_.selector_top_k);
+    d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, cfg_.selector_top_k));
+
+    if (!cuda_alloc_pinned_small(h_pinned_, 128ull << 10, err)) return false;
+    auto* hb = static_cast<uint8_t*>(h_pinned_);
+    h_emb_ = reinterpret_cast<uint16_t*>(hb);                // 32 KB (8 * 2048 * 2)
+    h_cand_ids_ = reinterpret_cast<int32_t*>(hb + 65536);    // up to 4 KB
+    h_cand_lp_ = reinterpret_cast<float*>(hb + 69632);       // up to 4 KB
+    h_sel_h_ = reinterpret_cast<float*>(hb + 73728);         // 8 KB (8 * 256 * 4)
+
+    if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
+
+    loaded_ = true;
+    load_sec_ = std::chrono::duration<double>(Clock::now() - t0).count();
+    return true;
+}
+
+bool DFlash2Drafter::reset(void* stream, std::string& err) {
+    if (!loaded_) return true;
+    return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
+}
+
+int DFlash2Drafter::tap_slot(uint32_t layer_idx) const {
+    for (size_t i = 0; i < cfg_.target_layer_ids.size(); ++i) {
+        if (cfg_.target_layer_ids[i] == layer_idx) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+bool DFlash2Drafter::record_tap(const float* R_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err) {
+    if (!loaded_ || batch == 0) return true;
+    return dflash2_kernels::tap_mean_4stream(
+        R_dev, d_taps_, batch, static_cast<uint32_t>(cfg_.target_layer_ids.size()), slot, cfg_.hidden_size, stream, err);
+}
+
+bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::string& err) {
+    if (!loaded_ || count == 0) return true;
+    const uint32_t H = cfg_.hidden_size;
+
+    if (!ops::gemv_fp8_batch(fc_, d_taps_, d_ctx_raw_, count, stream, err)) return false;
+    if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, count, H, cfg_.rms_norm_eps, stream, err))
+        return false;
+
+    for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        const auto& L = layers_[l];
+        if (!ops::gemv_fp8_batch(L.k, d_ctx_, d_kb_, count, stream, err)) return false;
+        if (!ops::gemv_fp8_batch(L.v, d_ctx_, d_vb_, count, stream, err)) return false;
+        if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kb_, d_vb_, nullptr, L.k_norm, nullptr,
+                                                 d_ring_k_[l], d_ring_v_[l], count, pos0, ring_cap_,
+                                                 0, cfg_.num_key_value_heads, cfg_.head_dim,
+                                                 cfg_.rms_norm_eps, cfg_.rope_theta, stream, err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DFlash2Drafter::draft(int32_t anchor_tok,
+                           int32_t pos,
+                           const Qwen4Weights& target_w,
+                           float* d_logits_buf,
+                           void* stream,
+                           int32_t* out_draft,
+                           std::string& err) {
+    if (!loaded_) {
+        err = "dflash2: drafter not loaded";
+        return false;
+    }
+    const uint32_t B = cfg_.block_size;
+    const uint32_t D1 = B - 1u;
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t groups = H / cfg_.conv_group_size;
+    const uint32_t conv_out = 4u * groups;
+
+    // 1. Gather BF16 embeddings for [anchor_tok, MASK, MASK, ..., MASK] on host & upload (32 KB)
+    const uint16_t* emb_table = target_w.host_embed_tokens.data();
+    std::memcpy(h_emb_, emb_table + static_cast<size_t>(anchor_tok) * H, H * sizeof(uint16_t));
+    const uint16_t* mask_row = emb_table + static_cast<size_t>(cfg_.mask_token_id) * H;
+    for (uint32_t t = 1; t < B; ++t) {
+        std::memcpy(h_emb_ + static_cast<size_t>(t) * H, mask_row, H * sizeof(uint16_t));
+    }
+    if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(B) * H * sizeof(uint16_t), stream, err))
+        return false;
+    if (!dflash2_kernels::bf16_to_f32(d_emb_bf16_, d_x_, B * H, stream, err)) return false;
+
+    // 2. Run 5 DFlash2 layers (batched B=8 weight-reuse FP8 GEMV — reads each weight ONCE for all 8 tokens!)
+    for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+        const auto& L = layers_[l];
+
+        // Attention sublayer wrapped by pre/post 2-tap grouped dynamic conv
+        if (!dflash2_kernels::rmsnorm_rows(d_x_, L.input_ln, d_xn_, B, H, cfg_.rms_norm_eps, stream, err)) return false;
+        if (!ops::gemv_fp8_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
+        if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err))
+            return false;
+
+        if (!ops::gemv_fp8_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
+        if (!ops::gemv_fp8_batch(L.k, d_bh_, d_kb_, B, stream, err)) return false;
+        if (!ops::gemv_fp8_batch(L.v, d_bh_, d_vb_, B, stream, err)) return false;
+        if (!dflash2_kernels::qk_rope_ring_write(d_q_, d_kb_, d_vb_, L.q_norm, L.k_norm, d_qo_,
+                                                 d_ring_k_[l], d_ring_v_[l], B, pos, ring_cap_,
+                                                 cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                                                 cfg_.rms_norm_eps, cfg_.rope_theta, stream, err)) {
+            return false;
+        }
+        if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
+                                                 B, pos, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
+                                                 cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                                                 stream, err)) {
+            return false;
+        }
+        if (!ops::gemv_fp8_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
+        if (!dflash2_kernels::dyn_conv2(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_a + 2u * H,
+                                        d_bh_, B, H, cfg_.conv_group_size, stream, err)) {
+            return false;
+        }
+        if (!dflash2_kernels::add_inplace(d_x_, d_bh_, B * H, stream, err)) return false;
+
+        // MLP sublayer wrapped by pre/post 2-tap grouped dynamic conv
+        if (!dflash2_kernels::rmsnorm_rows(d_x_, L.post_ln, d_xn_, B, H, cfg_.rms_norm_eps, stream, err)) return false;
+        if (!ops::gemv_fp8_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
+        if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
+            return false;
+        if (!ops::gemv_fp8_batch(L.gate, d_bh_, d_gate_, B, stream, err)) return false;
+        if (!ops::gemv_fp8_batch(L.up, d_bh_, d_up_, B, stream, err)) return false;
+        if (!kernels::swiglu(d_gate_, d_up_, d_mlp_h_, B * cfg_.intermediate_size, stream, err)) return false;
+        if (!ops::gemv_fp8_batch(L.down, d_mlp_h_, d_tmp_, B, stream, err)) return false;
+        if (!dflash2_kernels::dyn_conv2(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_f + 2u * H,
+                                        d_bh_, B, H, cfg_.conv_group_size, stream, err)) {
+            return false;
+        }
+        if (!dflash2_kernels::add_inplace(d_x_, d_bh_, B * H, stream, err)) return false;
+    }
+
+    // 3. Score rows 1..7 through shared target lm_head (reads 485 MiB lm_head ONCE for all 7 rows!)
+    if (!dflash2_kernels::rmsnorm_rows(d_x_ + H, norm_, d_xn_, D1, H, cfg_.rms_norm_eps, stream, err)) return false;
+    if (!ops::gemv_fp8_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
+    if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, cfg_.selector_top_k,
+                                        d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err)) {
+        return false;
+    }
+    if (!ops::gemv_fp8_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+
+    // 4. Async D2H of top-16 candidates + sel_h (~8 KB total!) and CPU bilinear path selection (~20 us!)
+    const uint64_t cand_n = static_cast<uint64_t>(D1) * cfg_.selector_top_k;
+    if (!cuda_copy_d2h_async(h_cand_ids_, d_cand_ids_, cand_n * sizeof(int32_t), stream, err)) return false;
+    if (!cuda_copy_d2h_async(h_cand_lp_, d_cand_lp_, cand_n * sizeof(float), stream, err)) return false;
+    if (!cuda_copy_d2h_async(h_sel_h_, d_sel_h_out_, static_cast<uint64_t>(D1) * cfg_.selector_rank * sizeof(float),
+                             stream, err)) {
+        return false;
+    }
+    if (!cuda_stream_sync(stream, err)) return false;
+
+    dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
+                                      host_pred_cb_.data(), host_succ_cb_.data(),
+                                      anchor_tok, D1, cfg_.selector_top_k, cfg_.selector_rank, out_draft);
+    return true;
+}
+
+bool DFlash2Drafter::save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const {
+    if (!loaded_) {
+        out_bytes.clear();
+        return true;
+    }
+    out_bytes.resize(ring_total_bytes_);
+    if (!cuda_copy_d2h_async(out_bytes.data(), d_ring_base_, ring_total_bytes_, stream, err)) return false;
+    return cuda_stream_sync(stream, err);
+}
+
+bool DFlash2Drafter::restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err) {
+    if (!loaded_) return true;
+    if (bytes.size() != ring_total_bytes_) {
+        err = "dflash2: ring checkpoint size mismatch";
+        return false;
+    }
+    if (!cuda_copy_h2d_async(d_ring_base_, bytes.data(), ring_total_bytes_, stream, err)) return false;
+    return cuda_stream_sync(stream, err);
+}
+
+}  // namespace extensa::models::qwen4_moe

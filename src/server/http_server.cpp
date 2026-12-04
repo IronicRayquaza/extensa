@@ -315,61 +315,98 @@ void handle_chat_completions(int fd,
     std::string finish_reason = "length";
 
     const auto t_dec0 = std::chrono::steady_clock::now();
+    const uint64_t spec_rounds_before = engine.stats().spec_rounds;
+    const uint64_t spec_acc_before = engine.stats().spec_accepted;
     bool client_alive = true;
 
-    for (uint32_t step = 0; step < max_tokens && !g_stop.load(std::memory_order_relaxed); ++step) {
-        int32_t next_tok = -1;
-        if (!engine.sample_next(sp, generated, next_tok, err)) {
-            finish_reason = "error";
-            break;
-        }
-        if (next_tok == Qwen4A3BShape::kEosTokenId || next_tok == Qwen4A3BShape::kEotTokenId) {
-            finish_reason = "stop";
-            break;
-        }
+    auto emit_generated_tok = [&](int32_t next_tok) -> bool {
         generated.push_back(next_tok);
-
-        // Handle explicit </think> and <think> transition tokens
         if (think_end_id >= 0 && next_tok == think_end_id) {
             in_think = false;
-        } else if (think_start_id >= 0 && next_tok == think_start_id) {
+            return true;
+        }
+        if (think_start_id >= 0 && next_tok == think_start_id) {
             in_think = true;
-        } else {
-            utf8_pending += tok.decode_token(next_tok);
-            const std::string ready = drain_valid_utf8(utf8_pending);
-            if (!ready.empty()) {
-                if (in_think) full_reasoning += ready;
-                else full_content += ready;
+            return true;
+        }
+        utf8_pending += tok.decode_token(next_tok);
+        const std::string ready = drain_valid_utf8(utf8_pending);
+        if (!ready.empty()) {
+            if (in_think) full_reasoning += ready;
+            else full_content += ready;
 
-                if (stream) {
-                    const char* field = in_think ? "reasoning_content" : "content";
-                    const std::string chunk =
-                        "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-                        "\",\"choices\":[{\"index\":0,\"delta\":{\"" + std::string(field) + "\":\"" +
-                        json_escape(ready) + "\"},\"finish_reason\":null}]}";
-                    if (!send_sse_chunk(fd, chunk)) {
-                        client_alive = false;
-                        break;
-                    }
+            if (stream) {
+                const char* field = in_think ? "reasoning_content" : "content";
+                const std::string chunk =
+                    "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                    std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                    "\",\"choices\":[{\"index\":0,\"delta\":{\"" + std::string(field) + "\":\"" +
+                    json_escape(ready) + "\"},\"finish_reason\":null}]}";
+                if (!send_sse_chunk(fd, chunk)) {
+                    client_alive = false;
+                    return false;
                 }
             }
         }
+        return true;
+    };
 
-        if (step + 1 < max_tokens) {
-            if (!engine.forward_token(next_tok, /*compute_logits=*/true, err)) {
-                finish_reason = "error";
-                break;
+    if (max_tokens > 0 && !g_stop.load(std::memory_order_relaxed)) {
+        int32_t cur_tok = -1;
+        if (!engine.sample_next(sp, generated, cur_tok, err)) {
+            finish_reason = "error";
+        } else if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
+            finish_reason = "stop";
+        } else if (emit_generated_tok(cur_tok)) {
+            std::vector<int32_t> step_toks;
+            while (generated.size() < max_tokens && !g_stop.load(std::memory_order_relaxed) && client_alive) {
+                if (engine.has_drafter()) {
+                    const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
+                    if (!engine.speculative_step(cur_tok, rem, sp, generated, step_toks, err)) {
+                        finish_reason = "error";
+                        break;
+                    }
+                    bool hit_eos = false;
+                    for (int32_t t : step_toks) {
+                        if (t == Qwen4A3BShape::kEosTokenId || t == Qwen4A3BShape::kEotTokenId) {
+                            finish_reason = "stop";
+                            hit_eos = true;
+                            break;
+                        }
+                        if (!emit_generated_tok(t)) break;
+                        cur_tok = t;
+                        if (generated.size() >= max_tokens) break;
+                    }
+                    if (hit_eos) break;
+                } else {
+                    if (!engine.forward_token(cur_tok, /*compute_logits=*/true, err)) {
+                        finish_reason = "error";
+                        break;
+                    }
+                    if (!engine.sample_next(sp, generated, cur_tok, err)) {
+                        finish_reason = "error";
+                        break;
+                    }
+                    if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
+                        finish_reason = "stop";
+                        break;
+                    }
+                    if (!emit_generated_tok(cur_tok)) break;
+                }
             }
         }
     }
 
     const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+    const uint64_t sr = engine.stats().spec_rounds - spec_rounds_before;
+    const uint64_t sa = engine.stats().spec_accepted - spec_acc_before;
     std::fprintf(stderr,
-                 "[extensa-srv] req=%s prompt=%zu/%uc (%.1f tok/s) gen=%zu (%.2f tok/s) finish=%s\n",
+                 "[extensa-srv] req=%s prompt=%zu/%uc (%.1f tok/s) gen=%zu (%.2f tok/s%s) finish=%s\n",
                  req_id.c_str(), prompt_ids.size(), cached_tokens,
                  new_pf_tokens / std::max(pf_sec, 1e-6),
-                 generated.size(), generated.size() / std::max(dec_sec, 1e-6), finish_reason.c_str());
+                 generated.size(), generated.size() / std::max(dec_sec, 1e-6),
+                 sr > 0 ? (", dflash2=" + std::to_string(1.0 + static_cast<double>(sa) / sr).substr(0, 4) + "/r").c_str() : "",
+                 finish_reason.c_str());
 
     if (stream) {
         if (client_alive) {

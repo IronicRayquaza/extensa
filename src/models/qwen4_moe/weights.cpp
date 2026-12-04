@@ -118,7 +118,8 @@ bool Qwen4Weights::load(const std::string& model_dir,
                         const DeviceInfo& dev,
                         uint32_t ctx_tokens,
                         bool direct_io_ple,
-                        std::string& err) {
+                        std::string& err,
+                        uint64_t extra_vram_reserve_bytes) {
     using S = Qwen4A3BShape;
     using Clock = std::chrono::steady_clock;
 
@@ -367,7 +368,8 @@ bool Qwen4Weights::load(const std::string& model_dir,
     uint64_t free_now = 0, total_now = 0;
     if (!query_vram_usage(free_now, total_now, err)) return false;
     const uint64_t runtime_reserve = plan.gdn_state_vram_bytes + plan.qsa_kv_vram_bytes +
-                                     plan.workspace_vram_bytes + plan.headroom_vram_bytes;
+                                     plan.workspace_vram_bytes + plan.headroom_vram_bytes +
+                                     extra_vram_reserve_bytes;
     if (free_now > runtime_reserve + S::kExpertSlotBytes) {
         const uint64_t cache_pool = free_now - runtime_reserve;
         expert_cache_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, S::kTotalExperts));

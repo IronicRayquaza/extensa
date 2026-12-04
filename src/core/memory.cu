@@ -168,6 +168,12 @@ bool cuda_copy_d2h_async(void* dst_host, const void* src_dev, uint64_t bytes, vo
                       "cudaMemcpyAsync(D2H)", err);
 }
 
+bool cuda_copy_d2d_async(void* dst_dev, const void* src_dev, uint64_t bytes, void* stream, std::string& err) {
+    return check_cuda(cudaMemcpyAsync(dst_dev, src_dev, bytes, cudaMemcpyDeviceToDevice,
+                                      static_cast<cudaStream_t>(stream)),
+                      "cudaMemcpyAsync(D2D)", err);
+}
+
 bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err) {
     return check_cuda(cudaMemset(dst_dev, 0, bytes), "cudaMemset", err);
 }

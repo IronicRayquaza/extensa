@@ -1,0 +1,271 @@
+#pragma once
+
+#include "extensa/core/memory.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace extensa::models::qwen4_moe {
+
+struct DFlash2Config {
+    uint32_t num_hidden_layers{5};
+    uint32_t hidden_size{2048};
+    uint32_t intermediate_size{6144};
+    uint32_t vocab_size{248320};
+    uint32_t num_attention_heads{16};
+    uint32_t num_key_value_heads{2};
+    uint32_t head_dim{128};
+    uint32_t sliding_window{2048};
+    bool is_causal{true};
+    float rms_norm_eps{1e-6f};
+    double rope_theta{1e7};
+
+    uint32_t block_size{8};
+    int32_t mask_token_id{248077};
+    uint32_t conv_kernel_size{2};
+    uint32_t conv_group_size{16};
+    uint32_t selector_rank{256};
+    uint32_t selector_top_k{16};
+    std::vector<uint32_t> target_layer_ids;
+};
+
+struct DFlash2LayerWeights {
+    ops::Fp8Matrix q;
+    ops::Fp8Matrix k;
+    ops::Fp8Matrix v;
+    ops::Fp8Matrix o;
+    ops::Fp8Matrix gate;
+    ops::Fp8Matrix up;
+    ops::Fp8Matrix down;
+    ops::Fp8Matrix conv_a;   // [4 * groups, hidden]
+    ops::Fp8Matrix conv_f;   // [4 * groups, hidden]
+    float* input_ln{nullptr};
+    float* post_ln{nullptr};
+    float* q_norm{nullptr};
+    float* k_norm{nullptr};
+    float* base_a{nullptr};  // [4, hidden]
+    float* base_f{nullptr};  // [4, hidden]
+};
+
+// DFlash2 block-diffusion speculative drafter (RadixArk/Qwen4-35B-A3B-Dflash2).
+// Optimized for 8 GB VRAM:
+//   - Linear projections quantized to FP8-E4M3 (~258 MiB VRAM)
+//   - 5-layer sliding-window BF16 KV ring (~10.3 MiB VRAM)
+//   - Rank-256 selector codebooks kept in host RAM (0 MiB VRAM; reads ~60 KB/round in ~20 us!)
+class DFlash2Drafter {
+public:
+    DFlash2Drafter() = default;
+    ~DFlash2Drafter();
+
+    DFlash2Drafter(const DFlash2Drafter&) = delete;
+    DFlash2Drafter& operator=(const DFlash2Drafter&) = delete;
+
+    // Load config.json + model.safetensors from `dflash_dir`.
+    bool load(const std::string& dflash_dir, std::string& err);
+    void release();
+
+    // Reset sliding-window KV ring (zeroes ring buffer).
+    bool reset(void* stream, std::string& err);
+
+    // Return tap slot [0..num_targets-1] if target layer `layer_idx` is tapped, else -1.
+    int tap_slot(uint32_t layer_idx) const;
+
+    // Record target taps from HC streams R_dev [batch, 4, hidden] into internal d_taps_ at `slot`.
+    bool record_tap(const float* R_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err);
+
+    // Commit `count` recorded tap rows [0..count-1] at sequence positions [pos0 .. pos0+count-1] into KV ring.
+    bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err);
+
+    // Run 8-token parallel draft starting from `anchor_tok` at position `pos`,
+    // writing `block_size - 1` (7) speculative draft token IDs to `out_draft`.
+    // Uses target model's `host_embed_tokens` and `lm_head` + shared `d_logits_buf` (size >= (block_size-1)*vocab).
+    bool draft(int32_t anchor_tok,
+               int32_t pos,
+               const Qwen4Weights& target_w,
+               float* d_logits_buf,
+               void* stream,
+               int32_t* out_draft,
+               std::string& err);
+
+    // Save/restore the compact ~10.3 MiB KV ring for server prefix-caching checkpoints.
+    bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;
+    bool restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err);
+
+    const DFlash2Config& config() const { return cfg_; }
+    bool is_loaded() const { return loaded_; }
+    uint32_t block_size() const { return cfg_.block_size; }
+    uint32_t num_draft_tokens() const { return cfg_.block_size > 0 ? cfg_.block_size - 1u : 0u; }
+    uint64_t vram_bytes() const { return weights_vram_.used() + runtime_vram_.used(); }
+    double load_sec() const { return load_sec_; }
+
+    static constexpr uint32_t kMaxTapBatch = 32;
+
+private:
+    DFlash2Config cfg_{};
+    bool loaded_{false};
+    double load_sec_{0.0};
+    uint32_t ring_cap_{2112};
+
+    VramArena weights_vram_;
+    VramArena runtime_vram_;
+
+    ops::Fp8Matrix fc_;
+    ops::Fp8Matrix sel_h_;
+    float* hidden_norm_{nullptr};
+    float* norm_{nullptr};
+    std::vector<DFlash2LayerWeights> layers_;
+
+    // Selector codebooks kept in host RAM (0 MiB VRAM!)
+    std::vector<uint16_t> host_pred_cb_;  // BF16 [vocab, rank]
+    std::vector<uint16_t> host_succ_cb_;  // BF16 [vocab, rank]
+
+    // Contiguous BF16 sliding-window KV ring (zeroed/checkpointed as one slab)
+    uint8_t* d_ring_base_{nullptr};
+    uint64_t ring_total_bytes_{0};
+    std::vector<uint16_t*> d_ring_k_;
+    std::vector<uint16_t*> d_ring_v_;
+
+    // Device scratch buffers
+    float* d_taps_{nullptr};      // [kMaxTapBatch, num_targets * hidden]
+    float* d_ctx_raw_{nullptr};   // [kMaxTapBatch, hidden]
+    float* d_ctx_{nullptr};       // [kMaxTapBatch, hidden]
+    float* d_kb_{nullptr};        // [kMaxTapBatch, kv_dim]
+    float* d_vb_{nullptr};        // [kMaxTapBatch, kv_dim]
+
+    uint16_t* d_emb_bf16_{nullptr};  // [block, hidden]
+    float* d_x_{nullptr};            // [block, hidden]
+    float* d_xn_{nullptr};           // [block, hidden]
+    float* d_bh_{nullptr};           // [block, hidden]
+    float* d_dyn_{nullptr};          // [block, 4 * groups]
+    float* d_q_{nullptr};            // [block, q_dim]
+    float* d_qo_{nullptr};           // [block, q_dim]
+    float* d_ao_{nullptr};           // [block, q_dim]
+    float* d_tmp_{nullptr};          // [block, hidden]
+    float* d_gate_{nullptr};         // [block, ff]
+    float* d_up_{nullptr};           // [block, ff]
+    float* d_mlp_h_{nullptr};        // [block, ff]
+    float* d_sel_h_out_{nullptr};    // [block, rank]
+    int32_t* d_cand_ids_{nullptr};   // [block, top_k]
+    float* d_cand_lp_{nullptr};      // [block, top_k]
+    float* d_topk_scratch_{nullptr}; // 2-stage shared-memory topk_logprobs scratch (~160 KB)
+
+    // Small pinned host staging for async D2H/H2D
+    void* h_pinned_{nullptr};
+    uint16_t* h_emb_{nullptr};
+    int32_t* h_cand_ids_{nullptr};
+    float* h_cand_lp_{nullptr};
+    float* h_sel_h_{nullptr};
+};
+
+// CUDA kernels used by DFlash2Drafter (also exported for unit testing).
+namespace dflash2_kernels {
+
+// Mean of 4 HC streams: taps[b, slot * H + d] = 0.25f * sum_{c=0..3} R[b, c, d].
+bool tap_mean_4stream(const float* R_dev,
+                      float* taps_dev,
+                      uint32_t batch,
+                      uint32_t num_slots,
+                      uint32_t slot,
+                      uint32_t hidden,
+                      void* stream,
+                      std::string& err);
+
+// Convert BF16 [count] -> FP32 [count].
+bool bf16_to_f32(const uint16_t* in_bf16, float* out_f32, uint32_t count, void* stream, std::string& err);
+
+// Standard RMSNorm (NO +1.0f): out[r, d] = x[r, d] * rsqrt(mean(x[r]^2) + eps) * weight[d].
+bool rmsnorm_rows(const float* x_dev,
+                  const float* w_dev,
+                  float* out_dev,
+                  uint32_t rows,
+                  uint32_t cols,
+                  float eps,
+                  void* stream,
+                  std::string& err);
+
+// In-place residual add: dst[i] += src[i].
+bool add_inplace(float* dst_dev, const float* src_dev, uint32_t count, void* stream, std::string& err);
+
+// DFlash2 two-tap grouped dynamic convolution along a block's rows:
+//   out[t, c] = (base[0, c] + dyn[t, c / group]) * x[t, c]
+//             + (t > 0 ? (base[1, c] + dyn[t, groups + c / group]) * x[t - 1, c] : 0)
+bool dyn_conv2(const float* x_dev,
+               const float* dyn_dev,
+               uint32_t ld_dyn,
+               const float* base_dev,
+               float* out_dev,
+               uint32_t T,
+               uint32_t H,
+               uint32_t group,
+               void* stream,
+               std::string& err);
+
+// Q/K RMSNorm (NO +1) + full head_dim NeoX half-split RoPE + write K & V (BF16) into circular ring at (pos0+t) % cap.
+// If q_in == nullptr (commit mode), only K and V are processed and written to the ring.
+bool qk_rope_ring_write(const float* q_in,
+                        const float* k_in,
+                        const float* v_in,
+                        const float* q_norm,
+                        const float* k_norm,
+                        float* q_out,
+                        uint16_t* ring_k,
+                        uint16_t* ring_v,
+                        uint32_t T,
+                        int32_t pos0,
+                        uint32_t ring_cap,
+                        uint32_t n_q,
+                        uint32_t n_kv,
+                        uint32_t head_dim,
+                        float eps,
+                        double rope_theta,
+                        void* stream,
+                        std::string& err);
+
+// Sliding-window GQA over BF16 circular KV ring (4-warp parallel Split-KV, zero barriers inside KV loop).
+bool sliding_window_gqa(const float* q_dev,
+                        const uint16_t* ring_k,
+                        const uint16_t* ring_v,
+                        float* out_dev,
+                        uint32_t T,
+                        int32_t pos0,
+                        uint32_t window,
+                        uint32_t ring_cap,
+                        bool causal,
+                        uint32_t n_q,
+                        uint32_t n_kv,
+                        uint32_t head_dim,
+                        void* stream,
+                        std::string& err);
+
+// Exact 2-stage shared-memory log-softmax + top-K (id, log_prob) selection across vocab logits.
+// Scratch size required: topk_logprobs_scratch_floats(rows, vocab, top_k) floats.
+uint64_t topk_logprobs_scratch_floats(uint32_t rows, uint32_t vocab, uint32_t top_k);
+
+bool topk_logprobs(const float* logits_dev,
+                   uint32_t rows,
+                   uint32_t vocab,
+                   uint32_t top_k,
+                   float* scratch_dev,
+                   int32_t* out_ids_dev,
+                   float* out_lp_dev,
+                   void* stream,
+                   std::string& err);
+
+}  // namespace dflash2_kernels
+
+// CPU rank-256 bilinear candidate path selector (reads ~60 KB from host codebooks in ~20 us).
+void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
+                                       const float* cand_lp,
+                                       const float* sel_h,
+                                       const uint16_t* pred_cb,
+                                       const uint16_t* succ_cb,
+                                       int32_t anchor_tok,
+                                       uint32_t n_pos,
+                                       uint32_t top_k,
+                                       uint32_t rank,
+                                       int32_t* out_tokens);
+
+}  // namespace extensa::models::qwen4_moe

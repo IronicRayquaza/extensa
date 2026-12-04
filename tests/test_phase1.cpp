@@ -4,6 +4,7 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
@@ -23,6 +24,12 @@
 #include <vector>
 
 namespace {
+
+inline uint16_t f32_to_bf16(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return static_cast<uint16_t>(bits >> 16);
+}
 
 void test_json() {
     const auto r = extensa::json::parse(
@@ -446,13 +453,206 @@ void test_phase2_kernels_parity() {
     }
 }
 
+void test_phase4_dflash2_kernels() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    std::string err;
+    VramArena vram;
+    EXTENSA_ASSERT_MSG(vram.init(32ull << 20, err), err.c_str());
+
+    // 1. Test batched weight-reuse FP8 GEMV (B=7) against single-row gemv_fp8
+    {
+        constexpr uint32_t R = 1024, C = 256, B = 7;
+        std::vector<uint16_t> h_w_bf16(R * C);
+        std::vector<float> h_x(B * C);
+        for (size_t i = 0; i < h_w_bf16.size(); ++i) {
+            const float v = std::sin(static_cast<float>(i) * 0.013f) * 0.7f;
+            h_w_bf16[i] = f32_to_bf16(v);
+        }
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = std::cos(static_cast<float>(i) * 0.029f) * 0.5f;
+        }
+        auto* d_w_bf16 = static_cast<uint16_t*>(vram.alloc(h_w_bf16.size() * 2, 256));
+        ops::Fp8Matrix w{static_cast<uint8_t*>(vram.alloc(R * C, 256)),
+                         static_cast<float*>(vram.alloc(R * 4, 256)), R, C};
+        auto* d_x = static_cast<float*>(vram.alloc(h_x.size() * 4, 256));
+        auto* d_y_batch = static_cast<float*>(vram.alloc(B * R * 4, 256));
+        auto* d_y_ref = static_cast<float*>(vram.alloc(B * R * 4, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w_bf16, h_w_bf16.data(), h_w_bf16.size() * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_w_bf16, w.data, w.row_scales, R, C, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(w, d_x, d_y_batch, B, nullptr, err), err.c_str());
+        for (uint32_t b = 0; b < B; ++b) {
+            EXTENSA_ASSERT_MSG(ops::gemv_fp8(w, d_x + b * C, d_y_ref + b * R, nullptr, err), err.c_str());
+        }
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> h_yb(B * R), h_yr(B * R);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_yb.data(), d_y_batch, B * R * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_yr.data(), d_y_ref, B * R * 4, err), err.c_str());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < h_yb.size(); ++i) max_diff = std::max(max_diff, std::fabs(h_yb[i] - h_yr[i]));
+        EXTENSA_ASSERT(max_diff < 0.08f);
+        std::printf("[PASS] gemv_fp8_batch TC (B=%u, max_diff=%.2e)\n", B, max_diff);
+    }
+
+    // 2. Test DFlash2 dyn_conv2 against exact CPU formula
+    {
+        constexpr uint32_t T = 8, H = 256, G = 16, GROUPS = H / G, LD = 4 * GROUPS;
+        std::vector<float> h_x(T * H), h_dyn(T * LD), h_base(2 * H), h_out(T * H);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.1f);
+        for (size_t i = 0; i < h_dyn.size(); ++i) h_dyn[i] = std::cos(static_cast<float>(i) * 0.07f) * 0.25f;
+        for (size_t i = 0; i < h_base.size(); ++i) h_base[i] = 0.5f + 0.1f * std::sin(static_cast<float>(i));
+
+        auto* d_x = static_cast<float*>(vram.alloc(h_x.size() * 4, 256));
+        auto* d_dyn = static_cast<float*>(vram.alloc(h_dyn.size() * 4, 256));
+        auto* d_base = static_cast<float*>(vram.alloc(h_base.size() * 4, 256));
+        auto* d_out = static_cast<float*>(vram.alloc(h_out.size() * 4, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_dyn, h_dyn.data(), h_dyn.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_base, h_base.data(), h_base.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(dflash2_kernels::dyn_conv2(d_x, d_dyn, LD, d_base, d_out, T, H, G, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_out.data(), d_out, h_out.size() * 4, err), err.c_str());
+
+        float max_diff = 0.0f;
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t c = 0; c < H; ++c) {
+                const uint32_t g = c / G;
+                float ref = (h_base[c] + h_dyn[t * LD + g]) * h_x[t * H + c];
+                if (t > 0) ref += (h_base[H + c] + h_dyn[t * LD + GROUPS + g]) * h_x[(t - 1) * H + c];
+                max_diff = std::max(max_diff, std::fabs(h_out[t * H + c] - ref));
+            }
+        }
+        EXTENSA_ASSERT(max_diff < 1e-5f);
+        std::printf("[PASS] dflash2_dyn_conv2 (max_diff=%.2e)\n", max_diff);
+    }
+
+    // 3. Test DFlash2 topk_logprobs + CPU bilinear candidate path selector
+    {
+        constexpr uint32_t ROWS = 2, V = 4096, K = 16, RANK = 32;
+        std::vector<float> h_logits(ROWS * V, -5.0f);
+        h_logits[0 * V + 100] = 3.0f;
+        h_logits[0 * V + 200] = 2.5f;
+        h_logits[1 * V + 300] = 4.0f;
+        h_logits[1 * V + 400] = 3.8f;
+
+        auto* d_logits = static_cast<float*>(vram.alloc(h_logits.size() * 4, 256));
+        auto* d_scratch = static_cast<float*>(vram.alloc(dflash2_kernels::topk_logprobs_scratch_floats(ROWS, V, K) * 4, 256));
+        auto* d_ids = static_cast<int32_t*>(vram.alloc(ROWS * K * 4, 256));
+        auto* d_lp = static_cast<float*>(vram.alloc(ROWS * K * 4, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_logits, h_logits.data(), h_logits.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(dflash2_kernels::topk_logprobs(d_logits, ROWS, V, K, d_scratch, d_ids, d_lp, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<int32_t> ids(ROWS * K);
+        std::vector<float> lp(ROWS * K);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(ids.data(), d_ids, ids.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(lp.data(), d_lp, lp.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT(ids[0] == 100 && ids[1] == 200);
+        EXTENSA_ASSERT(ids[K + 0] == 300 && ids[K + 1] == 400);
+
+        // Verify bilinear path selector flips row 0 pick from 100 -> 200 when pred[anchor]*h*succ[200] > 1.0
+        std::vector<uint16_t> pred(V * RANK, f32_to_bf16(0.0f));
+        std::vector<uint16_t> succ(V * RANK, f32_to_bf16(0.0f));
+        std::vector<float> sel_h(ROWS * RANK, 0.0f);
+        const int32_t anchor = 7;
+        pred[anchor * RANK + 0] = f32_to_bf16(1.0f);
+        sel_h[0 * RANK + 0] = 2.0f;
+        succ[200 * RANK + 0] = f32_to_bf16(1.0f);  // bonus +2.0 -> beats 100!
+        pred[200 * RANK + 1] = f32_to_bf16(1.0f);
+        sel_h[1 * RANK + 1] = 2.0f;
+        succ[400 * RANK + 1] = f32_to_bf16(1.0f);  // bonus +2.0 -> beats 300!
+
+        int32_t out_path[ROWS]{};
+        dflash2_select_candidate_path_cpu(ids.data(), lp.data(), sel_h.data(),
+                                          pred.data(), succ.data(), anchor, ROWS, K, RANK, out_path);
+        EXTENSA_ASSERT(out_path[0] == 200 && out_path[1] == 400);
+        std::printf("[PASS] dflash2_topk_logprobs + candidate_path_cpu\n");
+    }
+
+    // 4. Test nvfp4_experts_batch_grouped TC against exact nvfp4_experts_topk reference!
+    {
+        constexpr uint32_t H = 256, INTER = 128, B = 6;
+        constexpr uint64_t g_data_off = 0;
+        constexpr uint64_t g_scale_off = static_cast<uint64_t>(INTER) * (H / 2);
+        constexpr uint64_t u_data_off = g_scale_off + static_cast<uint64_t>(INTER) * (H / 16);
+        constexpr uint64_t u_scale_off = u_data_off + static_cast<uint64_t>(INTER) * (H / 2);
+        constexpr uint64_t d_data_off = u_scale_off + static_cast<uint64_t>(INTER) * (H / 16);
+        constexpr uint64_t d_scale_off = d_data_off + static_cast<uint64_t>(H) * (INTER / 2);
+        constexpr uint64_t meta_off = align_up(d_scale_off + static_cast<uint64_t>(H) * (INTER / 16), 256);
+        constexpr uint64_t slot_bytes = meta_off + sizeof(ExpertMeta);
+
+        std::vector<uint8_t> h_slot(slot_bytes, 0);
+        for (uint64_t i = 0; i < meta_off; ++i) {
+            h_slot[i] = static_cast<uint8_t>((i * 37u + 11u) & 0x77u);
+        }
+        // Valid FP8 scales (0x38 = 1.0f, 0x34 = 0.75f)
+        for (uint64_t i = g_scale_off; i < u_data_off; ++i) h_slot[i] = 0x38u;
+        for (uint64_t i = u_scale_off; i < d_data_off; ++i) h_slot[i] = 0x34u;
+        for (uint64_t i = d_scale_off; i < meta_off; ++i) h_slot[i] = 0x38u;
+        ExpertMeta meta{1.0f, 0.25f, 1.0f, 0.25f, 1.0f, 0.25f, {}};
+        std::memcpy(h_slot.data() + meta_off, &meta, sizeof(meta));
+
+        std::vector<float> h_x(B * H);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.031f) * 0.6f;
+
+        auto* d_slot = static_cast<uint8_t*>(vram.alloc(slot_bytes, 256));
+        auto* d_x = static_cast<float*>(vram.alloc(B * H * 4, 256));
+        auto* d_inter = static_cast<float*>(vram.alloc(B * INTER * 4, 256));
+        auto* d_out_grp = static_cast<float*>(vram.alloc(B * H * 4, 256));
+        auto* d_out_ref = static_cast<float*>(vram.alloc(B * H * 4, 256));
+        auto* d_uslots = static_cast<const uint8_t**>(vram.alloc(64, 256));
+        auto* d_uoff = static_cast<uint32_t*>(vram.alloc(64, 256));
+        auto* d_ucnt = static_cast<uint32_t*>(vram.alloc(64, 256));
+        auto* d_ptok = static_cast<uint32_t*>(vram.alloc(64, 256));
+        auto* d_pw = static_cast<float*>(vram.alloc(64, 256));
+
+        const uint8_t* h_uslots[1] = {d_slot};
+        uint32_t h_uoff[1] = {0}, h_ucnt[1] = {B};
+        uint32_t h_ptok[B] = {0, 1, 2, 3, 4, 5};
+        float h_pw[B] = {0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_slot, h_slot.data(), slot_bytes, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uslots, h_uslots, sizeof(h_uslots), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uoff, h_uoff, sizeof(h_uoff), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ucnt, h_ucnt, sizeof(h_ucnt), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptok, h_ptok, sizeof(h_ptok), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw, h_pw, sizeof(h_pw), err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+            d_uslots, d_uoff, d_ucnt, 1, d_ptok, d_pw, d_x, d_inter, d_out_grp, B, H, INTER,
+            g_data_off, g_scale_off, u_data_off, u_scale_off, d_data_off, d_scale_off, meta_off, nullptr, err), err.c_str());
+
+        for (uint32_t b = 0; b < B; ++b) {
+            EXTENSA_ASSERT_MSG(ops::nvfp4_experts_topk(
+                d_uslots, d_pw + b, d_x + b * H, d_inter, d_out_ref + b * H, 1, H, INTER,
+                g_data_off, g_scale_off, u_data_off, u_scale_off, d_data_off, d_scale_off, meta_off, nullptr, err), err.c_str());
+        }
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_og(B * H), h_or(B * H);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_og.data(), d_out_grp, B * H * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_or.data(), d_out_ref, B * H * 4, err), err.c_str());
+        float max_diff = 0.0f, max_ref = 1e-6f;
+        for (size_t i = 0; i < h_og.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(h_og[i] - h_or[i]));
+            max_ref = std::max(max_ref, std::fabs(h_or[i]));
+        }
+        std::printf("[PASS] nvfp4_experts_batch_grouped TC (B=%u, max_diff=%.2e, rel=%.4f)\n", B, max_diff, max_diff / max_ref);
+        EXTENSA_ASSERT(max_diff / max_ref < 0.03f);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_json();
     test_fp8_quant_gpu();
     test_phase2_kernels_parity();
+    test_phase4_dflash2_kernels();
     test_real_qwen4_metadata_and_tokenizer();
-    std::printf("ALL PHASE 1 & 2 UNIT TESTS PASSED!\n");
+    std::printf("ALL EXTENSA UNIT TESTS PASSED!\n");
     return 0;
 }

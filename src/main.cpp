@@ -1,6 +1,7 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/server/http_server.hpp"
@@ -17,15 +18,15 @@ namespace {
 
 void print_usage() {
     std::printf(
-        "Extensa — Modular 8 GB Blackwell Inference Engine (Phase 2)\n"
+        "Extensa — Modular 8 GB Blackwell Inference Engine (Phase 4: DFlash2)\n"
         "Usage:\n"
         "  extensa inspect   <model_dir> [--ctx N]\n"
         "  extensa tokenize  <model_dir> --prompt TEXT [--effort xhigh|high|low|off]\n"
         "  extensa load-test <model_dir> [--ctx N] [--buffered-ple]\n"
-        "  extensa generate  <model_dir> --prompt TEXT [--max-tokens N] [--temp F]\n"
-        "                    [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw]\n"
-        "  extensa serve     <model_dir> [--host 127.0.0.1] [--port 8087] [--ctx N]\n"
-        "                    [--effort low|high|xhigh|off] [--buffered-ple]\n");
+        "  extensa generate  <model_dir> --prompt TEXT [--dflash <dflash_dir>] [--spec-window N] [--max-tokens N]\n"
+        "                    [--temp F] [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw] [--profile]\n"
+        "  extensa serve     <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
+        "                    [--ctx N] [--effort low|high|xhigh|off] [--buffered-ple]\n");
 }
 
 int cmd_inspect(const std::string& model_dir, uint32_t ctx_tokens) {
@@ -172,6 +173,8 @@ int cmd_load_test(const std::string& model_dir, uint32_t ctx_tokens, bool direct
 }
 
 int cmd_generate(const std::string& model_dir,
+                 const std::string& dflash_dir,
+                 uint32_t spec_window,
                  const std::string& prompt,
                  const std::string& effort,
                  uint32_t ctx_tokens,
@@ -210,22 +213,37 @@ int cmd_generate(const std::string& model_dir,
         return 1;
     }
 
+    DFlash2Drafter drafter;
+    if (!dflash_dir.empty()) {
+        std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
+        if (!drafter.load(dflash_dir, err)) {
+            std::fprintf(stderr, "dflash2 load error: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (block=%u, layers=%u, loaded in %.2fs)\n",
+                     static_cast<double>(drafter.vram_bytes()) / (1024.0 * 1024.0),
+                     drafter.block_size(), drafter.config().num_hidden_layers, drafter.load_sec());
+    }
+
     std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
                  model_dir.c_str(), ctx_tokens, prompt_ids.size());
     Qwen4Weights w;
-    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
+    const uint64_t extra_vram = drafter.is_loaded() ? Qwen4Engine::kDFlashVerifyReserveBytes : 0ull;
+    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, extra_vram)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err)) {
+    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
-    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
-                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts);
+    eng.set_spec_window(spec_window);
+    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots%s\n",
+                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts,
+                 eng.has_drafter() ? " [DFlash2 ON]" : "");
 
-    // Batched prefill prompt tokens (cuBLAS Tensor Cores)
+    // Batched prefill prompt tokens (cuBLAS Tensor Cores + DFlash2 tap commit)
     eng.reset_stats();
     const auto t_pf0 = std::chrono::steady_clock::now();
     if (!eng.forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err)) {
@@ -239,7 +257,7 @@ int cmd_generate(const std::string& model_dir,
                  100.0 * pf_stats.expert_cache_hits /
                      std::max<uint64_t>(1, pf_stats.expert_cache_hits + pf_stats.expert_cache_misses));
 
-    // Decode loop
+    // Decode loop (standard or lossless DFlash2 speculative decoding)
     eng.reset_stats();
     eng.set_profile(profile);
     SamplingParams sp;
@@ -247,25 +265,55 @@ int cmd_generate(const std::string& model_dir,
     std::vector<int32_t> generated;
     generated.reserve(max_tokens);
 
+    auto emit_tok = [&](int32_t tid) {
+        generated.push_back(tid);
+        const std::string piece = tok.decode_token(tid);
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
+        std::fflush(stdout);
+    };
+
     const auto t_dec0 = std::chrono::steady_clock::now();
-    for (uint32_t step = 0; step < max_tokens; ++step) {
-        int32_t next_tok = -1;
-        if (!eng.sample_next(sp, generated, next_tok, err)) {
+    if (max_tokens > 0) {
+        int32_t cur_tok = -1;
+        if (!eng.sample_next(sp, generated, cur_tok, err)) {
             std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
             return 1;
         }
-        if (next_tok == Qwen4A3BShape::kEosTokenId || next_tok == Qwen4A3BShape::kEotTokenId) {
-            break;
-        }
-        generated.push_back(next_tok);
-        const std::string piece = tok.decode_token(next_tok);
-        std::fwrite(piece.data(), 1, piece.size(), stdout);
-        std::fflush(stdout);
-
-        if (step + 1 < max_tokens) {
-            if (!eng.forward_token(next_tok, /*compute_logits=*/true, err)) {
-                std::fprintf(stderr, "\ndecode error at step %u: %s\n", step, err.c_str());
-                return 1;
+        if (cur_tok != Qwen4A3BShape::kEosTokenId && cur_tok != Qwen4A3BShape::kEotTokenId) {
+            emit_tok(cur_tok);
+            std::vector<int32_t> step_toks;
+            while (generated.size() < max_tokens) {
+                if (eng.has_drafter()) {
+                    const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
+                    if (!eng.speculative_step(cur_tok, rem, sp, generated, step_toks, err)) {
+                        std::fprintf(stderr, "\nspeculative decode error: %s\n", err.c_str());
+                        return 1;
+                    }
+                    bool hit_eos = false;
+                    for (int32_t t : step_toks) {
+                        if (t == Qwen4A3BShape::kEosTokenId || t == Qwen4A3BShape::kEotTokenId) {
+                            hit_eos = true;
+                            break;
+                        }
+                        emit_tok(t);
+                        cur_tok = t;
+                        if (generated.size() >= max_tokens) break;
+                    }
+                    if (hit_eos) break;
+                } else {
+                    if (!eng.forward_token(cur_tok, /*compute_logits=*/true, err)) {
+                        std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
+                        return 1;
+                    }
+                    if (!eng.sample_next(sp, generated, cur_tok, err)) {
+                        std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
+                        return 1;
+                    }
+                    if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
+                        break;
+                    }
+                    emit_tok(cur_tok);
+                }
             }
         }
     }
@@ -275,10 +323,29 @@ int cmd_generate(const std::string& model_dir,
     const double hit_pct = 100.0 * ds.expert_cache_hits /
                            std::max<uint64_t>(1, ds.expert_cache_hits + ds.expert_cache_misses);
     std::fprintf(stderr,
-                 "[extensa] decode: %zu tok in %.2fs (%.2f tok/s | cache hit %.1f%% | ple_io %.1fms | miss_h2d %.1fms)\n",
+                 "[extensa] decode: %zu tok in %.2fs (%.2f tok/s | cache hit %.1f%% | ple_io %.1fms | miss_cpu %.1fms)",
                  generated.size(), dec_sec, generated.size() / std::max(dec_sec, 1e-6),
                  hit_pct, ds.ple_io_ms, ds.miss_h2d_ms);
-    if (profile && ds.tokens_processed > 0) {
+    if (ds.spec_rounds > 0) {
+        const double mean_tok = 1.0 + static_cast<double>(ds.spec_accepted) / static_cast<double>(ds.spec_rounds);
+        const double acc_pct = 100.0 * ds.spec_accepted / std::max<uint64_t>(1, ds.spec_drafted);
+        std::fprintf(stderr, " | dflash2=%.2f tok/round (accept %.1f%%, %llu rounds)",
+                     mean_tok, acc_pct, static_cast<unsigned long long>(ds.spec_rounds));
+    }
+    std::fprintf(stderr, "\n");
+    if (profile && ds.spec_rounds > 0) {
+        const double nr = static_cast<double>(ds.spec_rounds);
+        std::fprintf(stderr,
+                     "[dflash2 ms/round] draft=%.2f verify=%.2f rollback=%.2f commit=%.2f total=%.2f\n"
+                     "[verify  ms/round] hc=%.2f gdn=%.2f qsa=%.2f moe_all=%.2f lm_head=%.2f ple_gpu=%.2f miss_cpu=%.2f\n",
+                     ds.prof_dflash_draft_ms / nr, ds.prof_dflash_verify_ms / nr,
+                     ds.prof_dflash_rollback_ms / nr, ds.prof_dflash_commit_ms / nr,
+                     (ds.prof_dflash_draft_ms + ds.prof_dflash_verify_ms +
+                      ds.prof_dflash_rollback_ms + ds.prof_dflash_commit_ms) / nr,
+                     ds.prof_hc_ms / nr, ds.prof_gdn_ms / nr, ds.prof_qsa_ms / nr,
+                     ds.prof_moe_gpu_ms / nr, ds.prof_lm_head_ms / nr, ds.prof_ple_gpu_ms / nr,
+                     ds.miss_h2d_ms / nr);
+    } else if (profile && ds.tokens_processed > 0) {
         const double nt = static_cast<double>(ds.tokens_processed);
         std::fprintf(stderr,
                      "[profile ms/tok] hc=%.2f gdn=%.2f qsa=%.2f rtr+sh=%.2f miss_dma=%.2f moe_gpu=%.2f lm_head=%.2f ple_gpu=%.2f ple_io=%.2f\n",
@@ -291,6 +358,8 @@ int cmd_generate(const std::string& model_dir,
 }
 
 int cmd_serve(const std::string& model_dir,
+              const std::string& dflash_dir,
+              uint32_t spec_window,
               const std::string& host,
               uint16_t port,
               const std::string& effort,
@@ -312,19 +381,33 @@ int cmd_serve(const std::string& model_dir,
         return 1;
     }
 
+    DFlash2Drafter drafter;
+    if (!dflash_dir.empty()) {
+        std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
+        if (!drafter.load(dflash_dir, err)) {
+            std::fprintf(stderr, "dflash2 load error: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (loaded in %.2fs)\n",
+                     static_cast<double>(drafter.vram_bytes()) / (1024.0 * 1024.0), drafter.load_sec());
+    }
+
     std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
     Qwen4Weights w;
-    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
+    const uint64_t extra_vram = drafter.is_loaded() ? Qwen4Engine::kDFlashVerifyReserveBytes : 0ull;
+    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, extra_vram)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err)) {
+    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
-    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
-                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts);
+    eng.set_spec_window(spec_window);
+    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots%s\n",
+                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts,
+                 eng.has_drafter() ? " [DFlash2 ON]" : "");
 
     server::ServerConfig scfg;
     scfg.host = host;
@@ -350,6 +433,8 @@ int main(int argc, char** argv) {
     uint32_t max_tokens = 128;
     float temperature = 0.0f;
     std::string prompt;
+    std::string dflash_dir;
+    uint32_t spec_window = 6;
     std::string effort = "low";
     std::string host = "127.0.0.1";
     uint16_t port = 8087;
@@ -363,6 +448,10 @@ int main(int argc, char** argv) {
             ctx_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--prompt" && i + 1 < argc) {
             prompt = argv[++i];
+        } else if (a == "--dflash" && i + 1 < argc) {
+            dflash_dir = argv[++i];
+        } else if (a == "--spec-window" && i + 1 < argc) {
+            spec_window = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--effort" && i + 1 < argc) {
             effort = argv[++i];
         } else if (a == "--max-tokens" && i + 1 < argc) {
@@ -399,10 +488,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "generate requires --prompt TEXT\n");
             return 2;
         }
-        return cmd_generate(model_dir, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt, profile);
+        return cmd_generate(model_dir, dflash_dir, spec_window, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt, profile);
     }
     if (cmd == "serve") {
-        return cmd_serve(model_dir, host, port, effort, ctx_tokens, direct_ple);
+        return cmd_serve(model_dir, dflash_dir, spec_window, host, port, effort, ctx_tokens, direct_ple);
     }
 
     print_usage();

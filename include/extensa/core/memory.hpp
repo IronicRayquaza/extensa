@@ -86,6 +86,7 @@ bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::str
 bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::string& err);
 bool cuda_copy_h2d_async(void* dst_dev, const void* src_host, uint64_t bytes, void* stream, std::string& err);
 bool cuda_copy_d2h_async(void* dst_host, const void* src_dev, uint64_t bytes, void* stream, std::string& err);
+bool cuda_copy_d2d_async(void* dst_dev, const void* src_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err);
 bool cuda_memset_zero_async(void* dst_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_sync(std::string& err);

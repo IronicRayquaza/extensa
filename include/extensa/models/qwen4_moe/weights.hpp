@@ -117,7 +117,8 @@ struct Qwen4Weights {
               const DeviceInfo& dev,
               uint32_t ctx_tokens,
               bool direct_io_ple,
-              std::string& err);
+              std::string& err,
+              uint64_t extra_vram_reserve_bytes = 0);
 };
 
 }  // namespace extensa::models::qwen4_moe

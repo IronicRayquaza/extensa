@@ -1,10 +1,12 @@
 #pragma once
 
 #include "extensa/core/memory.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/gemm.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -39,6 +41,14 @@ struct EngineStats {
     double prof_miss_dma_ms{0.0};
     double prof_moe_gpu_ms{0.0};
     double prof_lm_head_ms{0.0};
+    // DFlash2 speculative decoding counters
+    uint64_t spec_rounds{0};
+    uint64_t spec_drafted{0};
+    uint64_t spec_accepted{0};
+    double prof_dflash_draft_ms{0.0};
+    double prof_dflash_verify_ms{0.0};
+    double prof_dflash_rollback_ms{0.0};
+    double prof_dflash_commit_ms{0.0};
 };
 
 // Compute the 16 global PLE table row IDs for token `tok` with predecessors `prev1` (t-1) and `prev2` (t-2).
@@ -57,8 +67,12 @@ public:
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
 
-    bool init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err);
+    // Extra VRAM needed in Qwen4Engine when DFlash2 verification + fast GPU rollback are enabled.
+    static constexpr uint64_t kDFlashVerifyReserveBytes = 104ull << 20;
+
+    bool init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err, DFlash2Drafter* drafter = nullptr);
     void release();
+    bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
     // Reset all recurrent states (GDN states, conv histories, PLE history, KV cache position, n-gram predecessors).
     bool reset(std::string& err);
@@ -88,6 +102,16 @@ public:
                      int32_t& out_token,
                      std::string& err);
 
+    // Run one lossless DFlash2 draft + 8-token target verify + fast GPU rollback + commit round.
+    // `anchor_tok` is the already-sampled token sitting at `pos_` (not yet forwarded through target).
+    // Appends 1..min(block_size, max_new_tokens) newly emitted tokens to `out_tokens` (stopping at EOS/EOT).
+    bool speculative_step(int32_t anchor_tok,
+                          uint32_t max_new_tokens,
+                          const SamplingParams& params,
+                          const std::vector<int32_t>& recent_tokens,
+                          std::vector<int32_t>& out_tokens,
+                          std::string& err);
+
     // Read current logits [vocab_size] to host (for diagnostics/tests).
     bool copy_logits_to_host(std::vector<float>& out_logits, std::string& err);
 
@@ -96,6 +120,8 @@ public:
     const EngineStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
     void set_profile(bool enabled) { profile_ = enabled; }
+    void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
+    uint32_t spec_window() const { return spec_window_; }
 
 private:
     bool fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPleNumHeads],
@@ -109,9 +135,21 @@ private:
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err);
-    bool forward_chunk(const int32_t* token_ids, uint32_t batch, bool compute_last_logits, std::string& err);
+    bool forward_chunk(const int32_t* token_ids,
+                       uint32_t batch,
+                       bool compute_last_logits,
+                       std::string& err,
+                       bool verify_mode = false);
+    bool rollback_verify_state(uint32_t accepted,
+                               int32_t base_pos,
+                               int32_t base_prev1,
+                               int32_t base_prev2,
+                               size_t base_hist_size,
+                               const int32_t* verify_ids,
+                               std::string& err);
 
     Qwen4Weights* w_{nullptr};
+    DFlash2Drafter* drafter_{nullptr};
     uint32_t max_ctx_{4096};
     int32_t pos_{0};
     int32_t prev_tok1_{-1};
@@ -125,6 +163,7 @@ private:
         int32_t prev_tok1{-1};
         int32_t prev_tok2{-1};
         std::vector<uint8_t> state_bytes;
+        std::vector<uint8_t> dflash_ring_bytes;
     };
     PrefixCheckpoint ckpt_;
 
@@ -134,6 +173,7 @@ private:
     void* ev_a_{nullptr};
     void* ev_b_{nullptr};
     bool profile_{false};
+    uint32_t spec_window_{6};
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;
@@ -142,12 +182,19 @@ private:
     VramArena runtime_vram_;
 
     // Recurrent & KV state buffers (zeroed on reset())
+    // Layout: [d_gdn_state_[0..29]] followed contiguously by [d_small_state_base_: conv_hist, ple_hist, idx_tail].
     uint64_t state_zero_bytes_{0};
+    uint64_t gdn_state_total_bytes_{0};
+    uint64_t small_state_bytes_{0};
     uint8_t* d_state_base_{nullptr};
+    uint8_t* d_small_state_base_{nullptr};
     std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_state_{};
     std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_conv_hist_{};
+    std::array<uint64_t, Qwen4A3BShape::kNumGdnLayers> gdn_conv_small_off_{};
     float* d_ple_hist_{nullptr};
+    uint64_t ple_hist_small_off_{0};
     std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail_{};
+    std::array<uint64_t, Qwen4A3BShape::kNumQsaLayers> idx_tail_small_off_{};
     // Lossless INT8 KV cache + FP32 MQA Indexer pooled keys
     std::array<int8_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_k_cache_{};
     std::array<uint16_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_k_scales_{};
@@ -210,6 +257,23 @@ private:
     float* d_logits_{nullptr};
     int32_t* d_argmax_id_{nullptr};
 
+    // DFlash2 verify rollback buffers (allocated only when drafter != nullptr)
+    static constexpr uint32_t kMaxVerifyWindow = 8;
+    uint8_t* d_verify_gdn_snap_{nullptr};
+    std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_small_snaps_{};
+    float* d_verify_gdn_qkv_{nullptr};   // [30, 8, 8192]
+    float* d_verify_gdn_gate_{nullptr};  // [30, 8, 32]
+    float* d_verify_gdn_beta_{nullptr};  // [30, 8, 32]
+    int32_t* d_verify_argmax_ids_{nullptr};
+
+    // Grouped GPU MoE scratch (for prefill B<=32 & verify B<=8)
+    float* d_b_moe_inter_{nullptr};         // [32 * 8, 512]
+    const uint8_t** d_g_unique_slots_{nullptr};
+    uint32_t* d_g_unique_off_{nullptr};
+    uint32_t* d_g_unique_cnt_{nullptr};
+    uint32_t* d_g_pair_tok_{nullptr};
+    float* d_g_pair_w_{nullptr};
+
     // Batched prefill scratch (allocated inside runtime_vram_, up to kMaxPrefillBatch=32 tokens)
     static constexpr uint32_t kMaxPrefillBatch = 32;
     uint16_t* d_w_bf16_scratch_{nullptr};  // 32 MiB (8192 x 2048 BF16) for cuBLAS FP8->BF16 Tensor Core GEMM
@@ -241,6 +305,12 @@ private:
     float* h_b_weights_{nullptr};          // 32 x 8
     const uint8_t** h_b_slot_ptrs_{nullptr}; // 32 x 8
     float* h_b_hit_weights_{nullptr};      // 32 x 8
+    const uint8_t** h_g_unique_slots_{nullptr};
+    uint32_t* h_g_unique_off_{nullptr};
+    uint32_t* h_g_unique_cnt_{nullptr};
+    uint32_t* h_g_pair_tok_{nullptr};
+    float* h_g_pair_w_{nullptr};
+    int32_t* h_verify_argmax_ids_{nullptr};
     float* h_b_mixed_{nullptr};            // 32 x 2048 (256 KB)
     float* h_b_cpu_out_{nullptr};          // 32 x 2048 (256 KB)
     uint16_t* h_b_emb_{nullptr};           // 32 x 2048 (128 KB)

@@ -20,7 +20,7 @@ public:
     CpuNvfp4Pool(const CpuNvfp4Pool&) = delete;
     CpuNvfp4Pool& operator=(const CpuNvfp4Pool&) = delete;
 
-    void init(uint32_t num_threads = 8);
+    void init(uint32_t num_threads = 12);
     void shutdown();
 
     // Compute weighted sum of `num_experts` NVFP4 experts on CPU:
@@ -58,6 +58,28 @@ public:
                                    uint64_t down_scale_off,
                                    uint64_t meta_off);
 
+    // Single-barrier grouped layer misses for prefill (B<=32) & DFlash2 verification (B<=8):
+    // Quantizes x_batch[batch, hidden] ONCE, runs ALL unique missed experts in just 2 barriers total,
+    // unpacking each NVFP4 weight row ONCE across all tokens routed to that expert!
+    void run_grouped_misses(const uint8_t* const* unique_slots,
+                            const uint32_t* unique_off,
+                            const uint32_t* unique_cnt,
+                            uint32_t num_unique,
+                            const uint32_t* pair_tok,
+                            const float* pair_w,
+                            const float* x_batch,
+                            float* out_batch,
+                            uint32_t batch,
+                            uint32_t hidden_size,
+                            uint32_t inter_size,
+                            uint64_t gate_data_off,
+                            uint64_t gate_scale_off,
+                            uint64_t up_data_off,
+                            uint64_t up_scale_off,
+                            uint64_t down_data_off,
+                            uint64_t down_scale_off,
+                            uint64_t meta_off);
+
     uint32_t num_threads() const { return num_threads_; }
 
 private:
@@ -67,6 +89,10 @@ private:
         float* out_f32{nullptr};
         const uint8_t* single_slot{nullptr};
         float* const* batch_out_ptrs{nullptr};
+        const uint32_t* unique_off{nullptr};
+        const uint32_t* unique_cnt{nullptr};
+        const uint32_t* pair_tok{nullptr};
+        const float* pair_w{nullptr};
         uint32_t batch_toks{0};
         uint32_t num_experts{0};
         uint32_t hidden_size{0};
@@ -78,7 +104,7 @@ private:
         uint64_t down_data_off{0};
         uint64_t down_scale_off{0};
         uint64_t meta_off{0};
-        int stage{0};  // 1=decode gate+up, 2=decode down, 3=grouped gate+up, 4=grouped down
+        int stage{0};  // 1=decode g+u, 2=decode down, 3=single g+u, 4=single down, 5=grouped g+u, 6=grouped down
     };
 
     void worker_loop(uint32_t tid);
@@ -98,18 +124,19 @@ private:
 
     Job cur_job_{};
 
-    // Quantized activation buffers (pre-split even/odd nibbles per 16-element group for zero-shuffle AVX2)
+    // Quantized activation buffers (pre-split even/odd nibbles per 16-element group for zero-shuffle AVX-VNNI)
     static constexpr uint32_t kMaxGroups = 256;  // up to 4096 hidden
     static constexpr uint32_t kMaxExperts = 8;
     static constexpr uint32_t kMaxBatchTok = 32;
+    static constexpr uint32_t kMaxGroupedPairs = 256;
     alignas(64) int8_t x_q8_even_[kMaxBatchTok * kMaxGroups * 8]{};
     alignas(64) int8_t x_q8_odd_[kMaxBatchTok * kMaxGroups * 8]{};
     alignas(64) float x_scales_[kMaxBatchTok * kMaxGroups]{};
 
-    alignas(64) float inter_f32_[kMaxBatchTok * 1024]{};
-    alignas(64) int8_t inter_q8_even_[kMaxBatchTok * 64 * 8]{};
-    alignas(64) int8_t inter_q8_odd_[kMaxBatchTok * 64 * 8]{};
-    alignas(64) float inter_scales_[kMaxBatchTok * 64]{};
+    std::vector<float> inter_f32_;
+    std::vector<int8_t> inter_q8_even_;
+    std::vector<int8_t> inter_q8_odd_;
+    std::vector<float> inter_scales_;
 };
 
 }  // namespace extensa::ops

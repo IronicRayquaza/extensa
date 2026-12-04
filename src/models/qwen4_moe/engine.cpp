@@ -67,12 +67,14 @@ void Qwen4Engine::release() {
     }
     runtime_vram_.release();
     w_ = nullptr;
+    drafter_ = nullptr;
 }
 
-bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err) {
+bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err, DFlash2Drafter* drafter) {
     using S = Qwen4A3BShape;
     release();
     w_ = weights;
+    drafter_ = (drafter && drafter->is_loaded()) ? drafter : nullptr;
     max_ctx_ = max_ctx;
 
     if (!cuda_stream_create(stream_, err)) return false;
@@ -86,7 +88,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
         if (!cuda_event_create(ps.ev_done, err)) return false;
         ps.active = false;
     }
-    cpu_pool_.init(8);
+    cpu_pool_.init(12);
 
     // Compute exact runtime VRAM requirement (FP32 GDN + lossless INT8 KV + FP32 QSA indexer).
     const uint64_t gdn_state_per_layer =
@@ -100,30 +102,48 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     const uint64_t qsa_kv_scales_per_layer = static_cast<uint64_t>(max_ctx_) * S::kQsaKvHeads * 4u * sizeof(uint16_t);
     const uint64_t idx_pooled_per_layer = max_blocks * S::kIdxHeadDim * sizeof(float);
 
-    const uint64_t total_state_bytes =
-        S::kNumGdnLayers * (align_up(gdn_state_per_layer, 256) + align_up(gdn_hist_per_layer, 256)) +
+    const uint64_t gdn_state_total = S::kNumGdnLayers * align_up(gdn_state_per_layer, 256);
+    const uint64_t small_state_total =
+        S::kNumGdnLayers * align_up(gdn_hist_per_layer, 256) +
         align_up(ple_hist_bytes, 256) +
         S::kNumQsaLayers * align_up(idx_tail_per_layer, 256);
+    const uint64_t total_state_bytes = gdn_state_total + small_state_total;
     const uint64_t total_kv_bytes = S::kNumQsaLayers * (
         2u * align_up(qsa_kv_data_per_layer, 256) +
         2u * align_up(qsa_kv_scales_per_layer, 256) +
         align_up(idx_pooled_per_layer, 256));
-    const uint64_t scratch_bytes = 46ull << 20;  // 32 MiB cuBLAS FP8->BF16 + ~10 MiB B=32 batch scratch + ~2 MiB decode
+    const uint64_t verify_extra_bytes = drafter_ ? (
+        align_up(gdn_state_total, 256) +
+        (kMaxVerifyWindow - 1u) * align_up(small_state_total, 256) +
+        align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
+        2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads * sizeof(float), 256) +
+        align_up(static_cast<uint64_t>(kMaxVerifyWindow) * S::kVocabSize * sizeof(float), 256) +
+        (2ull << 20)) : 0ull;
+    const uint64_t scratch_bytes = (48ull << 20) + verify_extra_bytes;
     const uint64_t total_runtime = total_state_bytes + total_kv_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
 
-    // 1. Recurrent states (contiguous block at base so reset() is one cudaMemsetAsync!)
+    // 1. Recurrent states: contiguous GDN states first, then contiguous small states (conv/PLE/idx_tail).
     d_state_base_ = runtime_vram_.base();
     for (uint32_t i = 0; i < S::kNumGdnLayers; ++i) {
         d_gdn_state_[i] = static_cast<float*>(runtime_vram_.alloc(gdn_state_per_layer, 256));
+    }
+    gdn_state_total_bytes_ = align_up(runtime_vram_.used(), 256);
+    // Align small state base to 256 bytes
+    d_small_state_base_ = d_state_base_ + gdn_state_total_bytes_;
+    for (uint32_t i = 0; i < S::kNumGdnLayers; ++i) {
         d_gdn_conv_hist_[i] = static_cast<float*>(runtime_vram_.alloc(gdn_hist_per_layer, 256));
+        gdn_conv_small_off_[i] = reinterpret_cast<uint8_t*>(d_gdn_conv_hist_[i]) - d_small_state_base_;
     }
     d_ple_hist_ = static_cast<float*>(runtime_vram_.alloc(ple_hist_bytes, 256));
+    ple_hist_small_off_ = reinterpret_cast<uint8_t*>(d_ple_hist_) - d_small_state_base_;
     for (uint32_t i = 0; i < S::kNumQsaLayers; ++i) {
         d_idx_tail_[i] = static_cast<float*>(runtime_vram_.alloc(idx_tail_per_layer, 256));
+        idx_tail_small_off_[i] = reinterpret_cast<uint8_t*>(d_idx_tail_[i]) - d_small_state_base_;
     }
-    state_zero_bytes_ = runtime_vram_.used();
+    state_zero_bytes_ = align_up(runtime_vram_.used(), 256);
+    small_state_bytes_ = state_zero_bytes_ - gdn_state_total_bytes_;
 
     // 2. QSA lossless INT8 KV caches + FP32 MQA indexer pooled keys
     for (uint32_t i = 0; i < S::kNumQsaLayers; ++i) {
@@ -189,8 +209,35 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     d_cpu_moe_out_ = alloc_f32(S::kHiddenSize);
     d_miss_staging_ = nullptr;
 
-    d_logits_ = alloc_f32(S::kVocabSize);
+    d_logits_ = alloc_f32(static_cast<uint64_t>(drafter_ ? kMaxVerifyWindow : 1u) * S::kVocabSize);
     d_argmax_id_ = static_cast<int32_t*>(runtime_vram_.alloc(sizeof(int32_t), 256));
+
+    // Grouped GPU MoE scratch (B <= 32, topk=8 -> max 256 pairs)
+    d_b_moe_inter_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * S::kMoeInter);
+    d_g_unique_slots_ = static_cast<const uint8_t**>(runtime_vram_.alloc(S::kNumExperts * sizeof(const uint8_t*), 256));
+    d_g_unique_off_ = static_cast<uint32_t*>(runtime_vram_.alloc(S::kNumExperts * sizeof(uint32_t), 256));
+    d_g_unique_cnt_ = static_cast<uint32_t*>(runtime_vram_.alloc(S::kNumExperts * sizeof(uint32_t), 256));
+    d_g_pair_tok_ = static_cast<uint32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * sizeof(uint32_t), 256));
+    d_g_pair_w_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK);
+
+    // DFlash2 verify rollback buffers (allocated only when drafter is attached)
+    if (drafter_) {
+        d_verify_gdn_snap_ = static_cast<uint8_t*>(runtime_vram_.alloc(gdn_state_total_bytes_, 256));
+        for (uint32_t t = 0; t < kMaxVerifyWindow - 1u; ++t) {
+            d_verify_small_snaps_[t] = static_cast<uint8_t*>(runtime_vram_.alloc(small_state_bytes_, 256));
+        }
+        d_verify_gdn_qkv_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim);
+        d_verify_gdn_gate_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads);
+        d_verify_gdn_beta_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads);
+        d_verify_argmax_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(kMaxVerifyWindow * sizeof(int32_t), 256));
+    } else {
+        d_verify_gdn_snap_ = nullptr;
+        d_verify_small_snaps_.fill(nullptr);
+        d_verify_gdn_qkv_ = nullptr;
+        d_verify_gdn_gate_ = nullptr;
+        d_verify_gdn_beta_ = nullptr;
+        d_verify_argmax_ids_ = nullptr;
+    }
 
     // Batched prefill scratch (32 MiB cuBLAS BF16 weight buffer + B=32 activations)
     d_w_bf16_scratch_ = static_cast<uint16_t*>(runtime_vram_.alloc(static_cast<uint64_t>(S::kGdnQkvDim) * S::kHiddenSize * 2u, 256));
@@ -234,6 +281,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     h_b_weights_ = reinterpret_cast<float*>(hb + 36864);
     h_b_slot_ptrs_ = reinterpret_cast<const uint8_t**>(hb + 40960);
     h_b_hit_weights_ = reinterpret_cast<float*>(hb + 45056);
+    h_g_unique_slots_ = reinterpret_cast<const uint8_t**>(hb + 49152);                  // 2 KB
+    h_g_unique_off_ = reinterpret_cast<uint32_t*>(hb + 53248);                          // 1 KB
+    h_g_unique_cnt_ = reinterpret_cast<uint32_t*>(hb + 55296);                          // 1 KB
+    h_g_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 57344);                            // 1 KB
+    h_g_pair_w_ = reinterpret_cast<float*>(hb + 59392);                                 // 1 KB
+    h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 32 B
     h_b_ple_fp8_ = hb + 65536;                                                          // 64 KB
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
     h_b_mixed_ = reinterpret_cast<float*>(hb + 262144);                                 // 256 KB
@@ -265,6 +318,9 @@ bool Qwen4Engine::reset(std::string& err) {
     prev_tok2_ = -1;
     history_tokens_.clear();
     if (!cuda_memset_zero_async(d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    if (drafter_) {
+        if (!drafter_->reset(stream_, err)) return false;
+    }
     return cuda_stream_sync(stream_, err);
 }
 
@@ -275,6 +331,9 @@ bool Qwen4Engine::save_checkpoint(std::string& err) {
     ckpt_.prev_tok2 = prev_tok2_;
     ckpt_.state_bytes.resize(state_zero_bytes_);
     if (!cuda_copy_d2h_async(ckpt_.state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    if (drafter_) {
+        if (!drafter_->save_ring_checkpoint(ckpt_.dflash_ring_bytes, stream_, err)) return false;
+    }
     return cuda_stream_sync(stream_, err);
 }
 
@@ -288,6 +347,9 @@ bool Qwen4Engine::restore_checkpoint(std::string& err) {
     prev_tok1_ = ckpt_.prev_tok1;
     prev_tok2_ = ckpt_.prev_tok2;
     if (!cuda_copy_h2d_async(d_state_base_, ckpt_.state_bytes.data(), state_zero_bytes_, stream_, err)) return false;
+    if (drafter_) {
+        if (!drafter_->restore_ring_checkpoint(ckpt_.dflash_ring_bytes, stream_, err)) return false;
+    }
     return cuda_stream_sync(stream_, err);
 }
 
@@ -760,6 +822,17 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         prof_start();
         if (!kernels::gr_post_residual(d_R_, d_block_out_, d_hc_inject_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
         prof_end(stats_.prof_hc_ms);
+
+        if (drafter_) {
+            const int slot = drafter_->tap_slot(l);
+            if (slot >= 0) {
+                if (!drafter_->record_tap(d_R_, 1, static_cast<uint32_t>(slot), stream_, err)) return false;
+            }
+        }
+    }
+
+    if (drafter_) {
+        if (!drafter_->commit(1, pos_, stream_, err)) return false;
     }
 
     if (compute_logits) {
@@ -778,27 +851,34 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err) {
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
-    for (uint32_t t = 0; t < batch; ++t) {
-        if (!kernels::rmsnorm_per_stream(d_b_R_ + t * S::kHcStreamDim, hc.hc_norm,
-                                         d_b_xn_ + t * S::kHcStreamDim, S::kHiddenSize, S::kHcCount, eps, stream_, err)) {
-            return false;
-        }
+    if (!kernels::rmsnorm_per_stream(d_b_R_, hc.hc_norm, d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err, batch)) {
+        return false;
     }
-    if (!blas_.gemm_fp8_batch(hc.down, d_b_xn_, d_b_hc_lo_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-        return false;
-    if (!kernels::gr_down_silu(d_b_hc_lo_, batch * S::kHcLowRank, S::kHcCount, stream_, err)) return false;
-    if (!blas_.gemm_fp8_batch(hc.up, d_b_hc_lo_, d_b_hc_gate_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-        return false;
-    for (uint32_t t = 0; t < batch; ++t) {
-        if (!kernels::gr_pre_gated_mix(d_b_xn_ + t * S::kHcStreamDim, d_b_hc_gate_ + t * S::kHcStreamDim,
-                                       d_b_mixed_ + t * S::kHiddenSize, S::kHiddenSize, S::kHcCount, stream_, err)) {
+    if (batch <= 8u) {
+        if (!ops::gemv_fp8_batch(hc.down, d_b_xn_, d_b_hc_lo_, batch, stream_, err)) return false;
+    } else {
+        if (!blas_.gemm_fp8_batch(hc.down, d_b_xn_, d_b_hc_lo_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
             return false;
-        }
+    }
+    if (!kernels::gr_down_silu(d_b_hc_lo_, batch * S::kHcLowRank, S::kHcCount, stream_, err)) return false;
+    if (batch <= 8u) {
+        if (!ops::gemv_fp8_batch(hc.up, d_b_hc_lo_, d_b_hc_gate_, batch, stream_, err)) return false;
+    } else {
+        if (!blas_.gemm_fp8_batch(hc.up, d_b_hc_lo_, d_b_hc_gate_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
+            return false;
+    }
+    if (!kernels::gr_pre_gated_mix(d_b_xn_, d_b_hc_gate_, d_b_mixed_, S::kHiddenSize, S::kHcCount, stream_, err, batch)) {
+        return false;
     }
     if (has_inject) {
-        if (!blas_.gemm_bf16_batch(hc.block_inject, d_b_xn_, d_b_hc_inject_, batch, S::kHcCount, S::kHcStreamDim,
-                                   d_x_bf16_scratch_, stream_, err)) {
-            return false;
+        if (batch <= 8u) {
+            if (!ops::gemv_bf16_batch(hc.block_inject, d_b_xn_, d_b_hc_inject_, batch, S::kHcCount, S::kHcStreamDim, stream_, err))
+                return false;
+        } else {
+            if (!blas_.gemm_bf16_batch(hc.block_inject, d_b_xn_, d_b_hc_inject_, batch, S::kHcCount, S::kHcStreamDim,
+                                       d_x_bf16_scratch_, stream_, err)) {
+                return false;
+            }
         }
     }
     return true;
@@ -809,33 +889,43 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const auto& lw = w_->layers[layer_idx];
 
     // 1. Batched Router + top-8 + ONE D2H of all batch router IDs, weights & mixed vectors!
-    if (!blas_.gemm_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize,
-                               d_x_bf16_scratch_, stream_, err)) {
-        return false;
-    }
-    for (uint32_t t = 0; t < batch; ++t) {
-        if (!kernels::moe_router_top8(d_b_small_a_ + t * S::kNumExperts,
-                                      d_b_router_ids_ + t * S::kTopK,
-                                      d_b_router_weights_ + t * S::kTopK, stream_, err)) {
+    if (batch <= 8u) {
+        if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
+            return false;
+    } else {
+        if (!blas_.gemm_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize,
+                                   d_x_bf16_scratch_, stream_, err)) {
             return false;
         }
+    }
+    if (!kernels::moe_router_top8(d_b_small_a_, d_b_router_ids_, d_b_router_weights_, stream_, err, batch)) {
+        return false;
     }
     if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, err)) return false;
     if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
     if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
     if (!cuda_event_record(ev_router_, stream_, err)) return false;
 
-    // 2. Batched Shared Expert (all 5 projections via cuBLAS Tensor Cores while router D2H lands!)
-    if (!blas_.gemm_fp8_batch(lw.shared_gate, d_b_mixed_, d_b_tmp512_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-        return false;
-    if (!blas_.gemm_fp8_batch(lw.shared_up, d_b_mixed_, d_b_tmp512_b_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-        return false;
-    if (!kernels::swiglu(d_b_tmp512_, d_b_tmp512_b_, d_b_tmp512_c_, batch * S::kSharedInter, stream_, err)) return false;
-    if (!blas_.gemm_fp8_batch(lw.shared_down, d_b_tmp512_c_, d_b_tmp2048_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-        return false;
-    if (!blas_.gemm_bf16_batch(lw.shared_expert_gate, d_b_mixed_, d_b_small_b_, batch, 1, S::kHiddenSize,
-                               d_x_bf16_scratch_, stream_, err)) {
-        return false;
+    // 2. Batched Shared Expert (overlaps with router D2H & CPU classification!)
+    if (batch <= 8u) {
+        if (!ops::gemv_fp8_batch(lw.shared_gate, d_b_mixed_, d_b_tmp512_, batch, stream_, err)) return false;
+        if (!ops::gemv_fp8_batch(lw.shared_up, d_b_mixed_, d_b_tmp512_b_, batch, stream_, err)) return false;
+        if (!kernels::swiglu(d_b_tmp512_, d_b_tmp512_b_, d_b_tmp512_c_, batch * S::kSharedInter, stream_, err)) return false;
+        if (!ops::gemv_fp8_batch(lw.shared_down, d_b_tmp512_c_, d_b_tmp2048_, batch, stream_, err)) return false;
+        if (!ops::gemv_bf16_batch(lw.shared_expert_gate, d_b_mixed_, d_b_small_b_, batch, 1, S::kHiddenSize, stream_, err))
+            return false;
+    } else {
+        if (!blas_.gemm_fp8_batch(lw.shared_gate, d_b_mixed_, d_b_tmp512_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
+            return false;
+        if (!blas_.gemm_fp8_batch(lw.shared_up, d_b_mixed_, d_b_tmp512_b_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
+            return false;
+        if (!kernels::swiglu(d_b_tmp512_, d_b_tmp512_b_, d_b_tmp512_c_, batch * S::kSharedInter, stream_, err)) return false;
+        if (!blas_.gemm_fp8_batch(lw.shared_down, d_b_tmp512_c_, d_b_tmp2048_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
+            return false;
+        if (!blas_.gemm_bf16_batch(lw.shared_expert_gate, d_b_mixed_, d_b_small_b_, batch, 1, S::kHiddenSize,
+                                   d_x_bf16_scratch_, stream_, err)) {
+            return false;
+        }
     }
 
     if (!cuda_event_sync(ev_router_, err)) return false;
@@ -853,39 +943,50 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
 
-    std::vector<uint8_t> tok_has_miss(batch, 0);
-    std::vector<uint32_t> tok_n_hit(batch, 0);
-    std::vector<int32_t> layer_used_slots;
-    layer_used_slots.reserve(batch * S::kTopK);
+    // 3. Group BOTH VRAM hits (GPU) AND host misses (CPU) by unique expert ID using zero-heap stack arrays!
+    uint8_t tok_has_miss[kMaxPrefillBatch]{};
+    uint32_t tok_n_hit[kMaxPrefillBatch]{};
+    int32_t layer_used_slots[kMaxPrefillBatch * S::kTopK]{};
+    uint32_t n_used_slots = 0;
 
-    // 3. Classify all tokens' routed experts: VRAM hits -> GPU, host misses -> GROUPED by expert_id on CPU!
-    std::array<std::vector<std::pair<uint32_t, float>>, S::kNumExperts> miss_by_exp;
-    std::vector<uint32_t> active_miss_exps;
-    active_miss_exps.reserve(64);
-    bool any_miss = false;
+    uint32_t hit_tok[S::kNumExperts][kMaxPrefillBatch];
+    float hit_w[S::kNumExperts][kMaxPrefillBatch];
+    uint8_t hit_cnt[S::kNumExperts]{};
+    uint32_t active_hit_exps[S::kNumExperts];
+    uint32_t num_unique_hits = 0;
+
+    uint32_t miss_tok[S::kNumExperts][kMaxPrefillBatch];
+    float miss_w[S::kNumExperts][kMaxPrefillBatch];
+    uint8_t miss_cnt[S::kNumExperts]{};
+    uint32_t active_miss_exps[S::kNumExperts];
+    uint32_t num_unique_misses = 0;
 
     for (uint32_t t = 0; t < batch; ++t) {
         uint32_t n_hit = 0;
         uint32_t n_miss = 0;
-        const uint8_t** hit_ptrs = h_b_slot_ptrs_ + t * S::kTopK;
-        float* hit_w = h_b_hit_weights_ + t * S::kTopK;
-
         for (uint32_t k = 0; k < S::kTopK; ++k) {
             const uint32_t e = static_cast<uint32_t>(h_b_ids_[t * S::kTopK + k]);
             const uint32_t gid = layer_idx * S::kNumExperts + e;
             const int32_t slot = expert_to_slot_[gid];
             if (slot >= 0) {
                 slot_ref_bit_[slot] = 1;
-                hit_ptrs[n_hit] = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
-                hit_w[n_hit] = h_b_weights_[t * S::kTopK + k];
-                layer_used_slots.push_back(slot);
+                const uint8_t c = hit_cnt[e];
+                if (c == 0) {
+                    active_hit_exps[num_unique_hits++] = e;
+                    layer_used_slots[n_used_slots++] = slot;
+                }
+                hit_tok[e][c] = t;
+                hit_w[e][c] = h_b_weights_[t * S::kTopK + k];
+                hit_cnt[e] = c + 1u;
                 ++n_hit;
                 ++stats_.expert_cache_hits;
             } else {
-                if (miss_by_exp[e].empty()) active_miss_exps.push_back(e);
-                miss_by_exp[e].emplace_back(t, h_b_weights_[t * S::kTopK + k]);
+                const uint8_t c = miss_cnt[e];
+                if (c == 0) active_miss_exps[num_unique_misses++] = e;
+                miss_tok[e][c] = t;
+                miss_w[e][c] = h_b_weights_[t * S::kTopK + k];
+                miss_cnt[e] = c + 1u;
                 ++n_miss;
-                any_miss = true;
                 ++stats_.expert_cache_misses;
             }
         }
@@ -893,52 +994,68 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         tok_has_miss[t] = n_miss > 0 ? 1 : 0;
     }
 
-    if (!cuda_copy_h2d_async(d_b_slot_ptrs_, h_b_slot_ptrs_, batch * S::kTopK * sizeof(const uint8_t*), stream_, err)) return false;
-    if (!cuda_copy_h2d_async(d_b_hit_weights_, h_b_hit_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
-
-    for (uint32_t t = 0; t < batch; ++t) {
-        if (tok_n_hit[t] > 0) {
-            if (!ops::nvfp4_experts_topk(d_b_slot_ptrs_ + t * S::kTopK,
-                                         d_b_hit_weights_ + t * S::kTopK,
-                                         d_b_mixed_ + t * S::kHiddenSize,
-                                         d_moe_inter_,
-                                         d_b_block_out_ + t * S::kHiddenSize,
-                                         tok_n_hit[t], S::kHiddenSize, S::kMoeInter,
-                                         S::kGateDataOff, S::kGateScaleOff,
-                                         S::kUpDataOff, S::kUpScaleOff,
-                                         S::kDownDataOff, S::kDownScaleOff,
-                                         S::kMetaOff, stream_, err)) {
-                return false;
-            }
+    // Launch grouped GPU hits IMMEDIATELY (Blackwell Tensor Core grouped NVFP4!)
+    uint32_t total_hit_pairs = 0;
+    for (uint32_t u = 0; u < num_unique_hits; ++u) {
+        const uint32_t e = active_hit_exps[u];
+        const uint32_t gid = layer_idx * S::kNumExperts + e;
+        const int32_t slot = expert_to_slot_[gid];
+        h_g_unique_slots_[u] = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
+        h_g_unique_off_[u] = total_hit_pairs;
+        const uint32_t cnt = hit_cnt[e];
+        h_g_unique_cnt_[u] = cnt;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            h_g_pair_tok_[total_hit_pairs] = hit_tok[e][i];
+            h_g_pair_w_[total_hit_pairs] = hit_w[e][i];
+            ++total_hit_pairs;
         }
     }
 
-    // 4. Execute grouped CPU misses (reads each unique missed expert's weights ONCE across all tokens!)
-    if (any_miss) {
-        const auto t_cpu0 = std::chrono::steady_clock::now();
-        std::memset(h_b_cpu_out_, 0, batch * S::kHiddenSize * sizeof(float));
-        const float* x_ptrs[kMaxPrefillBatch];
-        float w_buf[kMaxPrefillBatch];
-        float* out_ptrs[kMaxPrefillBatch];
-
-        for (uint32_t e : active_miss_exps) {
-            const auto& list = miss_by_exp[e];
-            const uint32_t nt = static_cast<uint32_t>(list.size());
-            for (uint32_t i = 0; i < nt; ++i) {
-                const uint32_t t = list[i].first;
-                x_ptrs[i] = h_b_mixed_ + t * S::kHiddenSize;
-                w_buf[i] = list[i].second;
-                out_ptrs[i] = h_b_cpu_out_ + t * S::kHiddenSize;
-            }
-            const uint32_t gid = layer_idx * S::kNumExperts + e;
-            const uint8_t* host_slot = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-            cpu_pool_.run_single_expert_batched(host_slot, x_ptrs, w_buf, out_ptrs, nt,
-                                                S::kHiddenSize, S::kMoeInter,
-                                                S::kGateDataOff, S::kGateScaleOff,
-                                                S::kUpDataOff, S::kUpScaleOff,
-                                                S::kDownDataOff, S::kDownScaleOff,
-                                                S::kMetaOff);
+    if (num_unique_hits > 0) {
+        if (!cuda_copy_h2d_async(d_g_unique_slots_, h_g_unique_slots_, num_unique_hits * sizeof(const uint8_t*), stream_, err)) return false;
+        if (!cuda_copy_h2d_async(d_g_unique_off_, h_g_unique_off_, num_unique_hits * sizeof(uint32_t), stream_, err)) return false;
+        if (!cuda_copy_h2d_async(d_g_unique_cnt_, h_g_unique_cnt_, num_unique_hits * sizeof(uint32_t), stream_, err)) return false;
+        if (!cuda_copy_h2d_async(d_g_pair_tok_, h_g_pair_tok_, total_hit_pairs * sizeof(uint32_t), stream_, err)) return false;
+        if (!cuda_copy_h2d_async(d_g_pair_w_, h_g_pair_w_, total_hit_pairs * sizeof(float), stream_, err)) return false;
+        if (!ops::nvfp4_experts_batch_grouped(d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, num_unique_hits,
+                                              d_g_pair_tok_, d_g_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                                              batch, S::kHiddenSize, S::kMoeInter,
+                                              S::kGateDataOff, S::kGateScaleOff,
+                                              S::kUpDataOff, S::kUpScaleOff,
+                                              S::kDownDataOff, S::kDownScaleOff,
+                                              S::kMetaOff, stream_, err)) {
+            return false;
         }
+    }
+
+    // 4. Execute ALL unique missed experts on 12-thread P+E AVX-VNNI CPU pool in just 2 barriers total!
+    if (num_unique_misses > 0) {
+        const auto t_cpu0 = std::chrono::steady_clock::now();
+        const uint8_t* m_slots[S::kNumExperts];
+        uint32_t m_off[S::kNumExperts];
+        uint32_t m_cnt[S::kNumExperts];
+        uint32_t m_ptok[kMaxPrefillBatch * S::kTopK];
+        float m_pw[kMaxPrefillBatch * S::kTopK];
+        uint32_t total_miss_pairs = 0;
+        for (uint32_t u = 0; u < num_unique_misses; ++u) {
+            const uint32_t e = active_miss_exps[u];
+            const uint32_t gid = layer_idx * S::kNumExperts + e;
+            m_slots[u] = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+            m_off[u] = total_miss_pairs;
+            const uint32_t cnt = miss_cnt[e];
+            m_cnt[u] = cnt;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                m_ptok[total_miss_pairs] = miss_tok[e][i];
+                m_pw[total_miss_pairs] = miss_w[e][i];
+                ++total_miss_pairs;
+            }
+        }
+        cpu_pool_.run_grouped_misses(m_slots, m_off, m_cnt, num_unique_misses, m_ptok, m_pw,
+                                     h_b_mixed_, h_b_cpu_out_, batch, S::kHiddenSize, S::kMoeInter,
+                                     S::kGateDataOff, S::kGateScaleOff,
+                                     S::kUpDataOff, S::kUpScaleOff,
+                                     S::kDownDataOff, S::kDownScaleOff,
+                                     S::kMetaOff);
         stats_.miss_h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
         if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
     }
@@ -954,20 +1071,36 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         }
     }
 
-    // 6. Async Second-Chance Clock promotion: rank misses by hits in this batch & warm up to 8 slots/layer!
-    if (!active_miss_exps.empty() && n_slots >= S::kTopK) {
-        std::sort(active_miss_exps.begin(), active_miss_exps.end(), [&](uint32_t a, uint32_t b) {
-            return miss_by_exp[a].size() > miss_by_exp[b].size();
+    // 6. Async Second-Chance Clock promotion:
+    //    - While VRAM cache still has empty slots (cold warmup): fill up to 8 slots/layer.
+    //    - Once full: require 2-hit admission (or >=2 tokens in this batch) and cap at 1 promo/layer
+    //      so synchronous bounce-memcpy never stalls the verify loop!
+    if (num_unique_misses > 0 && n_slots >= S::kTopK) {
+        std::sort(active_miss_exps, active_miss_exps + num_unique_misses, [&](uint32_t a, uint32_t b) {
+            return miss_cnt[a] > miss_cnt[b];
         });
 
         auto is_used = [&](int32_t s) {
-            for (int32_t u : layer_used_slots) if (u == s) return true;
+            for (uint32_t i = 0; i < n_used_slots; ++i) if (layer_used_slots[i] == s) return true;
             for (const auto& ps : promo_ring_) if (ps.active && static_cast<int32_t>(ps.vram_slot) == s) return true;
             return false;
         };
 
-        for (uint32_t e : active_miss_exps) {
+        const bool cache_full = (free_slot_cursor_ >= n_slots);
+        uint32_t promoted_this_layer = 0;
+        const uint32_t max_promo = cache_full ? 1u : 8u;
+
+        for (uint32_t mi = 0; mi < num_unique_misses && promoted_this_layer < max_promo; ++mi) {
+            const uint32_t e = active_miss_exps[mi];
             const uint32_t gid = layer_idx * S::kNumExperts + e;
+
+            if (cache_full && miss_cnt[e] < 2u) {
+                if (miss_seen_bit_[gid] == 0) {
+                    miss_seen_bit_[gid] = 1;
+                    continue;
+                }
+                miss_seen_bit_[gid] = 0;
+            }
 
             bool in_flight = false;
             PromoSlot* free_ps = nullptr;
@@ -1015,22 +1148,49 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             free_ps->vram_slot = static_cast<uint32_t>(victim);
             free_ps->expert_gid = gid;
             free_ps->active = true;
+            ++promoted_this_layer;
         }
     }
     return true;
 }
 
-bool Qwen4Engine::forward_chunk(const int32_t* token_ids, uint32_t batch, bool compute_last_logits, std::string& err) {
+bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
+                                uint32_t batch,
+                                bool compute_last_logits,
+                                std::string& err,
+                                bool verify_mode) {
     using S = Qwen4A3BShape;
     if (batch == 0) return true;
-    if (batch == 1) return forward_token(token_ids[0], compute_last_logits, err);
+    if (batch == 1 && !verify_mode) return forward_token(token_ids[0], compute_last_logits, err);
     if (pos_ < 0 || static_cast<uint32_t>(pos_) + batch > max_ctx_) {
         err = "context length exceeded in forward_chunk";
+        return false;
+    }
+    if (verify_mode && (!drafter_ || batch > kMaxVerifyWindow)) {
+        err = "invalid verify_mode batch size";
         return false;
     }
 
     const float eps = w_->config.rms_norm_eps;
     const int32_t base_pos = pos_;
+
+    // Snapshot all 30 GDN FP32 states before running a verify window (~0.15 ms D2D on GDDR7).
+    if (verify_mode) {
+        if (!cuda_copy_d2d_async(d_verify_gdn_snap_, d_state_base_, gdn_state_total_bytes_, stream_, err)) return false;
+    }
+
+    auto fp8_proj = [&](const ops::Fp8Matrix& m, const float* x, float* y) -> bool {
+        if (batch <= 8u) {
+            return ops::gemv_fp8_batch(m, x, y, batch, stream_, err);
+        }
+        return blas_.gemm_fp8_batch(m, x, y, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err);
+    };
+    auto bf16_proj = [&](const uint16_t* m, const float* x, float* y, uint32_t rows, uint32_t cols) -> bool {
+        if (batch <= 8u) {
+            return ops::gemv_bf16_batch(m, x, y, batch, rows, cols, stream_, err);
+        }
+        return blas_.gemm_bf16_batch(m, x, y, batch, rows, cols, d_x_bf16_scratch_, stream_, err);
+    };
 
     // 1. Compute all PLE row IDs & gather embeddings into persistent pinned host buffers
     std::vector<uint64_t> ple_rows(batch * S::kPleNumHeads);
@@ -1063,17 +1223,26 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids, uint32_t batch, bool c
     uint32_t gdn_idx = 0;
     uint32_t qsa_idx = 0;
 
+    auto prof_start = [&]() {
+        if (profile_ && verify_mode) (void) cuda_event_record(ev_a_, stream_, err);
+    };
+    auto prof_end = [&](double& acc) {
+        if (profile_ && verify_mode) {
+            (void) cuda_event_record(ev_b_, stream_, err);
+            acc += cuda_event_elapsed_ms(ev_a_, ev_b_);
+        }
+    };
+
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
         const auto& lw = w_->layers[l];
 
         // Layer 1 PLE block (batched key/val GEMMs + sequential dilated conv)
         if (l == S::kPleLayerIndex) {
+            prof_start();
             if (!kernels::ple_dequant_fp8(d_b_ple_fp8_, w_->ple.weight_scale, d_b_tmp2048_, batch * S::kPleEmbedDim, stream_, err))
                 return false;
-            if (!blas_.gemm_fp8_batch(w_->ple_key_proj, d_b_tmp2048_, d_b_tmp8192_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
-            if (!blas_.gemm_fp8_batch(w_->ple_val_proj, d_b_tmp2048_, d_b_block_out_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
+            if (!fp8_proj(w_->ple_key_proj, d_b_tmp2048_, d_b_tmp8192_)) return false;
+            if (!fp8_proj(w_->ple_val_proj, d_b_tmp2048_, d_b_block_out_)) return false;
             for (uint32_t t = 0; t < batch; ++t) {
                 float* Rt = d_b_R_ + t * S::kHcStreamDim;
                 if (!kernels::rmsnorm_per_stream(d_b_tmp8192_ + t * S::kHcStreamDim, w_->ple_norm_key,
@@ -1089,58 +1258,82 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids, uint32_t batch, bool c
                 if (!kernels::ple_dilated_conv_residual(d_ple_hist_, d_ple_norm_, w_->ple_conv1d, d_ple_gated_, Rt,
                                                         S::kHcStreamDim, stream_, err))
                     return false;
+                if (verify_mode && t + 1u < batch) {
+                    if (!cuda_copy_d2d_async(d_verify_small_snaps_[t] + ple_hist_small_off_, d_ple_hist_,
+                                             static_cast<uint64_t>(S::kHcStreamDim) * 9u * sizeof(float), stream_, err)) {
+                        return false;
+                    }
+                }
             }
+            prof_end(stats_.prof_ple_gpu_ms);
         }
 
-        // Attention Hyper-Connection Read (batched cuBLAS)
+        // Attention Hyper-Connection Read
+        prof_start();
         if (!run_hyper_conn_read_batch(lw.attn_hc, batch, /*has_inject=*/true, err)) return false;
+        prof_end(stats_.prof_hc_ms);
 
         if (!lw.is_qsa) {
-            // Gated DeltaNet: ALL 5 dense projections batched via cuBLAS Tensor Cores!
-            if (!blas_.gemm_fp8_batch(lw.gdn_qkv, d_b_mixed_, d_b_tmp8192_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
-            if (!blas_.gemm_fp8_batch(lw.gdn_z, d_b_mixed_, d_b_tmp4096_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
-            if (!blas_.gemm_bf16_batch(lw.gdn_in_a, d_b_mixed_, d_b_small_a_, batch, S::kGdnValHeads, S::kHiddenSize,
-                                       d_x_bf16_scratch_, stream_, err))
-                return false;
-            if (!blas_.gemm_bf16_batch(lw.gdn_in_b, d_b_mixed_, d_b_small_b_, batch, S::kGdnValHeads, S::kHiddenSize,
-                                       d_x_bf16_scratch_, stream_, err))
-                return false;
+            // Gated DeltaNet
+            prof_start();
+            if (!fp8_proj(lw.gdn_qkv, d_b_mixed_, d_b_tmp8192_)) return false;
+            if (!fp8_proj(lw.gdn_z, d_b_mixed_, d_b_tmp4096_)) return false;
+            if (!bf16_proj(lw.gdn_in_a, d_b_mixed_, d_b_small_a_, S::kGdnValHeads, S::kHiddenSize)) return false;
+            if (!bf16_proj(lw.gdn_in_b, d_b_mixed_, d_b_small_b_, S::kGdnValHeads, S::kHiddenSize)) return false;
+
+            // Prepare all `batch` tokens' conv+silu+preprocess, then run ONE register-resident gdn_recurrent_window!
+            float* qkv_base = verify_mode
+                ? (d_verify_gdn_qkv_ + static_cast<size_t>(gdn_idx) * kMaxVerifyWindow * S::kGdnQkvDim)
+                : d_b_xn_;      // [batch, 8192] free during GDN attention!
+            float* gate_base = verify_mode
+                ? (d_verify_gdn_gate_ + static_cast<size_t>(gdn_idx) * kMaxVerifyWindow * S::kGdnValHeads)
+                : d_b_small_a_; // overwritten in-place after alpha read
+            float* beta_base = verify_mode
+                ? (d_verify_gdn_beta_ + static_cast<size_t>(gdn_idx) * kMaxVerifyWindow * S::kGdnValHeads)
+                : d_b_small_b_; // overwritten in-place after beta_in read
 
             for (uint32_t t = 0; t < batch; ++t) {
+                float* qkv_dst = qkv_base + static_cast<size_t>(t) * S::kGdnQkvDim;
+                float* gate_dst = gate_base + static_cast<size_t>(t) * S::kGdnValHeads;
+                float* beta_dst = beta_base + static_cast<size_t>(t) * S::kGdnValHeads;
                 if (!kernels::gdn_conv_silu(d_gdn_conv_hist_[gdn_idx], d_b_tmp8192_ + t * S::kGdnQkvDim,
-                                            lw.gdn_conv1d, d_gdn_qkv_, S::kGdnQkvDim, stream_, err))
+                                            lw.gdn_conv1d, qkv_dst, S::kGdnQkvDim, stream_, err))
                     return false;
-                float* d_q = d_gdn_qkv_;
-                float* d_k = d_gdn_qkv_ + S::kGdnKeyDim;
-                float* d_v = d_gdn_qkv_ + 2u * S::kGdnKeyDim;
-                if (!kernels::gdn_preprocess(d_q, d_k, d_b_small_a_ + t * S::kGdnValHeads,
+                if (verify_mode && t + 1u < batch) {
+                    if (!cuda_copy_d2d_async(d_verify_small_snaps_[t] + gdn_conv_small_off_[gdn_idx],
+                                             d_gdn_conv_hist_[gdn_idx],
+                                             static_cast<uint64_t>(S::kGdnQkvDim) * 3u * sizeof(float), stream_, err)) {
+                        return false;
+                    }
+                }
+                if (!kernels::gdn_preprocess(qkv_dst, qkv_dst + S::kGdnKeyDim,
+                                             d_b_small_a_ + t * S::kGdnValHeads,
                                              d_b_small_b_ + t * S::kGdnValHeads, lw.gdn_dt_bias, lw.gdn_a_negexp,
-                                             d_gdn_gate_, d_gdn_beta_, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
+                                             gate_dst, beta_dst, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
                                              eps, stream_, err))
                     return false;
-                if (!kernels::gdn_recurrent_step(d_gdn_state_[gdn_idx], d_q, d_k, d_v, d_gdn_gate_, d_gdn_beta_,
-                                                 d_gdn_attn_, S::kGdnKeyHeads, S::kGdnValHeads, stream_, err))
-                    return false;
-                if (!kernels::gdn_out_norm_gate(d_gdn_attn_, d_b_tmp4096_ + t * S::kGdnValDim, lw.gdn_norm,
-                                                d_b_tmp4096_ + t * S::kGdnValDim, S::kGdnValHeads, S::kGdnHeadDim,
-                                                eps, stream_, err))
-                    return false;
             }
-            if (!blas_.gemm_fp8_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
+            // Write batched attn outputs into d_b_hc_gate_ (32 x 8192 free during GDN!) -> 1 kernel, 1 state read/write!
+            if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], qkv_base, gate_base, beta_base, d_b_hc_gate_,
+                                               batch, S::kGdnQkvDim, S::kGdnKeyDim,
+                                               S::kGdnKeyHeads, S::kGdnValHeads, stream_, err)) {
                 return false;
+            }
+            if (!kernels::gdn_out_norm_gate(d_b_hc_gate_, d_b_tmp4096_, lw.gdn_norm,
+                                            d_b_tmp4096_, S::kGdnValHeads, S::kGdnHeadDim,
+                                            eps, stream_, err, batch)) {
+                return false;
+            }
+            if (!fp8_proj(lw.gdn_out, d_b_tmp4096_, d_b_block_out_)) return false;
+            prof_end(stats_.prof_gdn_ms);
             ++gdn_idx;
         } else {
-            // QSA: ALL 5 dense projections batched via cuBLAS Tensor Cores!
-            if (!blas_.gemm_fp8_batch(lw.qsa_q, d_b_mixed_, d_b_tmp8192_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
-            if (!blas_.gemm_fp8_batch(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
-            if (!blas_.gemm_fp8_batch(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
-            if (!blas_.gemm_fp8_batch(lw.idx_qk, d_b_mixed_, d_b_tmp512_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
+            // QSA
+            prof_start();
+            if (!fp8_proj(lw.qsa_q, d_b_mixed_, d_b_tmp8192_)) return false;
+            if (!fp8_proj(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_)) return false;
+            if (!fp8_proj(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_)) return false;
+            if (!fp8_proj(lw.idx_qk, d_b_mixed_, d_b_tmp512_)) return false;
 
             const int32_t budget = static_cast<int32_t>(w_->config.indexer_budget);
             for (uint32_t t = 0; t < batch; ++t) {
@@ -1159,6 +1352,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids, uint32_t batch, bool c
                                                    S::kIdxHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
                                                    stream_, err))
                     return false;
+                if (verify_mode && t + 1u < batch) {
+                    if (!cuda_copy_d2d_async(d_verify_small_snaps_[t] + idx_tail_small_off_[qsa_idx],
+                                             d_idx_tail_[qsa_idx], 3ull * S::kIdxHeadDim * sizeof(float), stream_, err)) {
+                        return false;
+                    }
+                }
 
                 const int32_t seq_len = cur_pos + 1;
                 const int32_t* sel_ptr = nullptr;
@@ -1180,45 +1379,310 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids, uint32_t batch, bool c
                                                       S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err))
                     return false;
             }
-            if (!blas_.gemm_fp8_batch(lw.qsa_o, d_b_tmp4096_, d_b_block_out_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
-                return false;
+            if (!fp8_proj(lw.qsa_o, d_b_tmp4096_, d_b_block_out_)) return false;
+            prof_end(stats_.prof_qsa_ms);
             ++qsa_idx;
         }
 
-        // Attention HC Write + MLP HC Read (batched cuBLAS)
-        for (uint32_t t = 0; t < batch; ++t) {
-            if (!kernels::gr_post_residual(d_b_R_ + t * S::kHcStreamDim, d_b_block_out_ + t * S::kHiddenSize,
-                                           d_b_hc_inject_ + t * S::kHcCount, S::kHiddenSize, S::kHcCount, stream_, err))
-                return false;
-        }
+        // Attention HC Write + MLP HC Read (single batched launches!)
+        prof_start();
+        if (!kernels::gr_post_residual(d_b_R_, d_b_block_out_, d_b_hc_inject_, S::kHiddenSize, S::kHcCount, stream_, err, batch))
+            return false;
         if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, err)) return false;
+        prof_end(stats_.prof_hc_ms);
 
-        // Batched MoE
+        // Batched MoE (grouped GPU hits + grouped CPU misses)
+        prof_start();
         if (!resolve_and_run_moe_batch(l, batch, err)) return false;
+        prof_end(stats_.prof_moe_gpu_ms);
 
-        // MLP HC Write
-        for (uint32_t t = 0; t < batch; ++t) {
-            if (!kernels::gr_post_residual(d_b_R_ + t * S::kHcStreamDim, d_b_block_out_ + t * S::kHiddenSize,
-                                           d_b_hc_inject_ + t * S::kHcCount, S::kHiddenSize, S::kHcCount, stream_, err))
-                return false;
+        // MLP HC Write (single batched launch!)
+        prof_start();
+        if (!kernels::gr_post_residual(d_b_R_, d_b_block_out_, d_b_hc_inject_, S::kHiddenSize, S::kHcCount, stream_, err, batch))
+            return false;
+        prof_end(stats_.prof_hc_ms);
+
+        // Record DFlash2 target taps at tapped layers (e.g. [19, 23, 27, 31, 35])
+        if (drafter_) {
+            const int slot = drafter_->tap_slot(l);
+            if (slot >= 0) {
+                if (!drafter_->record_tap(d_b_R_, batch, static_cast<uint32_t>(slot), stream_, err)) return false;
+            }
         }
     }
 
-    if (compute_last_logits) {
-        // Only run final_hc_mixer + lm_head on the last token of the chunk!
-        const float* last_R = d_b_R_ + (batch - 1u) * S::kHcStreamDim;
-        const auto& hc = w_->final_hc_mixer;
-        if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
-        if (!ops::gemv_fp8(hc.down, d_xn_, d_hc_lo_, stream_, err)) return false;
-        if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return false;
-        if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return false;
-        if (!kernels::gr_pre_gated_mix(d_xn_, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
-        if (!ops::gemv_fp8(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
+    if (verify_mode) {
+        // Compute logits for ALL `batch` verify rows in ONE lm_head weight read!
+        prof_start();
+        if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, err)) return false;
+        if (!ops::gemv_fp8_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
+        prof_end(stats_.prof_lm_head_ms);
+    } else {
+        if (drafter_) {
+            if (!drafter_->commit(batch, base_pos, stream_, err)) return false;
+        }
+        if (compute_last_logits) {
+            const float* last_R = d_b_R_ + (batch - 1u) * S::kHcStreamDim;
+            const auto& hc = w_->final_hc_mixer;
+            if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
+            if (!ops::gemv_fp8(hc.down, d_xn_, d_hc_lo_, stream_, err)) return false;
+            if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return false;
+            if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return false;
+            if (!kernels::gr_pre_gated_mix(d_xn_, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
+            if (!ops::gemv_fp8(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
+        }
     }
 
     pos_ += static_cast<int32_t>(batch);
     for (uint32_t t = 0; t < batch; ++t) history_tokens_.push_back(token_ids[t]);
     stats_.tokens_processed += batch;
+    return true;
+}
+
+bool Qwen4Engine::rollback_verify_state(uint32_t accepted,
+                                        int32_t base_pos,
+                                        int32_t base_prev1,
+                                        int32_t base_prev2,
+                                        size_t base_hist_size,
+                                        const int32_t* verify_ids,
+                                        std::string& err) {
+    using S = Qwen4A3BShape;
+    // 1. Restore pre-verify 30-layer GDN states (~0.15 ms D2D)
+    if (!cuda_copy_d2d_async(d_state_base_, d_verify_gdn_snap_, gdn_state_total_bytes_, stream_, err)) return false;
+
+    // 2. Restore exact post-(accepted-1) conv_hist, ple_hist & idx_tail in ONE D2D copy (~0.008 ms!)
+    if (!cuda_copy_d2d_async(d_small_state_base_, d_verify_small_snaps_[accepted - 1u], small_state_bytes_, stream_, err))
+        return false;
+
+    // 3. Replay ONLY the accepted tokens' GDN recurrent updates in ONE register-resident launch per layer!
+    for (uint32_t g = 0; g < S::kNumGdnLayers; ++g) {
+        const float* qkv = d_verify_gdn_qkv_ + static_cast<size_t>(g) * kMaxVerifyWindow * S::kGdnQkvDim;
+        const float* gate = d_verify_gdn_gate_ + static_cast<size_t>(g) * kMaxVerifyWindow * S::kGdnValHeads;
+        const float* beta = d_verify_gdn_beta_ + static_cast<size_t>(g) * kMaxVerifyWindow * S::kGdnValHeads;
+        if (!kernels::gdn_recurrent_window(d_gdn_state_[g], qkv, gate, beta, nullptr,
+                                           accepted, S::kGdnQkvDim, S::kGdnKeyDim,
+                                           S::kGdnKeyHeads, S::kGdnValHeads, stream_, err)) {
+            return false;
+        }
+    }
+
+    // 4. Rewind host position, history & n-gram predecessors
+    pos_ = base_pos + static_cast<int32_t>(accepted);
+    history_tokens_.resize(base_hist_size + accepted);
+    prev_tok1_ = base_prev1;
+    prev_tok2_ = base_prev2;
+    for (uint32_t t = 0; t < accepted; ++t) {
+        prev_tok2_ = prev_tok1_;
+        prev_tok1_ = verify_ids[t];
+    }
+    return true;
+}
+
+bool Qwen4Engine::speculative_step(int32_t anchor_tok,
+                                   uint32_t max_new_tokens,
+                                   const SamplingParams& params,
+                                   const std::vector<int32_t>& recent_tokens,
+                                   std::vector<int32_t>& out_tokens,
+                                   std::string& err) {
+    using S = Qwen4A3BShape;
+    using Clock = std::chrono::steady_clock;
+    out_tokens.clear();
+    if (max_new_tokens == 0) return true;
+
+    // Fallback to single-token decode if no drafter, only 1 token left, or near context limit
+    if (!has_drafter() || max_new_tokens <= 1u || pos_ + 2 > static_cast<int32_t>(max_ctx_)) {
+        if (!forward_token(anchor_tok, /*compute_logits=*/true, err)) return false;
+        int32_t next_tok = -1;
+        if (!sample_next(params, recent_tokens, next_tok, err)) return false;
+        out_tokens.push_back(next_tok);
+        return true;
+    }
+
+    const uint32_t B = std::min<uint32_t>(drafter_->block_size(), spec_window_);
+    const uint32_t rem_ctx = static_cast<uint32_t>(max_ctx_ - static_cast<uint32_t>(pos_));
+    const uint32_t V = std::min<uint32_t>({B, max_new_tokens, rem_ctx});
+    const uint32_t n_draft_verify = V - 1u;
+
+    // 1. Parallel DFlash2 draft (produces B-1 = 7 draft proposals)
+    int32_t draft_ids[16]{};
+    const auto t_d0 = Clock::now();
+    if (!drafter_->draft(anchor_tok, pos_, *w_, d_logits_, stream_, draft_ids, err)) return false;
+    stats_.prof_dflash_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+
+    // 2. Build verify window [anchor_tok, draft_0, ..., draft_{V-2}] and save pre-verify host metadata
+    int32_t verify_ids[kMaxVerifyWindow]{};
+    verify_ids[0] = anchor_tok;
+    for (uint32_t i = 0; i < n_draft_verify; ++i) {
+        verify_ids[1u + i] = draft_ids[i];
+    }
+
+    const int32_t base_pos = pos_;
+    const int32_t base_prev1 = prev_tok1_;
+    const int32_t base_prev2 = prev_tok2_;
+    const size_t base_hist_size = history_tokens_.size();
+
+    // 3. Exact V-token target verification pass (single lm_head weight read for all V rows!)
+    const auto t_v0 = Clock::now();
+    if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true)) return false;
+
+    uint32_t matched_drafts = 0;
+    int32_t bonus_tok = -1;
+
+    if (params.temperature <= 0.0f && params.repetition_penalty == 1.0f) {
+        // Exact lossless greedy verification on GPU (32-byte D2H!)
+        for (uint32_t r = 0; r < V; ++r) {
+            if (!kernels::argmax_f32(d_logits_ + static_cast<size_t>(r) * S::kVocabSize, S::kVocabSize,
+                                     d_verify_argmax_ids_ + r, stream_, err)) {
+                return false;
+            }
+        }
+        if (!cuda_copy_d2h_async(h_verify_argmax_ids_, d_verify_argmax_ids_, V * sizeof(int32_t), stream_, err))
+            return false;
+        if (!cuda_stream_sync(stream_, err)) return false;
+
+        for (uint32_t r = 0; r < n_draft_verify; ++r) {
+            if (h_verify_argmax_ids_[r] == draft_ids[r]) {
+                ++matched_drafts;
+            } else {
+                bonus_tok = h_verify_argmax_ids_[r];
+                break;
+            }
+        }
+        if (bonus_tok < 0) {
+            bonus_tok = h_verify_argmax_ids_[n_draft_verify];
+        }
+    } else {
+        // Exact lossless speculative rejection sampling for deterministic point-mass drafter q(d)=1:
+        // Accept draft `d` with prob p(d); on reject, sample from p(x) with p(d)=0 renormalized!
+        std::vector<float> all_logits(static_cast<size_t>(V) * S::kVocabSize);
+        if (!cuda_copy_d2h_async(all_logits.data(), d_logits_, all_logits.size() * sizeof(float), stream_, err))
+            return false;
+        if (!cuda_stream_sync(stream_, err)) return false;
+
+        std::vector<int32_t> cur_recent = recent_tokens;
+        auto build_dist = [&](uint32_t r, std::vector<std::pair<float, int32_t>>& dist_out) {
+            float* lr = all_logits.data() + static_cast<size_t>(r) * S::kVocabSize;
+            if (params.repetition_penalty != 1.0f) {
+                const float rp = params.repetition_penalty;
+                for (int32_t t : cur_recent) {
+                    if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
+                        lr[t] = (lr[t] > 0.0f) ? (lr[t] / rp) : (lr[t] * rp);
+                    }
+                }
+            }
+            if (params.temperature <= 0.0f) {
+                const int32_t best = static_cast<int32_t>(std::max_element(lr, lr + S::kVocabSize) - lr);
+                dist_out = {{1.0f, best}};
+                return;
+            }
+            const uint32_t k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
+                                   ? static_cast<uint32_t>(params.top_k)
+                                   : 64u;
+            dist_out.clear();
+            dist_out.reserve(S::kVocabSize);
+            for (uint32_t i = 0; i < S::kVocabSize; ++i) dist_out.emplace_back(lr[i], static_cast<int32_t>(i));
+            std::nth_element(dist_out.begin(), dist_out.begin() + k, dist_out.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            dist_out.resize(k);
+            std::sort(dist_out.begin(), dist_out.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            const float inv_t = 1.0f / params.temperature;
+            const float ml = dist_out[0].first;
+            float sum = 0.0f;
+            for (auto& pr : dist_out) {
+                pr.first = std::exp((pr.first - ml) * inv_t);
+                sum += pr.first;
+            }
+            for (auto& pr : dist_out) pr.first /= sum;
+            if (params.top_p < 1.0f) {
+                float cum = 0.0f;
+                uint32_t cut = k;
+                for (uint32_t i = 0; i < k; ++i) {
+                    cum += dist_out[i].first;
+                    if (cum >= params.top_p) { cut = i + 1u; break; }
+                }
+                dist_out.resize(cut);
+                float nsum = 0.0f;
+                for (const auto& pr : dist_out) nsum += pr.first;
+                for (auto& pr : dist_out) pr.first /= nsum;
+            }
+        };
+
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+        std::vector<std::pair<float, int32_t>> dist;
+        for (uint32_t r = 0; r < n_draft_verify; ++r) {
+            build_dist(r, dist);
+            const int32_t d = draft_ids[r];
+            float pd = 0.0f;
+            for (const auto& pr : dist) {
+                if (pr.second == d) { pd = pr.first; break; }
+            }
+            if (u01(rng_) < pd) {
+                ++matched_drafts;
+                cur_recent.push_back(d);
+            } else {
+                // Sample from residual (p with d removed, renormalized)
+                float rem = 0.0f;
+                for (const auto& pr : dist) if (pr.second != d) rem += pr.first;
+                if (rem <= 0.0f) {
+                    bonus_tok = d;
+                } else {
+                    float draw = u01(rng_) * rem;
+                    bonus_tok = dist.back().second;
+                    for (const auto& pr : dist) {
+                        if (pr.second == d) continue;
+                        draw -= pr.first;
+                        if (draw <= 0.0f) { bonus_tok = pr.second; break; }
+                    }
+                }
+                break;
+            }
+        }
+        if (bonus_tok < 0) {
+            build_dist(n_draft_verify, dist);
+            float draw = u01(rng_);
+            bonus_tok = dist.back().second;
+            for (const auto& pr : dist) {
+                draw -= pr.first;
+                if (draw <= 0.0f) { bonus_tok = pr.second; break; }
+            }
+        }
+    }
+    stats_.prof_dflash_verify_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
+
+    // 4. Stop cleanly if any accepted draft token is EOS/EOT
+    uint32_t accepted = matched_drafts + 1u;  // target positions to keep: anchor + accepted drafts before EOS
+    bool stopped_on_draft_eos = false;
+    for (uint32_t i = 0; i < matched_drafts; ++i) {
+        const int32_t dt = draft_ids[i];
+        out_tokens.push_back(dt);
+        if (dt == S::kEosTokenId || dt == S::kEotTokenId) {
+            accepted = i + 1u;  // keep anchor + drafts before EOS (do not keep EOS in target state!)
+            stopped_on_draft_eos = true;
+            break;
+        }
+    }
+    if (!stopped_on_draft_eos) {
+        out_tokens.push_back(bonus_tok);
+    }
+
+    // 5. Fast GPU rollback if accepted < V (~0.4 ms; 0.0 ms when all 7 drafts match!)
+    if (accepted < V) {
+        const auto t_r0 = Clock::now();
+        if (!rollback_verify_state(accepted, base_pos, base_prev1, base_prev2, base_hist_size, verify_ids, err)) {
+            return false;
+        }
+        stats_.prof_dflash_rollback_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
+    }
+
+    // 6. Commit the `accepted` real target taps into DFlash2's KV ring (overwrites temporary draft K/V!)
+    const auto t_c0 = Clock::now();
+    if (!drafter_->commit(accepted, base_pos, stream_, err)) return false;
+    stats_.prof_dflash_commit_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_c0).count();
+
+    ++stats_.spec_rounds;
+    stats_.spec_drafted += n_draft_verify;
+    stats_.spec_accepted += (accepted - 1u);
     return true;
 }
 

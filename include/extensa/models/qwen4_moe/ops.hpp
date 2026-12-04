@@ -13,7 +13,7 @@ bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev,
                                 void* stream,
                                 std::string& err);
 
-// Per-stream RMSNorm: xn[c, d] = RMSNorm(R[c], eps) * gamma[c, d] for c = 0..hc-1.
+// Per-stream RMSNorm (batched across `batch` tokens): xn[b, c, d] = RMSNorm(R[b, c], eps) * gamma[c, d].
 bool rmsnorm_per_stream(const float* in_dev,
                         const float* gamma_dev,
                         float* out_dev,
@@ -21,28 +21,31 @@ bool rmsnorm_per_stream(const float* in_dev,
                         uint32_t hc,
                         float eps,
                         void* stream,
-                        std::string& err);
+                        std::string& err,
+                        uint32_t batch = 1);
 
 // Hyper-connection post-down SiLU: lo[i] = silu(lo[i] / hc).
 bool gr_down_silu(float* lo_dev, uint32_t hc_lr, uint32_t hc, void* stream, std::string& err);
 
-// Hyper-connection gated mix: mixed[d] = (1/hc) * sum_c xn[c,d] * sigmoid(gate[c,d]).
+// Hyper-connection gated mix (batched): mixed[b, d] = (1/hc) * sum_c xn[b, c, d] * sigmoid(gate[b, c, d]).
 bool gr_pre_gated_mix(const float* xn_dev,
                       const float* gate_dev,
                       float* mixed_dev,
                       uint32_t hidden,
                       uint32_t hc,
                       void* stream,
-                      std::string& err);
+                      std::string& err,
+                      uint32_t batch = 1);
 
-// Hyper-connection residual write: R[c, d] += block_out[d] * (2 * sigmoid(inject[c] / hc)).
+// Hyper-connection residual write (batched): R[b, c, d] += block_out[b, d] * (2 * sigmoid(inject[b, c] / hc)).
 bool gr_post_residual(float* R_dev,
                       const float* block_out_dev,
                       const float* inject_dev,
                       uint32_t hidden,
                       uint32_t hc,
                       void* stream,
-                      std::string& err);
+                      std::string& err,
+                      uint32_t batch = 1);
 
 // Dequantize 2048 FP8-E4M3 bytes * weight_scale -> FP32 [2048].
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev,
@@ -116,7 +119,23 @@ bool gdn_recurrent_step(float* state_dev,
                         void* stream,
                         std::string& err);
 
-// GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z).
+// Batched GDN recurrent window: keeps FP32 state [h_v, 128, 128] in registers across all `batch` tokens!
+// qkv_dev: [batch, qkv_stride] (Q at +0, K at +key_dim, V at +2*key_dim), gate/beta: [batch, h_v].
+// If attn_out_dev == nullptr (rollback replay mode), skips writing attention outputs!
+bool gdn_recurrent_window(float* state_dev,
+                          const float* qkv_dev,
+                          const float* gate_dev,
+                          const float* beta_dev,
+                          float* attn_out_dev,
+                          uint32_t batch,
+                          uint32_t qkv_stride,
+                          uint32_t key_dim,
+                          uint32_t h_k,
+                          uint32_t h_v,
+                          void* stream,
+                          std::string& err);
+
+// GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z), batched across `batch` tokens.
 bool gdn_out_norm_gate(const float* attn_dev,
                        const float* z_dev,
                        const float* gamma_dev,
@@ -125,7 +144,8 @@ bool gdn_out_norm_gate(const float* attn_dev,
                        uint32_t head_dim,
                        float eps,
                        void* stream,
-                       std::string& err);
+                       std::string& err,
+                       uint32_t batch = 1);
 
 // Lossless INT8 KV cache cell: 256 int8 values + 4 FP16 scales (one per 64 dims) = 264 bytes/head.
 // Layout per QSA layer:
@@ -203,12 +223,13 @@ bool qsa_gqa_decode_i8_gated(const float* q_dev,
                              void* stream,
                              std::string& err);
 
-// MoE router: softmax over 256 logits, top-8 with deterministic lower-ID tie-break, renormalized to sum to 1.
+// MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,
                      int32_t* ids_dev,
                      float* weights_dev,
                      void* stream,
-                     std::string& err);
+                     std::string& err,
+                     uint32_t batch = 1);
 
 // Shared expert SwiGLU: inter[i] = silu(gate[i]) * up[i].
 bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t n, void* stream, std::string& err);

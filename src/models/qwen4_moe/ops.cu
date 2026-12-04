@@ -66,18 +66,21 @@ __global__ void replicate_embed_kernel(const uint16_t* __restrict__ emb_bf16,
     }
 }
 
-// 1 block of 256 threads per stream (c = blockIdx.x).
+// 1 block of 256 threads per (stream c = blockIdx.x, token b = blockIdx.y).
 __global__ void rmsnorm_per_stream_kernel(const float* __restrict__ in,
                                           const float* __restrict__ gamma,
                                           float* __restrict__ out,
                                           uint32_t hidden,
+                                          uint32_t hc,
                                           float eps) {
     const uint32_t c = blockIdx.x;
+    const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    const size_t base = static_cast<size_t>(c) * hidden;
+    const size_t gamma_base = static_cast<size_t>(c) * hidden;
+    const size_t io_base = (static_cast<size_t>(b) * hc + c) * hidden;
     float sum_sq = 0.0f;
     for (uint32_t d = tid; d < hidden; d += 256u) {
-        const float x = in[base + d];
+        const float x = in[io_base + d];
         sum_sq += x * x;
     }
     __shared__ float smem[8];
@@ -91,7 +94,7 @@ __global__ void rmsnorm_per_stream_kernel(const float* __restrict__ in,
     __syncthreads();
     const float sc = inv_rms;
     for (uint32_t d = tid; d < hidden; d += 256u) {
-        out[base + d] = in[base + d] * sc * gamma[base + d];
+        out[io_base + d] = in[io_base + d] * sc * gamma[gamma_base + d];
     }
 }
 
@@ -108,13 +111,15 @@ __global__ void gr_pre_gated_mix_kernel(const float* __restrict__ xn,
                                         uint32_t hidden,
                                         uint32_t hc) {
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t b = blockIdx.y;
     if (d >= hidden) return;
+    const size_t b_hc = static_cast<size_t>(b) * hc * hidden;
     float acc = 0.0f;
     for (uint32_t c = 0; c < hc; ++c) {
-        const size_t idx = static_cast<size_t>(c) * hidden + d;
+        const size_t idx = b_hc + static_cast<size_t>(c) * hidden + d;
         acc += xn[idx] * sigmoidf(gate[idx]);
     }
-    mixed[d] = acc / static_cast<float>(hc);
+    mixed[static_cast<size_t>(b) * hidden + d] = acc / static_cast<float>(hc);
 }
 
 __global__ void gr_post_residual_kernel(float* __restrict__ R,
@@ -123,12 +128,13 @@ __global__ void gr_post_residual_kernel(float* __restrict__ R,
                                         uint32_t hidden,
                                         uint32_t hc) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t b = blockIdx.y;
     const uint32_t total = hidden * hc;
     if (i >= total) return;
     const uint32_t c = i / hidden;
     const uint32_t d = i % hidden;
-    const float w = 2.0f * sigmoidf(inject[c] / static_cast<float>(hc));
-    R[i] += block_out[d] * w;
+    const float w = 2.0f * sigmoidf(inject[static_cast<size_t>(b) * hc + c] / static_cast<float>(hc));
+    R[static_cast<size_t>(b) * total + i] += block_out[static_cast<size_t>(b) * hidden + d] * w;
 }
 
 __global__ void ple_dequant_fp8_kernel(const uint8_t* __restrict__ raw,
@@ -302,16 +308,83 @@ __global__ void gdn_recurrent_step_kernel(float* __restrict__ state,
     }
 }
 
-// 1 block of 128 threads per value head (blockIdx.x = 0..h_v-1).
+// Batched GDN recurrent window: keeps s_reg[4] IN REGISTERS across all `batch` tokens (8x less GDDR7 traffic!).
+__global__ void gdn_recurrent_window_kernel(float* __restrict__ state,
+                                            const float* __restrict__ qkv,
+                                            const float* __restrict__ gate,
+                                            const float* __restrict__ beta,
+                                            float* __restrict__ attn_out,
+                                            uint32_t batch,
+                                            uint32_t qkv_stride,
+                                            uint32_t key_dim,
+                                            uint32_t h_v,
+                                            uint32_t ratio_v_per_k) {
+    constexpr uint32_t S = 128u;
+    const uint32_t head = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t col = blockIdx.z * blockDim.y + threadIdx.y;
+    const uint32_t qh = head / ratio_v_per_k;
+
+    float* head_state = state + static_cast<size_t>(head) * S * S;
+    float s_reg[4];
+#pragma unroll
+    for (uint32_t r = 0; r < 4u; ++r) {
+        const uint32_t i = r * 32u + lane;
+        s_reg[r] = head_state[static_cast<size_t>(i) * S + col];
+    }
+
+    for (uint32_t t = 0; t < batch; ++t) {
+        const float* qt = qkv + static_cast<size_t>(t) * qkv_stride;
+        const float* kt = qt + key_dim;
+        const float* vt = qt + 2u * key_dim;
+        float k_reg[4], q_reg[4];
+#pragma unroll
+        for (uint32_t r = 0; r < 4u; ++r) {
+            const uint32_t i = r * 32u + lane;
+            k_reg[r] = kt[static_cast<size_t>(qh) * S + i];
+            q_reg[r] = qt[static_cast<size_t>(qh) * S + i];
+        }
+        const float g_val = expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float b_val = beta[static_cast<size_t>(t) * h_v + head];
+        float kv_part = 0.0f;
+#pragma unroll
+        for (uint32_t r = 0; r < 4u; ++r) kv_part = fmaf(s_reg[r], k_reg[r], kv_part);
+        const float kv_col = warp_sum(kv_part);
+        const float delta_col = (vt[static_cast<size_t>(head) * S + col] - g_val * kv_col) * b_val;
+
+        float attn_part = 0.0f;
+#pragma unroll
+        for (uint32_t r = 0; r < 4u; ++r) {
+            s_reg[r] = fmaf(k_reg[r], delta_col, g_val * s_reg[r]);
+            if (attn_out != nullptr) attn_part = fmaf(s_reg[r], q_reg[r], attn_part);
+        }
+        if (attn_out != nullptr) {
+            const float attn_col = warp_sum(attn_part);
+            if (lane == 0) {
+                attn_out[(static_cast<size_t>(t) * h_v + head) * S + col] = attn_col * 0.08838834764831844f;
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t r = 0; r < 4u; ++r) {
+        const uint32_t i = r * 32u + lane;
+        head_state[static_cast<size_t>(i) * S + col] = s_reg[r];
+    }
+}
+
+// 1 block of 128 threads per (value head h = blockIdx.x, token b = blockIdx.y).
 __global__ void gdn_out_norm_gate_kernel(const float* __restrict__ attn,
                                          const float* __restrict__ z,
                                          const float* __restrict__ gamma,
                                          float* __restrict__ out,
+                                         uint32_t h_v,
                                          uint32_t head_dim,
                                          float eps) {
     const uint32_t h = blockIdx.x;
+    const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    const size_t base = static_cast<size_t>(h) * head_dim;
+    const size_t base = (static_cast<size_t>(b) * h_v + h) * head_dim;
     const float x = (tid < head_dim) ? attn[base + tid] : 0.0f;
     float sum_sq = x * x;
     __shared__ float smem[4];
@@ -749,16 +822,20 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
     out[static_cast<size_t>(qh) * head_dim + tid] = attn_d * sigmoidf(gate_raw);
 }
 
-// 1 warp (32 threads), 256 experts -> 8 experts per lane, top-8 selection + renormalization.
+// 1 warp (32 threads) per token b = blockIdx.x, 256 experts -> 8 experts per lane, top-8 selection + renormalization.
 __global__ void moe_router_top8_kernel(const float* __restrict__ logits,
                                        int32_t* __restrict__ ids,
                                        float* __restrict__ weights) {
+    const uint32_t b = blockIdx.x;
+    const float* lr = logits + static_cast<size_t>(b) * 256u;
+    int32_t* id_out = ids + static_cast<size_t>(b) * 8u;
+    float* w_out = weights + static_cast<size_t>(b) * 8u;
     const uint32_t lane = threadIdx.x;
     float vals[8];
     float mx = -FLT_MAX;
 #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
-        vals[i] = logits[lane + i * 32u];
+        vals[i] = lr[lane + i * 32u];
         mx = fmaxf(mx, vals[i]);
     }
     mx = warp_max(mx);
@@ -799,14 +876,14 @@ __global__ void moe_router_top8_kernel(const float* __restrict__ logits,
         }
         if ((best_id & 31) == static_cast<int32_t>(lane)) {
             vals[best_id >> 5] = -INFINITY;
-            ids[rank] = best_id;
+            id_out[rank] = best_id;
             sel_sum += best;
         }
         if (rank == lane) sel_w = best;
     }
     sel_sum = fmaxf(warp_sum(sel_sum), 6.103515625e-5f);
     if (lane < 8u) {
-        weights[lane] = sel_w / sel_sum;
+        w_out[lane] = sel_w / sel_sum;
     }
 }
 
@@ -887,9 +964,9 @@ bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev, float* R_dev, uint
 }
 
 bool rmsnorm_per_stream(const float* in_dev, const float* gamma_dev, float* out_dev,
-                        uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err) {
-    rmsnorm_per_stream_kernel<<<hc, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        in_dev, gamma_dev, out_dev, hidden, eps);
+                        uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err, uint32_t batch) {
+    rmsnorm_per_stream_kernel<<<dim3(hc, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        in_dev, gamma_dev, out_dev, hidden, hc, eps);
     return check_launch("rmsnorm_per_stream", err);
 }
 
@@ -900,16 +977,16 @@ bool gr_down_silu(float* lo_dev, uint32_t hc_lr, uint32_t hc, void* stream, std:
 }
 
 bool gr_pre_gated_mix(const float* xn_dev, const float* gate_dev, float* mixed_dev,
-                      uint32_t hidden, uint32_t hc, void* stream, std::string& err) {
-    gr_pre_gated_mix_kernel<<<(hidden + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+                      uint32_t hidden, uint32_t hc, void* stream, std::string& err, uint32_t batch) {
+    gr_pre_gated_mix_kernel<<<dim3((hidden + 255u) / 256u, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         xn_dev, gate_dev, mixed_dev, hidden, hc);
     return check_launch("gr_pre_gated_mix", err);
 }
 
 bool gr_post_residual(float* R_dev, const float* block_out_dev, const float* inject_dev,
-                      uint32_t hidden, uint32_t hc, void* stream, std::string& err) {
+                      uint32_t hidden, uint32_t hc, void* stream, std::string& err, uint32_t batch) {
     const uint32_t total = hidden * hc;
-    gr_post_residual_kernel<<<(total + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+    gr_post_residual_kernel<<<dim3((total + 255u) / 256u, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         R_dev, block_out_dev, inject_dev, hidden, hc);
     return check_launch("gr_post_residual", err);
 }
@@ -963,11 +1040,31 @@ bool gdn_recurrent_step(float* state_dev, const float* q_dev, const float* k_dev
     return check_launch("gdn_recurrent_step", err);
 }
 
+bool gdn_recurrent_window(float* state_dev,
+                          const float* qkv_dev,
+                          const float* gate_dev,
+                          const float* beta_dev,
+                          float* attn_out_dev,
+                          uint32_t batch,
+                          uint32_t qkv_stride,
+                          uint32_t key_dim,
+                          uint32_t h_k,
+                          uint32_t h_v,
+                          void* stream,
+                          std::string& err) {
+    if (batch == 0) return true;
+    const dim3 grid(h_v, 1u, 32u);
+    const dim3 block(32u, 4u);
+    gdn_recurrent_window_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        state_dev, qkv_dev, gate_dev, beta_dev, attn_out_dev, batch, qkv_stride, key_dim, h_v, h_v / h_k);
+    return check_launch("gdn_recurrent_window", err);
+}
+
 bool gdn_out_norm_gate(const float* attn_dev, const float* z_dev, const float* gamma_dev,
                        float* out_dev, uint32_t h_v, uint32_t head_dim, float eps,
-                       void* stream, std::string& err) {
-    gdn_out_norm_gate_kernel<<<h_v, 128u, 0, static_cast<cudaStream_t>(stream)>>>(
-        attn_dev, z_dev, gamma_dev, out_dev, head_dim, eps);
+                       void* stream, std::string& err, uint32_t batch) {
+    gdn_out_norm_gate_kernel<<<dim3(h_v, batch), 128u, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn_dev, z_dev, gamma_dev, out_dev, h_v, head_dim, eps);
     return check_launch("gdn_out_norm_gate", err);
 }
 
@@ -1037,8 +1134,8 @@ bool qsa_gqa_decode_i8_gated(const float* q_dev, const int8_t* k_cache_i8_dev,
 }
 
 bool moe_router_top8(const float* logits_dev, int32_t* ids_dev, float* weights_dev,
-                     void* stream, std::string& err) {
-    moe_router_top8_kernel<<<1u, 32u, 0, static_cast<cudaStream_t>(stream)>>>(logits_dev, ids_dev, weights_dev);
+                     void* stream, std::string& err, uint32_t batch) {
+    moe_router_top8_kernel<<<batch, 32u, 0, static_cast<cudaStream_t>(stream)>>>(logits_dev, ids_dev, weights_dev);
     return check_launch("moe_router_top8", err);
 }
 
