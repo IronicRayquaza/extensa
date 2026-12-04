@@ -251,4 +251,9 @@ bool cuda_stream_wait_event(void* stream, void* event, std::string& err) {
                       "cudaStreamWaitEvent", err);
 }
 
+void cuda_device_reset() {
+    cudaDeviceSynchronize();
+    cudaDeviceReset();
+}
+
 }  // namespace extensa

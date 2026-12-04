@@ -130,8 +130,40 @@ std::string drain_valid_utf8(std::string& buf) {
 struct HttpRequest {
     std::string method;
     std::string path;
+    std::string authorization;
     std::string body;
 };
+
+std::string trim_ws(std::string_view sv) {
+    size_t a = 0;
+    while (a < sv.size() && (sv[a] == ' ' || sv[a] == '\t' || sv[a] == '\r' || sv[a] == '\n')) ++a;
+    size_t b = sv.size();
+    while (b > a && (sv[b - 1] == ' ' || sv[b - 1] == '\t' || sv[b - 1] == '\r' || sv[b - 1] == '\n')) --b;
+    return std::string(sv.substr(a, b - a));
+}
+
+bool is_authorized(const HttpRequest& req, const ServerConfig& cfg) {
+    if (cfg.api_key.empty()) return true;
+    const std::string expected = "Bearer " + cfg.api_key;
+    if (req.authorization.size() != expected.size()) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        diff |= static_cast<uint8_t>(req.authorization[i] ^ expected[i]);
+    }
+    return diff == 0;
+}
+
+std::string normalize_reasoning_effort(const std::string& raw, const std::string& fallback) {
+    std::string s = raw;
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (s == "off" || s == "none" || s == "disabled") return "off";
+    if (s == "minimal" || s == "low") return "low";
+    if (s == "medium" || s == "high") return "high";
+    if (s == "xhigh" || s == "max") return "xhigh";
+    return fallback;
+}
 
 bool read_http_request(int fd, HttpRequest& req) {
     std::string raw;
@@ -176,6 +208,8 @@ bool read_http_request(int fd, HttpRequest& req) {
             if (key == "content-length") {
                 std::string val = line.substr(colon + 1);
                 content_length = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
+            } else if (key == "authorization") {
+                req.authorization = trim_ws(std::string_view(line).substr(colon + 1));
             }
         }
         pos = next + 2;
@@ -218,6 +252,7 @@ void handle_chat_completions(int fd,
         if (!m.is_object()) continue;
         tokenizer::ChatMessage cm;
         cm.role = m.get("role") ? m.get("role")->as_string_or("user") : "user";
+        if (cm.role == "developer") cm.role = "system";
         if (const auto* c = m.get("content")) {
             if (c->is_string()) {
                 cm.content = c->as_string();
@@ -244,20 +279,42 @@ void handle_chat_completions(int fd,
     }
 
     SamplingParams sp;
+    sp.temperature = cfg.default_temperature;
+    sp.top_p = cfg.default_top_p;
+    sp.top_k = cfg.default_top_k;
     if (const auto* t = root.get("temperature"); t && t->is_number()) {
-        sp.temperature = static_cast<float>(t->as_f64(0.0));
+        sp.temperature = static_cast<float>(t->as_f64(sp.temperature));
     }
     if (const auto* tp = root.get("top_p"); tp && tp->is_number()) {
-        sp.top_p = static_cast<float>(tp->as_f64(0.95));
+        sp.top_p = static_cast<float>(tp->as_f64(sp.top_p));
     }
     if (const auto* tk = root.get("top_k"); tk && tk->is_number()) {
-        sp.top_k = static_cast<int32_t>(tk->as_i64(40));
+        sp.top_k = static_cast<int32_t>(tk->as_i64(sp.top_k));
+    }
+    if (const auto* rp = root.get("repetition_penalty"); rp && rp->is_number()) {
+        sp.repetition_penalty = static_cast<float>(rp->as_f64(1.0));
+    }
+
+    std::vector<std::string> stop_seqs;
+    if (const auto* st = root.get("stop")) {
+        if (st->is_string() && !st->as_string().empty()) {
+            stop_seqs.push_back(st->as_string());
+        } else if (st->is_array()) {
+            for (const auto& s : st->as_array()) {
+                if (s.is_string() && !s.as_string().empty()) stop_seqs.push_back(s.as_string());
+            }
+        }
     }
 
     tokenizer::ChatOptions chat_opts;
-    chat_opts.reasoning_effort = cfg.default_effort;
+    chat_opts.reasoning_effort = normalize_reasoning_effort(cfg.default_effort, "low");
     if (const auto* re = root.get("reasoning_effort"); re && re->is_string()) {
-        chat_opts.reasoning_effort = re->as_string();
+        chat_opts.reasoning_effort = normalize_reasoning_effort(re->as_string(), chat_opts.reasoning_effort);
+    }
+    if (const auto* ctk = root.get("chat_template_kwargs"); ctk && ctk->is_object()) {
+        if (const auto* et = ctk->get("enable_thinking"); et && !et->as_bool(true)) {
+            chat_opts.reasoning_effort = "off";
+        }
     }
 
     const auto prompt_ids = tok.encode_chat(msgs, chat_opts);
@@ -334,6 +391,17 @@ void handle_chat_completions(int fd,
         if (!ready.empty()) {
             if (in_think) full_reasoning += ready;
             else full_content += ready;
+
+            if (!in_think && !stop_seqs.empty()) {
+                for (const auto& ss : stop_seqs) {
+                    if (full_content.size() >= ss.size() &&
+                        full_content.compare(full_content.size() - ss.size(), ss.size(), ss) == 0) {
+                        full_content.resize(full_content.size() - ss.size());
+                        finish_reason = "stop";
+                        return false;
+                    }
+                }
+            }
 
             if (stream) {
                 const char* field = in_think ? "reasoning_content" : "content";
@@ -441,7 +509,7 @@ void handle_chat_completions(int fd,
 
 }  // namespace
 
-int run_openai_server(models::qwen4_moe::Qwen4Engine& engine,
+int run_openai_server(const ServerHooks& hooks,
                       const tokenizer::Qwen4Tokenizer& tokenizer,
                       const ServerConfig& cfg,
                       std::string& err) {
@@ -477,19 +545,31 @@ int run_openai_server(models::qwen4_moe::Qwen4Engine& engine,
         return 1;
     }
 
-    // 1-second accept timeout so SIGINT/SIGTERM shuts down cleanly.
+    // 1-second accept timeout so SIGINT/SIGTERM and --idle-sleep fire cleanly.
     timeval tv{1, 0};
     ::setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    std::fprintf(stderr, "[extensa-srv] listening on http://%s:%u (model=%s, max_ctx=%u)\n",
-                 cfg.host.c_str(), cfg.port, cfg.model_id.c_str(), engine.max_ctx());
+    std::fprintf(stderr, "[extensa-srv] listening on http://%s:%u (model=%s, max_ctx=%u, idle_sleep=%us, auth=%s)\n",
+                 cfg.host.c_str(), cfg.port, cfg.model_id.c_str(), cfg.max_ctx, cfg.idle_sleep_sec,
+                 cfg.api_key.empty() ? "off" : "bearer");
+
+    using Clock = std::chrono::steady_clock;
+    auto last_activity = Clock::now();
 
     while (!g_stop.load(std::memory_order_relaxed)) {
         sockaddr_in cli{};
         socklen_t clilen = sizeof(cli);
         const int cfd = ::accept(sfd, reinterpret_cast<sockaddr*>(&cli), &clilen);
         if (cfd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now && hooks.is_awake()) {
+                    const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_activity).count();
+                    if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) {
+                        hooks.sleep_now();
+                    }
+                }
+                continue;
+            }
             break;
         }
         int nodelay = 1;
@@ -500,15 +580,29 @@ int run_openai_server(models::qwen4_moe::Qwen4Engine& engine,
             if (req.method == "OPTIONS") {
                 send_json_response(cfd, 200, "OK", "{}");
             } else if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
+                const bool sleeping = hooks.is_awake ? !hooks.is_awake() : false;
                 send_json_response(cfd, 200, "OK",
-                                   "{\"status\":\"ok\",\"model\":\"" + json_escape(cfg.model_id) +
-                                       "\",\"max_ctx\":" + std::to_string(engine.max_ctx()) + "}");
+                                   std::string("{\"status\":\"ok\",\"sleeping\":") + (sleeping ? "true" : "false") +
+                                       ",\"model\":\"" + json_escape(cfg.model_id) +
+                                       "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) + "}");
+            } else if (!is_authorized(req, cfg)) {
+                send_json_response(cfd, 401, "Unauthorized",
+                                   R"({"error":{"message":"invalid or missing Bearer token","type":"authentication_error"}})");
             } else if (req.method == "GET" && req.path == "/v1/models") {
                 send_json_response(cfd, 200, "OK",
                                    "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
                                        "\",\"object\":\"model\",\"owned_by\":\"extensa\"}]}");
             } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
-                handle_chat_completions(cfd, req.body, engine, tokenizer, cfg);
+                last_activity = Clock::now();
+                std::string wake_err;
+                models::qwen4_moe::Qwen4Engine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
+                if (!eng) {
+                    send_json_response(cfd, 503, "Service Unavailable",
+                                       "{\"error\":{\"message\":\"" + json_escape(wake_err) + "\",\"type\":\"server_error\"}}");
+                } else {
+                    handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg);
+                    last_activity = Clock::now();
+                }
             } else {
                 send_json_response(cfd, 404, "Not Found", R"({"error":{"message":"not found"}})");
             }

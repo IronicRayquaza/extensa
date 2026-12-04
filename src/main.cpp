@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,7 +20,7 @@ namespace {
 
 void print_usage() {
     std::printf(
-        "Extensa — Modular 8 GB Blackwell Inference Engine (Phase 4: DFlash2)\n"
+        "Extensa — Modular 8 GB Blackwell Inference Engine (Phase 5: Production Server + DFlash2)\n"
         "Usage:\n"
         "  extensa inspect   <model_dir> [--ctx N]\n"
         "  extensa tokenize  <model_dir> --prompt TEXT [--effort xhigh|high|low|off]\n"
@@ -26,7 +28,8 @@ void print_usage() {
         "  extensa generate  <model_dir> --prompt TEXT [--dflash <dflash_dir>] [--spec-window N] [--max-tokens N]\n"
         "                    [--temp F] [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw] [--profile]\n"
         "  extensa serve     <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
-        "                    [--ctx N] [--effort low|high|xhigh|off] [--buffered-ple]\n");
+        "                    [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
+        "                    [--temp F] [--top-p F] [--top-k N] [--ctx N] [--effort low|high|xhigh|off] [--buffered-ple]\n");
 }
 
 int cmd_inspect(const std::string& model_dir, uint32_t ctx_tokens) {
@@ -357,11 +360,38 @@ int cmd_generate(const std::string& model_dir,
     return 0;
 }
 
+bool load_api_key_file(const std::string& path, std::string& out_key, std::string& err) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        err = "cannot open api-key file: " + path;
+        return false;
+    }
+    std::string line;
+    std::getline(ifs, line);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+        line.pop_back();
+    }
+    size_t start = 0;
+    while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
+    out_key = line.substr(start);
+    if (out_key.empty()) {
+        err = "api-key file is empty: " + path;
+        return false;
+    }
+    return true;
+}
+
 int cmd_serve(const std::string& model_dir,
               const std::string& dflash_dir,
               uint32_t spec_window,
               const std::string& host,
               uint16_t port,
+              const std::string& model_name,
+              const std::string& api_key_file,
+              uint32_t idle_sleep_sec,
+              float default_temp,
+              float default_top_p,
+              int32_t default_top_k,
               const std::string& effort,
               uint32_t ctx_tokens,
               bool direct_ple) {
@@ -369,10 +399,12 @@ int cmd_serve(const std::string& model_dir,
     using namespace extensa::models::qwen4_moe;
 
     std::string err;
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
+    std::string api_key;
+    if (!api_key_file.empty()) {
+        if (!load_api_key_file(api_key_file, api_key, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
     }
 
     tokenizer::Qwen4Tokenizer tok;
@@ -381,42 +413,85 @@ int cmd_serve(const std::string& model_dir,
         return 1;
     }
 
-    DFlash2Drafter drafter;
-    if (!dflash_dir.empty()) {
-        std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
-        if (!drafter.load(dflash_dir, err)) {
-            std::fprintf(stderr, "dflash2 load error: %s\n", err.c_str());
-            return 1;
-        }
-        std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (loaded in %.2fs)\n",
-                     static_cast<double>(drafter.vram_bytes()) / (1024.0 * 1024.0), drafter.load_sec());
-    }
+    std::unique_ptr<DFlash2Drafter> drafter;
+    std::unique_ptr<Qwen4Weights> weights;
+    std::unique_ptr<Qwen4Engine> engine;
 
-    std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
-    Qwen4Weights w;
-    const uint64_t extra_vram = drafter.is_loaded() ? Qwen4Engine::kDFlashVerifyReserveBytes : 0ull;
-    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, extra_vram)) {
-        std::fprintf(stderr, "load error: %s\n", err.c_str());
+    auto wake_up = [&](std::string& werr) -> Qwen4Engine* {
+        if (engine) return engine.get();
+        DeviceInfo dev{};
+        if (!query_device_info(0, dev, werr)) return nullptr;
+
+        if (!dflash_dir.empty()) {
+            auto df = std::make_unique<DFlash2Drafter>();
+            std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
+            if (!df->load(dflash_dir, werr)) return nullptr;
+            std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (loaded in %.2fs)\n",
+                         static_cast<double>(df->vram_bytes()) / (1024.0 * 1024.0), df->load_sec());
+            drafter = std::move(df);
+        }
+
+        std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
+        auto w = std::make_unique<Qwen4Weights>();
+        const uint64_t extra_vram = (drafter && drafter->is_loaded()) ? Qwen4Engine::kDFlashVerifyReserveBytes : 0ull;
+        if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, extra_vram)) {
+            drafter.reset();
+            return nullptr;
+        }
+        auto eng = std::make_unique<Qwen4Engine>();
+        if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr)) {
+            w.reset();
+            drafter.reset();
+            return nullptr;
+        }
+        eng->set_spec_window(spec_window);
+        std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots%s\n",
+                     w->dense_load_sec, w->experts_load_sec, w->expert_cache_slots, Qwen4A3BShape::kTotalExperts,
+                     eng->has_drafter() ? " [DFlash2 ON]" : "");
+        weights = std::move(w);
+        engine = std::move(eng);
+        return engine.get();
+    };
+
+    auto sleep_now = [&]() {
+        if (!engine && !weights && !drafter) return;
+        std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM & host expert RAM...\n");
+        engine.reset();
+        drafter.reset();
+        weights.reset();
+        cuda_device_reset();
+        std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
+    };
+
+    if (!wake_up(err)) {
+        std::fprintf(stderr, "startup load error: %s\n", err.c_str());
         return 1;
     }
-    Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr)) {
-        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
-        return 1;
-    }
-    eng.set_spec_window(spec_window);
-    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots%s\n",
-                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                 eng.has_drafter() ? " [DFlash2 ON]" : "");
 
     server::ServerConfig scfg;
     scfg.host = host;
     scfg.port = port;
+    scfg.model_id = model_name;
     scfg.default_effort = effort;
-    const int rc = server::run_openai_server(eng, tok, scfg, err);
+    scfg.max_ctx = ctx_tokens;
+    scfg.idle_sleep_sec = idle_sleep_sec;
+    scfg.default_temperature = default_temp;
+    scfg.default_top_p = default_top_p;
+    scfg.default_top_k = default_top_k;
+    scfg.api_key = std::move(api_key);
+
+    server::ServerHooks hooks;
+    hooks.ensure_awake = wake_up;
+    hooks.sleep_now = sleep_now;
+    hooks.is_awake = [&]() { return engine != nullptr; };
+
+    const int rc = server::run_openai_server(hooks, tok, scfg, err);
     if (rc != 0 && !err.empty()) {
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
+    engine.reset();
+    drafter.reset();
+    weights.reset();
     return rc;
 }
 
@@ -432,12 +507,18 @@ int main(int argc, char** argv) {
     uint32_t ctx_tokens = 16384;
     uint32_t max_tokens = 128;
     float temperature = 0.0f;
+    bool temp_set = false;
+    float top_p = 0.95f;
+    int32_t top_k = 40;
     std::string prompt;
     std::string dflash_dir;
     uint32_t spec_window = 6;
     std::string effort = "low";
     std::string host = "127.0.0.1";
     uint16_t port = 8087;
+    std::string model_name = "qwen4-35b-a3b";
+    std::string api_key_file;
+    uint32_t idle_sleep_sec = 0;
     bool direct_ple = true;
     bool raw_prompt = false;
     bool profile = false;
@@ -458,10 +539,21 @@ int main(int argc, char** argv) {
             max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--temp" && i + 1 < argc) {
             temperature = std::stof(argv[++i]);
+            temp_set = true;
+        } else if (a == "--top-p" && i + 1 < argc) {
+            top_p = std::stof(argv[++i]);
+        } else if (a == "--top-k" && i + 1 < argc) {
+            top_k = static_cast<int32_t>(std::stol(argv[++i]));
         } else if (a == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (a == "--port" && i + 1 < argc) {
             port = static_cast<uint16_t>(std::stoul(argv[++i]));
+        } else if (a == "--model-name" && i + 1 < argc) {
+            model_name = argv[++i];
+        } else if (a == "--api-key-file" && i + 1 < argc) {
+            api_key_file = argv[++i];
+        } else if (a == "--idle-sleep" && i + 1 < argc) {
+            idle_sleep_sec = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--buffered-ple") {
             direct_ple = false;
         } else if (a == "--raw") {
@@ -491,7 +583,9 @@ int main(int argc, char** argv) {
         return cmd_generate(model_dir, dflash_dir, spec_window, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt, profile);
     }
     if (cmd == "serve") {
-        return cmd_serve(model_dir, dflash_dir, spec_window, host, port, effort, ctx_tokens, direct_ple);
+        const float serve_temp = temp_set ? temperature : 0.7f;
+        return cmd_serve(model_dir, dflash_dir, spec_window, host, port, model_name, api_key_file,
+                         idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens, direct_ple);
     }
 
     print_usage();

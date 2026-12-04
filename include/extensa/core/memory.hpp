@@ -102,5 +102,6 @@ bool cuda_event_sync(void* event, std::string& err);
 bool cuda_event_query_ready(void* event);
 float cuda_event_elapsed_ms(void* start_ev, void* end_ev);
 bool cuda_stream_wait_event(void* stream, void* event, std::string& err);
+void cuda_device_reset();
 
 }  // namespace extensa

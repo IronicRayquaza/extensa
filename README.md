@@ -25,7 +25,7 @@ ninja
 ./build/extensa tokenize  ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt "Write a Python function to merge two sorted linked lists. <think>"
 ./build/extensa load-test ~/.local/share/models/qwen4-35b-a3b-nvfp4
 ./build/extensa generate  ~/.local/share/models/qwen4-35b-a3b-nvfp4 --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 --prompt "What is 2+2?" --effort off --temp 0.0 --max-tokens 64
-./build/extensa serve     ~/.local/share/models/qwen4-35b-a3b-nvfp4 --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 --port 8087 --ctx 16384
+./build/extensa serve     ~/.local/share/models/qwen4-35b-a3b-nvfp4 --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 --port 8087 --ctx 16384 --idle-sleep 300 --model-name extensa-qwen4
 ```
 
 ## Status
@@ -40,4 +40,7 @@ ninja
   - Native `RadixArk/Qwen4-35B-A3B-Dflash2` drafter (`270 MiB` VRAM, 0.6s load, host-RAM rank-256 selector codebooks, 5-layer sliding-window KV ring, 2-stage shared-memory top-k logprobs, ~5.5 ms/round draft).
   - Blackwell `sm_120a` FP16 Tensor Core (`mma.sync.aligned.m16n8k16`) batched FP8 GEMV (`lm_head B=8` in 1.95 ms) and grouped NVFP4 MoE (`reads each unique hit expert once per verify window`), Arrow Lake AVX-VNNI (`_mm256_dpbusd_epi32`) P/E-core pinned single-barrier CPU miss execution, register-resident `gdn_recurrent_window`, and `0.04 ms` GPU state rollback.
   - Exact lossless greedy & point-mass speculative rejection sampling (`--spec-window 6` default): **63.3 tok/s** on 256-token C++20 code (`43.95 ms/round`), **52.2 tok/s** on GSM8K (`AL = 3.67 tok/round`, +18–32% over single-token decode).
-- **Next (Phase 5):** `--idle-sleep`, `--api-key-file`, `--model-name`, `extensa.service` (port `8087`) + `pi` integration, `home-ops` update, and head-to-head Qwen4 GGUF / `llama.cpp` benchmark.
+- **Phase 5 (Production Server, Idle-Sleep, Systemd Service & Pi Integration):** Verified:
+  - `--idle-sleep <sec>` releases 100% of VRAM (`0 MiB` via `cudaDeviceReset()`) and host expert RAM while keeping `/health` (`"sleeping": true`) responsive and transparently reloading on the next `/v1/chat/completions` request.
+  - `--api-key-file <path>` constant-time Bearer auth on `/v1/*` (`/health` open for systemd readiness probes), `--model-name`, OpenAI `reasoning_effort` normalization (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `developer` role, and `stop` sequences.
+  - Wired into `extensa.service` (port `8087`) and Pi (`extensa-qwen4/extensa-qwen4`) alongside `squid5060` with mutual-exclusion GPU leasing.
