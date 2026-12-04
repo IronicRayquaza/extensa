@@ -1,0 +1,492 @@
+#include "extensa/server/http_server.hpp"
+
+#include "extensa/core/json.hpp"
+#include "extensa/models/qwen4_moe/shape.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <vector>
+
+namespace extensa::server {
+namespace {
+
+std::atomic<bool> g_stop{false};
+
+void handle_signal(int) {
+    g_stop.store(true, std::memory_order_relaxed);
+}
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+bool send_all(int fd, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    while (len > 0) {
+        const ssize_t n = ::send(fd, p, len, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += n;
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_str(int fd, std::string_view s) {
+    return send_all(fd, s.data(), s.size());
+}
+
+void send_json_response(int fd, int status, const char* status_text, const std::string& body) {
+    std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + status_text +
+                      "\r\nContent-Type: application/json\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                      "Connection: close\r\n"
+                      "Content-Length: " +
+                      std::to_string(body.size()) + "\r\n\r\n";
+    send_str(fd, hdr);
+    send_str(fd, body);
+}
+
+bool send_sse_chunk(int fd, const std::string& json_payload) {
+    std::string line = "data: " + json_payload + "\n\n";
+    char hex_len[32];
+    std::snprintf(hex_len, sizeof(hex_len), "%zx\r\n", line.size());
+    if (!send_str(fd, hex_len)) return false;
+    if (!send_str(fd, line)) return false;
+    return send_str(fd, "\r\n");
+}
+
+bool send_sse_done(int fd) {
+    static constexpr std::string_view kDone = "data: [DONE]\n\n";
+    char hex_len[32];
+    std::snprintf(hex_len, sizeof(hex_len), "%zx\r\n", kDone.size());
+    if (!send_str(fd, hex_len)) return false;
+    if (!send_str(fd, kDone)) return false;
+    return send_str(fd, "\r\n0\r\n\r\n");
+}
+
+// Extract the longest complete valid UTF-8 prefix of `buf`, leaving any incomplete trailing bytes in `buf`.
+std::string drain_valid_utf8(std::string& buf) {
+    size_t i = 0;
+    const size_t n = buf.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        size_t need = 1;
+        if ((c & 0x80u) == 0x00u) need = 1;
+        else if ((c & 0xE0u) == 0xC0u) need = 2;
+        else if ((c & 0xF0u) == 0xE0u) need = 3;
+        else if ((c & 0xF8u) == 0xF0u) need = 4;
+        else {
+            ++i;  // invalid lead byte: emit as-is
+            continue;
+        }
+        if (i + need > n) break;  // incomplete trailing codepoint
+        i += need;
+    }
+    std::string out = buf.substr(0, i);
+    buf.erase(0, i);
+    return out;
+}
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string body;
+};
+
+bool read_http_request(int fd, HttpRequest& req) {
+    std::string raw;
+    raw.reserve(4096);
+    char tmp[4096];
+    size_t hdr_end = std::string::npos;
+
+    while (hdr_end == std::string::npos) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return false;
+        raw.append(tmp, static_cast<size_t>(n));
+        hdr_end = raw.find("\r\n\r\n");
+        if (raw.size() > (16u << 20)) return false;
+    }
+
+    const std::string hdrs = raw.substr(0, hdr_end);
+    const size_t line_end = hdrs.find("\r\n");
+    const std::string req_line = (line_end == std::string::npos) ? hdrs : hdrs.substr(0, line_end);
+    const size_t sp1 = req_line.find(' ');
+    if (sp1 == std::string::npos) return false;
+    const size_t sp2 = req_line.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos) return false;
+    req.method = req_line.substr(0, sp1);
+    req.path = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (const size_t q = req.path.find('?'); q != std::string::npos) {
+        req.path.resize(q);
+    }
+
+    // Parse Content-Length (case-insensitive).
+    size_t content_length = 0;
+    size_t pos = (line_end == std::string::npos) ? hdrs.size() : line_end + 2;
+    while (pos < hdrs.size()) {
+        size_t next = hdrs.find("\r\n", pos);
+        if (next == std::string::npos) next = hdrs.size();
+        const std::string line = hdrs.substr(pos, next - pos);
+        const size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            std::string key = line.substr(0, colon);
+            for (char& ch : key) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            if (key == "content-length") {
+                std::string val = line.substr(colon + 1);
+                content_length = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
+            }
+        }
+        pos = next + 2;
+    }
+
+    req.body = raw.substr(hdr_end + 4);
+    while (req.body.size() < content_length) {
+        const ssize_t n = ::recv(fd, tmp, std::min(sizeof(tmp), content_length - req.body.size()), 0);
+        if (n <= 0) return false;
+        req.body.append(tmp, static_cast<size_t>(n));
+    }
+    if (req.body.size() > content_length && content_length > 0) {
+        req.body.resize(content_length);
+    }
+    return true;
+}
+
+void handle_chat_completions(int fd,
+                             const std::string& body,
+                             models::qwen4_moe::Qwen4Engine& engine,
+                             const tokenizer::Qwen4Tokenizer& tok,
+                             const ServerConfig& cfg) {
+    using namespace extensa::models::qwen4_moe;
+    const auto parsed = json::parse(body);
+    if (!parsed.ok || !parsed.value.is_object()) {
+        send_json_response(fd, 400, "Bad Request",
+                           R"({"error":{"message":"invalid JSON body","type":"invalid_request_error"}})");
+        return;
+    }
+    const auto& root = parsed.value;
+    const auto* msgs_val = root.get("messages");
+    if (!msgs_val || !msgs_val->is_array() || msgs_val->as_array().empty()) {
+        send_json_response(fd, 400, "Bad Request",
+                           R"({"error":{"message":"messages array is required","type":"invalid_request_error"}})");
+        return;
+    }
+
+    std::vector<tokenizer::ChatMessage> msgs;
+    for (const auto& m : msgs_val->as_array()) {
+        if (!m.is_object()) continue;
+        tokenizer::ChatMessage cm;
+        cm.role = m.get("role") ? m.get("role")->as_string_or("user") : "user";
+        if (const auto* c = m.get("content")) {
+            if (c->is_string()) {
+                cm.content = c->as_string();
+            } else if (c->is_array()) {
+                for (const auto& part : c->as_array()) {
+                    if (part.is_object() && part.get("text") && part.get("text")->is_string()) {
+                        cm.content += part.get("text")->as_string();
+                    }
+                }
+            }
+        }
+        if (const auto* rc = m.get("reasoning_content"); rc && rc->is_string()) {
+            cm.reasoning_content = rc->as_string();
+        }
+        msgs.push_back(std::move(cm));
+    }
+
+    const bool stream = root.get("stream") ? root.get("stream")->as_bool(false) : false;
+    uint32_t max_tokens = cfg.default_max_tokens;
+    if (const auto* mt = root.get("max_completion_tokens"); mt && mt->is_number()) {
+        max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, mt->as_i64(max_tokens)));
+    } else if (const auto* mt2 = root.get("max_tokens"); mt2 && mt2->is_number()) {
+        max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, mt2->as_i64(max_tokens)));
+    }
+
+    SamplingParams sp;
+    if (const auto* t = root.get("temperature"); t && t->is_number()) {
+        sp.temperature = static_cast<float>(t->as_f64(0.0));
+    }
+    if (const auto* tp = root.get("top_p"); tp && tp->is_number()) {
+        sp.top_p = static_cast<float>(tp->as_f64(0.95));
+    }
+    if (const auto* tk = root.get("top_k"); tk && tk->is_number()) {
+        sp.top_k = static_cast<int32_t>(tk->as_i64(40));
+    }
+
+    tokenizer::ChatOptions chat_opts;
+    chat_opts.reasoning_effort = cfg.default_effort;
+    if (const auto* re = root.get("reasoning_effort"); re && re->is_string()) {
+        chat_opts.reasoning_effort = re->as_string();
+    }
+
+    const auto prompt_ids = tok.encode_chat(msgs, chat_opts);
+    if (prompt_ids.empty() || prompt_ids.size() >= engine.max_ctx()) {
+        send_json_response(fd, 400, "Bad Request",
+                           R"({"error":{"message":"prompt empty or exceeds context length","type":"invalid_request_error"}})");
+        return;
+    }
+    max_tokens = std::min<uint32_t>(max_tokens, engine.max_ctx() - static_cast<uint32_t>(prompt_ids.size()));
+
+    std::string err;
+    if (!engine.reset(err)) {
+        send_json_response(fd, 500, "Internal Server Error",
+                           "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+        return;
+    }
+
+    // Prefill
+    const auto t_pf0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        const bool is_last = (i + 1 == prompt_ids.size());
+        if (!engine.forward_token(prompt_ids[i], is_last, err)) {
+            send_json_response(fd, 500, "Internal Server Error",
+                               "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+            return;
+        }
+    }
+    const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+
+    const int64_t created = static_cast<int64_t>(std::time(nullptr));
+    const std::string req_id = "chatcmpl-extensa-" + std::to_string(created);
+
+    // Determine whether generation starts inside <think> (when reasoning_effort != "off")
+    const int32_t think_start_id = tok.special_id("<think>");
+    const int32_t think_end_id = tok.special_id("</think>");
+    bool in_think = (chat_opts.reasoning_effort != "off" && think_start_id >= 0);
+
+    if (stream) {
+        const std::string hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n";
+        if (!send_str(fd, hdr)) return;
+
+        // Initial role chunk
+        const std::string role_chunk =
+            "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+            std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+            "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}";
+        if (!send_sse_chunk(fd, role_chunk)) return;
+    }
+
+    std::string full_reasoning;
+    std::string full_content;
+    std::string utf8_pending;
+    std::vector<int32_t> generated;
+    generated.reserve(max_tokens);
+    std::string finish_reason = "length";
+
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    bool client_alive = true;
+
+    for (uint32_t step = 0; step < max_tokens && !g_stop.load(std::memory_order_relaxed); ++step) {
+        int32_t next_tok = -1;
+        if (!engine.sample_next(sp, generated, next_tok, err)) {
+            finish_reason = "error";
+            break;
+        }
+        if (next_tok == Qwen4A3BShape::kEosTokenId || next_tok == Qwen4A3BShape::kEotTokenId) {
+            finish_reason = "stop";
+            break;
+        }
+        generated.push_back(next_tok);
+
+        // Handle explicit </think> and <think> transition tokens
+        if (think_end_id >= 0 && next_tok == think_end_id) {
+            in_think = false;
+        } else if (think_start_id >= 0 && next_tok == think_start_id) {
+            in_think = true;
+        } else {
+            utf8_pending += tok.decode_token(next_tok);
+            const std::string ready = drain_valid_utf8(utf8_pending);
+            if (!ready.empty()) {
+                if (in_think) full_reasoning += ready;
+                else full_content += ready;
+
+                if (stream) {
+                    const char* field = in_think ? "reasoning_content" : "content";
+                    const std::string chunk =
+                        "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                        "\",\"choices\":[{\"index\":0,\"delta\":{\"" + std::string(field) + "\":\"" +
+                        json_escape(ready) + "\"},\"finish_reason\":null}]}";
+                    if (!send_sse_chunk(fd, chunk)) {
+                        client_alive = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (step + 1 < max_tokens) {
+            if (!engine.forward_token(next_tok, /*compute_logits=*/true, err)) {
+                finish_reason = "error";
+                break;
+            }
+        }
+    }
+
+    const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+    std::fprintf(stderr,
+                 "[extensa-srv] req=%s prompt=%zu (%.1f tok/s) gen=%zu (%.2f tok/s) finish=%s\n",
+                 req_id.c_str(), prompt_ids.size(), prompt_ids.size() / std::max(pf_sec, 1e-6),
+                 generated.size(), generated.size() / std::max(dec_sec, 1e-6), finish_reason.c_str());
+
+    if (stream) {
+        if (client_alive) {
+            const std::string final_chunk =
+                "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason +
+                "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
+                ",\"completion_tokens\":" + std::to_string(generated.size()) +
+                ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated.size()) + "}}";
+            send_sse_chunk(fd, final_chunk);
+            send_sse_done(fd);
+        }
+    } else {
+        std::string msg_json = "{\"role\":\"assistant\",\"content\":\"" + json_escape(full_content) + "\"";
+        if (!full_reasoning.empty()) {
+            msg_json += ",\"reasoning_content\":\"" + json_escape(full_reasoning) + "\"";
+        }
+        msg_json += "}";
+
+        const std::string resp =
+            "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"created\":" +
+            std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+            "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
+            ",\"finish_reason\":\"" + finish_reason +
+            "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
+            ",\"completion_tokens\":" + std::to_string(generated.size()) +
+            ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated.size()) + "}}";
+        send_json_response(fd, 200, "OK", resp);
+    }
+}
+
+}  // namespace
+
+int run_openai_server(models::qwen4_moe::Qwen4Engine& engine,
+                      const tokenizer::Qwen4Tokenizer& tokenizer,
+                      const ServerConfig& cfg,
+                      std::string& err) {
+    g_stop.store(false);
+    ::signal(SIGINT, handle_signal);
+    ::signal(SIGTERM, handle_signal);
+    ::signal(SIGPIPE, SIG_IGN);
+
+    const int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) {
+        err = "socket() failed: " + std::string(std::strerror(errno));
+        return 1;
+    }
+    int opt = 1;
+    ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(cfg.port);
+    if (::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) != 1) {
+        ::close(sfd);
+        err = "invalid bind host: " + cfg.host;
+        return 1;
+    }
+    if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(sfd);
+        err = "bind(" + cfg.host + ":" + std::to_string(cfg.port) + ") failed: " + std::strerror(errno);
+        return 1;
+    }
+    if (::listen(sfd, 16) < 0) {
+        ::close(sfd);
+        err = "listen() failed: " + std::string(std::strerror(errno));
+        return 1;
+    }
+
+    // 1-second accept timeout so SIGINT/SIGTERM shuts down cleanly.
+    timeval tv{1, 0};
+    ::setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    std::fprintf(stderr, "[extensa-srv] listening on http://%s:%u (model=%s, max_ctx=%u)\n",
+                 cfg.host.c_str(), cfg.port, cfg.model_id.c_str(), engine.max_ctx());
+
+    while (!g_stop.load(std::memory_order_relaxed)) {
+        sockaddr_in cli{};
+        socklen_t clilen = sizeof(cli);
+        const int cfd = ::accept(sfd, reinterpret_cast<sockaddr*>(&cli), &clilen);
+        if (cfd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            break;
+        }
+        int nodelay = 1;
+        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        HttpRequest req;
+        if (read_http_request(cfd, req)) {
+            if (req.method == "OPTIONS") {
+                send_json_response(cfd, 200, "OK", "{}");
+            } else if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
+                send_json_response(cfd, 200, "OK",
+                                   "{\"status\":\"ok\",\"model\":\"" + json_escape(cfg.model_id) +
+                                       "\",\"max_ctx\":" + std::to_string(engine.max_ctx()) + "}");
+            } else if (req.method == "GET" && req.path == "/v1/models") {
+                send_json_response(cfd, 200, "OK",
+                                   "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
+                                       "\",\"object\":\"model\",\"owned_by\":\"extensa\"}]}");
+            } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
+                handle_chat_completions(cfd, req.body, engine, tokenizer, cfg);
+            } else {
+                send_json_response(cfd, 404, "Not Found", R"({"error":{"message":"not found"}})");
+            }
+        }
+        ::close(cfd);
+    }
+
+    ::close(sfd);
+    std::fprintf(stderr, "[extensa-srv] stopped cleanly.\n");
+    return 0;
+}
+
+}  // namespace extensa::server

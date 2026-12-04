@@ -107,18 +107,19 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t small_bf16_and_scales = 140ull << 20;
     p.dense_vram_bytes = gdn_mat + qsa_mat + hc_mat + shared_mat + lm_head_mat + small_bf16_and_scales;
 
-    // GDN recurrent state: 30 layers x 32 heads x 128 x 128 x 2B (BF16, fits right in 32 MiB L2!) + conv ring
-    p.gdn_state_vram_bytes = static_cast<uint64_t>(S::kNumGdnLayers) * S::kGdnValHeads * S::kGdnHeadDim * S::kGdnHeadDim * 2 +
+    // GDN recurrent state: FP32 when !q4_kv (60 MiB) or BF16 when q4_kv (30 MiB) + conv ring
+    const uint64_t gdn_elem_bytes = q4_kv ? 2 : 4;
+    p.gdn_state_vram_bytes = static_cast<uint64_t>(S::kNumGdnLayers) * S::kGdnValHeads * S::kGdnHeadDim * S::kGdnHeadDim * gdn_elem_bytes +
                              (4ull << 20);
 
     // QSA KV cache (10 layers x 2 KV heads x 256 dim x K+V) + compressed FP8 indexer K
-    const double bytes_per_kv_elem = q4_kv ? 0.5625 : 1.0;
+    const double bytes_per_kv_elem = q4_kv ? 0.5625 : 2.0;
     const double kv_per_tok = static_cast<double>(S::kNumQsaLayers * 2 * S::kQsaKvHeads * S::kQsaHeadDim) * bytes_per_kv_elem +
-                              static_cast<double>(S::kNumQsaLayers * S::kIdxKvHeads * S::kIdxHeadDim) / S::kIdxCompressRatio;
+                              (q4_kv ? static_cast<double>(S::kNumQsaLayers * S::kIdxKvHeads * S::kIdxHeadDim) / S::kIdxCompressRatio : 0.0);
     p.qsa_kv_vram_bytes = align_up(static_cast<uint64_t>(kv_per_tok * ctx_tokens), 1ull << 20);
 
-    // Runtime activations + scratch (prefill scratch tail-aliases expert cache)
-    p.workspace_vram_bytes = 128ull << 20;
+    // Runtime activations + scratch + 8-slot staging slab
+    p.workspace_vram_bytes = q4_kv ? (128ull << 20) : (32ull << 20);
 
     const uint64_t fixed_vram = p.dense_vram_bytes + p.gdn_state_vram_bytes + p.qsa_kv_vram_bytes +
                                 p.workspace_vram_bytes + p.headroom_vram_bytes;

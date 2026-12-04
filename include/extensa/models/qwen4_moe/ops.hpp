@@ -1,0 +1,184 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace extensa::models::qwen4_moe::kernels {
+
+// Replicate BF16 token embedding [hidden] (already uploaded to tmp_bf16_dev) -> FP32 R[hc, hidden].
+bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev,
+                                float* R_dev,
+                                uint32_t hidden,
+                                uint32_t hc,
+                                void* stream,
+                                std::string& err);
+
+// Per-stream RMSNorm: xn[c, d] = RMSNorm(R[c], eps) * gamma[c, d] for c = 0..hc-1.
+bool rmsnorm_per_stream(const float* in_dev,
+                        const float* gamma_dev,
+                        float* out_dev,
+                        uint32_t hidden,
+                        uint32_t hc,
+                        float eps,
+                        void* stream,
+                        std::string& err);
+
+// Hyper-connection post-down SiLU: lo[i] = silu(lo[i] / hc).
+bool gr_down_silu(float* lo_dev, uint32_t hc_lr, uint32_t hc, void* stream, std::string& err);
+
+// Hyper-connection gated mix: mixed[d] = (1/hc) * sum_c xn[c,d] * sigmoid(gate[c,d]).
+bool gr_pre_gated_mix(const float* xn_dev,
+                      const float* gate_dev,
+                      float* mixed_dev,
+                      uint32_t hidden,
+                      uint32_t hc,
+                      void* stream,
+                      std::string& err);
+
+// Hyper-connection residual write: R[c, d] += block_out[d] * (2 * sigmoid(inject[c] / hc)).
+bool gr_post_residual(float* R_dev,
+                      const float* block_out_dev,
+                      const float* inject_dev,
+                      uint32_t hidden,
+                      uint32_t hc,
+                      void* stream,
+                      std::string& err);
+
+// Dequantize 2048 FP8-E4M3 bytes * weight_scale -> FP32 [2048].
+bool ple_dequant_fp8(const uint8_t* raw_fp8_dev,
+                     float weight_scale,
+                     float* out_f32_dev,
+                     uint32_t count,
+                     void* stream,
+                     std::string& err);
+
+// PLE signed-sqrt gate + broadcast:
+//   s_c = (1/sqrt(H)) * dot(key[c], query[c])
+//   g_c = sigmoid(sign(s_c) * sqrt(max(|s_c|, 1e-6)))
+//   gated[c, d] = val[d] * g_c
+bool ple_gate_broadcast(const float* key_dev,
+                        const float* query_dev,
+                        const float* val_dev,
+                        float* gated_dev,
+                        uint32_t hidden,
+                        uint32_t hc,
+                        void* stream,
+                        std::string& err);
+
+// PLE dilated conv1d (kernel=4, dilation=3, 9-row history) + SiLU + in-place R residual + history shift.
+// hist_dev layout: [hc_dim, 9] (channel-major, 9 oldest-to-newest normalized history slots).
+bool ple_dilated_conv_residual(float* hist_dev,
+                               const float* norm_dev,
+                               const float* conv_w_dev,
+                               const float* gated_dev,
+                               float* R_dev,
+                               uint32_t hc_dim,
+                               void* stream,
+                               std::string& err);
+
+// GDN 4-tap causal conv1d + SiLU + 3-step history update.
+// hist_dev layout: [channels, 3] (channel-major, oldest to newest).
+bool gdn_conv_silu(float* hist_dev,
+                   const float* qkv_in_dev,
+                   const float* conv_w_dev,
+                   float* qkv_out_dev,
+                   uint32_t channels,
+                   void* stream,
+                   std::string& err);
+
+// GDN preprocess: L2-norm Q [h_k, d] and K [h_k, d], beta = sigmoid(beta), gate = softplus(alpha + dt_bias) * a_negexp.
+bool gdn_preprocess(float* q_dev,
+                    float* k_dev,
+                    const float* alpha_dev,
+                    const float* beta_in_dev,
+                    const float* dt_bias_dev,
+                    const float* a_negexp_dev,
+                    float* gate_out_dev,
+                    float* beta_out_dev,
+                    uint32_t h_k,
+                    uint32_t h_v,
+                    uint32_t head_dim,
+                    float eps,
+                    void* stream,
+                    std::string& err);
+
+// GDN recurrent state update (FP32 state [h_v, S, S] where S=128).
+// Uses raw safetensors head pairing: qh = head / (h_v / h_k).
+bool gdn_recurrent_step(float* state_dev,
+                        const float* q_dev,
+                        const float* k_dev,
+                        const float* v_dev,
+                        const float* gate_dev,
+                        const float* beta_dev,
+                        float* attn_out_dev,
+                        uint32_t h_k,
+                        uint32_t h_v,
+                        void* stream,
+                        std::string& err);
+
+// GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z).
+bool gdn_out_norm_gate(const float* attn_dev,
+                       const float* z_dev,
+                       const float* gamma_dev,
+                       float* out_dev,
+                       uint32_t h_v,
+                       uint32_t head_dim,
+                       float eps,
+                       void* stream,
+                       std::string& err);
+
+// QSA prep: extract Q from q_full [h_q, 2, head_dim], RMSNorm Q & K, apply partial RoPE (n_rot=64),
+// write K and V into BF16 KV cache at slot `pos` (cache layout: [max_ctx, h_kv, head_dim]).
+bool qsa_prep_qkv_rope(const float* q_full_dev,
+                       const float* k_in_dev,
+                       const float* v_in_dev,
+                       const float* q_norm_dev,
+                       const float* k_norm_dev,
+                       float* q_out_dev,
+                       uint16_t* k_cache_bf16_dev,
+                       uint16_t* v_cache_bf16_dev,
+                       int32_t pos,
+                       uint32_t h_q,
+                       uint32_t h_kv,
+                       uint32_t head_dim,
+                       uint32_t n_rot,
+                       float eps,
+                       double rope_theta,
+                       void* stream,
+                       std::string& err);
+
+// Exact causal GQA decode (seq_len = pos + 1) + fused sigmoid output gate from q_full[h, 1, d].
+bool qsa_gqa_decode_gated(const float* q_dev,
+                          const uint16_t* k_cache_bf16_dev,
+                          const uint16_t* v_cache_bf16_dev,
+                          const float* q_full_dev,
+                          float* out_dev,
+                          int32_t seq_len,
+                          uint32_t h_q,
+                          uint32_t h_kv,
+                          uint32_t head_dim,
+                          void* stream,
+                          std::string& err);
+
+// MoE router: softmax over 256 logits, top-8 with deterministic lower-ID tie-break, renormalized to sum to 1.
+bool moe_router_top8(const float* logits_dev,
+                     int32_t* ids_dev,
+                     float* weights_dev,
+                     void* stream,
+                     std::string& err);
+
+// Shared expert SwiGLU: inter[i] = silu(gate[i]) * up[i].
+bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t n, void* stream, std::string& err);
+
+// Add sigmoid(shared_gate[0]) * shared_out[d] into routed_out[d].
+bool add_gated_shared(float* routed_out_dev,
+                      const float* shared_out_dev,
+                      const float* shared_gate_scalar_dev,
+                      uint32_t hidden,
+                      void* stream,
+                      std::string& err);
+
+// Fast GPU argmax over vocab logits -> single int32_t token ID on device.
+bool argmax_f32(const float* logits_dev, uint32_t n, int32_t* out_idx_dev, void* stream, std::string& err);
+
+}  // namespace extensa::models::qwen4_moe::kernels

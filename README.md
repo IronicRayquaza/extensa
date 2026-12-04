@@ -18,10 +18,18 @@ python3 configure.py --models=qwen4_moe
 ninja
 ```
 
-## CLI (Phase 1)
+## CLI
 
 ```bash
-./build/extensa inspect ~/.local/share/models/qwen4-35b-a3b-nvfp4
-./build/extensa tokenize ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt "Write a Python function to merge two sorted linked lists. <think>"
+./build/extensa inspect   ~/.local/share/models/qwen4-35b-a3b-nvfp4
+./build/extensa tokenize  ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt "Write a Python function to merge two sorted linked lists. <think>"
 ./build/extensa load-test ~/.local/share/models/qwen4-35b-a3b-nvfp4
+./build/extensa generate  ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt "What is 2+2?" --effort off --temp 0.0 --max-tokens 64
+./build/extensa serve     ~/.local/share/models/qwen4-35b-a3b-nvfp4 --port 8087 --ctx 4096
 ```
+
+## Status
+
+- **Phase 1 (Core, Tokenizer, Real-Model Loader):** Verified (36/36 golden Qwen4 tokenizer parity, 11-shard raw safetensors, FP8 dense on-load packing, NVFP4 expert arena, `io_uring` `O_DIRECT` PLE store).
+- **Phase 2 (Exact Qwen4 Forward Pass + OpenAI SSE Server):** Verified on RTX 5060 Laptop GPU (8 GB VRAM) — ~35.5 tok/s sustained decode, ~87% clock VRAM expert cache hit rate (`~2,935 / 10,240` slots), ~8.4s warm load, OpenAI `/v1/chat/completions` SSE streaming with `<think>` separation.
+- **Next (Phases 3–5):** Dual-bus AVX-VNNI + PCIe miss splitting, chunkwise WY DeltaNet + Tensor Core prefill, CUDA Graphs + 20 MiB L2 persistence, Q4 QSA KV + MQA sparse indexer (128K+ context), speculative decoding (MTP + DFlash2), `--idle-sleep`, and `pi` service integration.

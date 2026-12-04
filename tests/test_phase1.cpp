@@ -4,13 +4,18 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemv.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -130,12 +135,230 @@ void test_real_qwen4_metadata_and_tokenizer() {
                 io.direct_io() ? "ON" : "OFF");
 }
 
+void test_phase2_kernels_parity() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    std::string err;
+
+    VramArena vram;
+    EXTENSA_ASSERT_MSG(vram.init(32ull << 20, err), err.c_str());
+
+    auto f32_to_bf16 = [](float v) -> uint16_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &v, 4);
+        return static_cast<uint16_t>((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t h) -> float {
+        uint32_t b = static_cast<uint32_t>(h) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &b, 4);
+        return v;
+    };
+
+    // 1. BF16 GEMV & FP8 GEMV parity
+    {
+        constexpr uint32_t R = 32, C = 256;
+        std::vector<uint16_t> h_w(R * C);
+        std::vector<float> h_x(C), ref_y(R, 0.0f);
+        for (uint32_t c = 0; c < C; ++c) h_x[c] = std::cos(static_cast<float>(c) * 0.13f);
+        for (uint32_t r = 0; r < R; ++r) {
+            double acc = 0.0;
+            for (uint32_t c = 0; c < C; ++c) {
+                const float wv = std::sin(static_cast<float>(r * 17 + c * 5) * 0.07f);
+                h_w[r * C + c] = f32_to_bf16(wv);
+                acc += static_cast<double>(bf16_to_f32(h_w[r * C + c])) * static_cast<double>(h_x[c]);
+            }
+            ref_y[r] = static_cast<float>(acc);
+        }
+
+        auto* d_w = static_cast<uint16_t*>(vram.alloc(R * C * 2, 256));
+        auto* d_x = static_cast<float*>(vram.alloc(C * 4, 256));
+        auto* d_y = static_cast<float*>(vram.alloc(R * 4, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w, h_w.data(), R * C * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), C * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_bf16(d_w, d_x, d_y, R, C, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> got_y(R);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_y.data(), d_y, R * 4, err), err.c_str());
+        float max_bf16_err = 0.0f;
+        for (uint32_t r = 0; r < R; ++r) max_bf16_err = std::max(max_bf16_err, std::fabs(got_y[r] - ref_y[r]));
+        EXTENSA_ASSERT_MSG(max_bf16_err < 1e-4f, "gemv_bf16 parity failed");
+
+        ops::Fp8Matrix mat;
+        mat.rows = R;
+        mat.cols = C;
+        mat.data = static_cast<uint8_t*>(vram.alloc(mat.data_bytes(), 256));
+        mat.row_scales = static_cast<float*>(vram.alloc(mat.scale_bytes(), 256));
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_w, mat.data, mat.row_scales, R, C, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8(mat, d_x, d_y, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_y.data(), d_y, R * 4, err), err.c_str());
+        float max_fp8_err = 0.0f;
+        for (uint32_t r = 0; r < R; ++r) {
+            const float diff = std::fabs(got_y[r] - ref_y[r]);
+            max_fp8_err = std::max(max_fp8_err, diff);
+        }
+        std::printf("  [debug] gemv_fp8: ref[0]=%.4f got[0]=%.4f ref[1]=%.4f got[1]=%.4f max_abs_err=%.4f\n",
+                    ref_y[0], got_y[0], ref_y[1], got_y[1], max_fp8_err);
+        EXTENSA_ASSERT_MSG(max_fp8_err < 0.5f, "gemv_fp8 parity failed");
+        std::printf("[PASS] gemv_bf16 (max_err=%.2e) + gemv_fp8 (max_abs=%.4f)\n", max_bf16_err, max_fp8_err);
+    }
+
+    // 2. MoE Router top-8 softmax + renormalization parity
+    {
+        std::vector<float> h_logits(256);
+        for (uint32_t i = 0; i < 256; ++i) h_logits[i] = std::sin(static_cast<float>(i) * 0.37f) * 3.0f;
+        auto* d_l = static_cast<float*>(vram.alloc(256 * 4, 256));
+        auto* d_ids = static_cast<int32_t*>(vram.alloc(8 * 4, 256));
+        auto* d_w = static_cast<float*>(vram.alloc(8 * 4, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_l, h_logits.data(), 256 * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::moe_router_top8(d_l, d_ids, d_w, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        int32_t got_ids[8];
+        float got_w[8];
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_ids, d_ids, 32, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_w, d_w, 32, err), err.c_str());
+
+        // CPU reference
+        double mx = *std::max_element(h_logits.begin(), h_logits.end());
+        std::vector<std::pair<double, int32_t>> probs(256);
+        double sum = 0.0;
+        for (int32_t i = 0; i < 256; ++i) {
+            probs[i] = {std::exp(static_cast<double>(h_logits[i]) - mx), i};
+            sum += probs[i].first;
+        }
+        for (auto& p : probs) p.first /= sum;
+        std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        double top_sum = 0.0;
+        for (int k = 0; k < 8; ++k) top_sum += probs[k].first;
+        for (int k = 0; k < 8; ++k) {
+            EXTENSA_ASSERT(got_ids[k] == probs[k].second);
+            const double ref_w = probs[k].first / top_sum;
+            EXTENSA_ASSERT(std::fabs(got_w[k] - ref_w) < 1e-5);
+        }
+        std::printf("[PASS] moe_router_top8 (exact top-8 IDs & renormalized weights)\n");
+    }
+
+    // 3. NVFP4 top-K expert MLP parity against exact CPU E2M1 x FP8 x scale2 reference
+    {
+        constexpr uint32_t H = 64, I = 32;
+        constexpr uint64_t g_data = I * (H / 2), g_sc = I * (H / 16);
+        constexpr uint64_t d_data = H * (I / 2), d_sc = H * (I / 16);
+        constexpr uint64_t g_data_off = 0;
+        constexpr uint64_t g_sc_off = g_data_off + g_data;
+        constexpr uint64_t u_data_off = g_sc_off + g_sc;
+        constexpr uint64_t u_sc_off = u_data_off + g_data;
+        constexpr uint64_t d_data_off = u_sc_off + g_sc;
+        constexpr uint64_t d_sc_off = d_data_off + d_data;
+        constexpr uint64_t meta_off = align_up(d_sc_off + d_sc, 16);
+        constexpr uint64_t slot_bytes = align_up(meta_off + sizeof(ExpertMeta), 256);
+
+        static constexpr float kE2M1[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+        // Use exact FP8 E4M3 value 0x38 = 1.0f, 0x40 = 2.0f, 0x30 = 0.5f
+        std::vector<uint8_t> h_slot(slot_bytes, 0);
+        auto fill_mat = [&](uint64_t doff, uint64_t soff, uint32_t rows, uint32_t cols, uint32_t seed) {
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t c = 0; c < cols / 2; ++c) {
+                    uint8_t lo = static_cast<uint8_t>((r * 3 + c * 5 + seed) & 15u);
+                    uint8_t hi = static_cast<uint8_t>((r * 7 + c * 11 + seed + 1) & 15u);
+                    h_slot[doff + r * (cols / 2) + c] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+                for (uint32_t g = 0; g < cols / 16; ++g) {
+                    h_slot[soff + r * (cols / 16) + g] = ((r + g + seed) & 1u) ? 0x38u : 0x30u;  // 1.0 or 0.5
+                }
+            }
+        };
+        fill_mat(g_data_off, g_sc_off, I, H, 1);
+        fill_mat(u_data_off, u_sc_off, I, H, 2);
+        fill_mat(d_data_off, d_sc_off, H, I, 3);
+        ExpertMeta meta{};
+        meta.gate_weight_scale2 = 0.25f;
+        meta.up_weight_scale2 = 0.5f;
+        meta.down_weight_scale2 = 0.125f;
+        std::memcpy(h_slot.data() + meta_off, &meta, sizeof(meta));
+
+        std::vector<float> h_x(H);
+        for (uint32_t i = 0; i < H; ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.2f);
+        const float rw = 0.75f;
+
+        // CPU reference
+        auto matvec_nvfp4 = [&](uint64_t doff, uint64_t soff, float s2, uint32_t rows, uint32_t cols,
+                                const std::vector<float>& x) {
+            std::vector<float> out(rows, 0.0f);
+            for (uint32_t r = 0; r < rows; ++r) {
+                double acc = 0.0;
+                for (uint32_t g = 0; g < cols / 16; ++g) {
+                    const float sc = (h_slot[soff + r * (cols / 16) + g] == 0x38u) ? 1.0f : 0.5f;
+                    double gs = 0.0;
+                    for (uint32_t j = 0; j < 8; ++j) {
+                        const uint8_t b = h_slot[doff + r * (cols / 2) + g * 8 + j];
+                        gs += kE2M1[b & 0xFu] * x[g * 16 + 2 * j];
+                        gs += kE2M1[b >> 4] * x[g * 16 + 2 * j + 1];
+                    }
+                    acc += gs * sc;
+                }
+                out[r] = static_cast<float>(acc * s2);
+            }
+            return out;
+        };
+        auto g_ref = matvec_nvfp4(g_data_off, g_sc_off, meta.gate_weight_scale2, I, H, h_x);
+        auto u_ref = matvec_nvfp4(u_data_off, u_sc_off, meta.up_weight_scale2, I, H, h_x);
+        std::vector<float> inter_ref(I);
+        for (uint32_t i = 0; i < I; ++i) inter_ref[i] = (g_ref[i] / (1.0f + std::exp(-g_ref[i]))) * u_ref[i];
+        auto out_ref = matvec_nvfp4(d_data_off, d_sc_off, meta.down_weight_scale2 * rw, H, I, inter_ref);
+
+        auto* d_slot = static_cast<uint8_t*>(vram.alloc(slot_bytes, 256));
+        auto* d_ptrs = static_cast<const uint8_t**>(vram.alloc(sizeof(void*), 256));
+        auto* d_rw = static_cast<float*>(vram.alloc(sizeof(float), 256));
+        auto* d_x = static_cast<float*>(vram.alloc(H * 4, 256));
+        auto* d_inter = static_cast<float*>(vram.alloc(I * 4, 256));
+        auto* d_out = static_cast<float*>(vram.alloc(H * 4, 256));
+        const uint8_t* ptr_host = d_slot;
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_slot, h_slot.data(), slot_bytes, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptrs, &ptr_host, sizeof(void*), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_rw, &rw, sizeof(float), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), H * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_topk(d_ptrs, d_rw, d_x, d_inter, d_out, 1, H, I,
+                                                   g_data_off, g_sc_off, u_data_off, u_sc_off,
+                                                   d_data_off, d_sc_off, meta_off, nullptr, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> got_out(H);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_out.data(), d_out, H * 4, err), err.c_str());
+        float max_err = 0.0f;
+        for (uint32_t i = 0; i < H; ++i) max_err = std::max(max_err, std::fabs(got_out[i] - out_ref[i]));
+        EXTENSA_ASSERT_MSG(max_err < 1e-4f, "nvfp4_experts_topk parity failed");
+        std::printf("[PASS] nvfp4_experts_topk (max_err=%.2e)\n", max_err);
+    }
+
+    // 4. PLE n-gram hash EOS-cut & XOR structure test
+    {
+        PleTableStore ple{};
+        ple.layer_multipliers = {1000003ll, 2000003ll, 3000017ll};
+        for (uint32_t h = 0; h < 16; ++h) {
+            ple.head_vocab_sizes[h] = 1000003ll + h * 10;
+            ple.head_offsets[h] = h * 2000000ll;
+        }
+        uint64_t r1[16], r2[16];
+        // EOS (248044) at prev1 must cut prev2 as well!
+        compute_ple_row_ids(42, 248044, 999, ple, r1);
+        compute_ple_row_ids(42, -1, -1, ple, r2);
+        for (uint32_t h = 0; h < 16; ++h) EXTENSA_ASSERT(r1[h] == r2[h]);
+        std::printf("[PASS] ple_ngram_hash (EOS forward cut verified)\n");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_json();
     test_fp8_quant_gpu();
+    test_phase2_kernels_parity();
     test_real_qwen4_metadata_and_tokenizer();
-    std::printf("ALL PHASE 1 TESTS PASSED!\n");
+    std::printf("ALL PHASE 1 & 2 UNIT TESTS PASSED!\n");
     return 0;
 }

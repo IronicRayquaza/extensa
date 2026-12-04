@@ -81,10 +81,18 @@ private:
 
 uint64_t query_host_mem_available();
 
-// Simple synchronous H2D / D2H helpers for loader & tests.
+// Simple synchronous & stream-async CUDA helpers for loader, runtime & tests.
 bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err);
 bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::string& err);
+bool cuda_copy_h2d_async(void* dst_dev, const void* src_host, uint64_t bytes, void* stream, std::string& err);
+bool cuda_copy_d2h_async(void* dst_host, const void* src_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err);
+bool cuda_memset_zero_async(void* dst_dev, uint64_t bytes, void* stream, std::string& err);
 bool cuda_sync(std::string& err);
+bool cuda_stream_create(void*& out_stream, std::string& err);
+void cuda_stream_destroy(void* stream);
+bool cuda_stream_sync(void* stream, std::string& err);
+bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err);
+void cuda_free_pinned_small(void* host_ptr);
 
 }  // namespace extensa

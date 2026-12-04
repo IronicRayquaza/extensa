@@ -1,7 +1,9 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
+#include "extensa/server/http_server.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <chrono>
@@ -15,11 +17,15 @@ namespace {
 
 void print_usage() {
     std::printf(
-        "Extensa — Modular 8 GB Blackwell Inference Engine (Phase 1)\n"
+        "Extensa — Modular 8 GB Blackwell Inference Engine (Phase 2)\n"
         "Usage:\n"
         "  extensa inspect   <model_dir> [--ctx N]\n"
         "  extensa tokenize  <model_dir> --prompt TEXT [--effort xhigh|high|low|off]\n"
-        "  extensa load-test <model_dir> [--ctx N] [--buffered-ple]\n");
+        "  extensa load-test <model_dir> [--ctx N] [--buffered-ple]\n"
+        "  extensa generate  <model_dir> --prompt TEXT [--max-tokens N] [--temp F]\n"
+        "                    [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw]\n"
+        "  extensa serve     <model_dir> [--host 127.0.0.1] [--port 8087] [--ctx N]\n"
+        "                    [--effort low|high|xhigh|off] [--buffered-ple]\n");
 }
 
 int cmd_inspect(const std::string& model_dir, uint32_t ctx_tokens) {
@@ -165,6 +171,164 @@ int cmd_load_test(const std::string& model_dir, uint32_t ctx_tokens, bool direct
     return 0;
 }
 
+int cmd_generate(const std::string& model_dir,
+                 const std::string& prompt,
+                 const std::string& effort,
+                 uint32_t ctx_tokens,
+                 uint32_t max_tokens,
+                 float temperature,
+                 bool direct_ple,
+                 bool raw_prompt) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    std::string err;
+    DeviceInfo dev{};
+    if (!query_device_info(0, dev, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+
+    tokenizer::Qwen4Tokenizer tok;
+    if (!tok.load(model_dir, err)) {
+        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::vector<int32_t> prompt_ids;
+    if (raw_prompt) {
+        prompt_ids = tok.encode(prompt, /*allow_special=*/true);
+    } else {
+        std::vector<tokenizer::ChatMessage> msgs = {{"user", prompt, ""}};
+        tokenizer::ChatOptions opts;
+        opts.reasoning_effort = effort;
+        prompt_ids = tok.encode_chat(msgs, opts);
+    }
+    if (prompt_ids.empty()) {
+        std::fprintf(stderr, "error: prompt encoded to 0 tokens\n");
+        return 1;
+    }
+
+    std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
+                 model_dir.c_str(), ctx_tokens, prompt_ids.size());
+    Qwen4Weights w;
+    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
+        std::fprintf(stderr, "load error: %s\n", err.c_str());
+        return 1;
+    }
+    Qwen4Engine eng;
+    if (!eng.init(&w, ctx_tokens, err)) {
+        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
+                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts);
+
+    // Prefill prompt tokens
+    eng.reset_stats();
+    const auto t_pf0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        const bool is_last = (i + 1 == prompt_ids.size());
+        if (!eng.forward_token(prompt_ids[i], /*compute_logits=*/is_last, err)) {
+            std::fprintf(stderr, "prefill error at tok %zu: %s\n", i, err.c_str());
+            return 1;
+        }
+    }
+    const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+    const auto pf_stats = eng.stats();
+    std::fprintf(stderr, "[extensa] prefill: %zu tok in %.2fs (%.1f tok/s, cache hit %.1f%%)\n",
+                 prompt_ids.size(), pf_sec, prompt_ids.size() / std::max(pf_sec, 1e-6),
+                 100.0 * pf_stats.expert_cache_hits /
+                     std::max<uint64_t>(1, pf_stats.expert_cache_hits + pf_stats.expert_cache_misses));
+
+    // Decode loop
+    eng.reset_stats();
+    SamplingParams sp;
+    sp.temperature = temperature;
+    std::vector<int32_t> generated;
+    generated.reserve(max_tokens);
+
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    for (uint32_t step = 0; step < max_tokens; ++step) {
+        int32_t next_tok = -1;
+        if (!eng.sample_next(sp, generated, next_tok, err)) {
+            std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
+            return 1;
+        }
+        if (next_tok == Qwen4A3BShape::kEosTokenId || next_tok == Qwen4A3BShape::kEotTokenId) {
+            break;
+        }
+        generated.push_back(next_tok);
+        const std::string piece = tok.decode_token(next_tok);
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
+        std::fflush(stdout);
+
+        if (step + 1 < max_tokens) {
+            if (!eng.forward_token(next_tok, /*compute_logits=*/true, err)) {
+                std::fprintf(stderr, "\ndecode error at step %u: %s\n", step, err.c_str());
+                return 1;
+            }
+        }
+    }
+    std::printf("\n");
+    const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
+    const auto ds = eng.stats();
+    const double hit_pct = 100.0 * ds.expert_cache_hits /
+                           std::max<uint64_t>(1, ds.expert_cache_hits + ds.expert_cache_misses);
+    std::fprintf(stderr,
+                 "[extensa] decode: %zu tok in %.2fs (%.2f tok/s | cache hit %.1f%% | ple_io %.1fms | miss_h2d %.1fms)\n",
+                 generated.size(), dec_sec, generated.size() / std::max(dec_sec, 1e-6),
+                 hit_pct, ds.ple_io_ms, ds.miss_h2d_ms);
+    return 0;
+}
+
+int cmd_serve(const std::string& model_dir,
+              const std::string& host,
+              uint16_t port,
+              const std::string& effort,
+              uint32_t ctx_tokens,
+              bool direct_ple) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    std::string err;
+    DeviceInfo dev{};
+    if (!query_device_info(0, dev, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+
+    tokenizer::Qwen4Tokenizer tok;
+    if (!tok.load(model_dir, err)) {
+        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
+    Qwen4Weights w;
+    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
+        std::fprintf(stderr, "load error: %s\n", err.c_str());
+        return 1;
+    }
+    Qwen4Engine eng;
+    if (!eng.init(&w, ctx_tokens, err)) {
+        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
+                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts);
+
+    server::ServerConfig scfg;
+    scfg.host = host;
+    scfg.port = port;
+    scfg.default_effort = effort;
+    const int rc = server::run_openai_server(eng, tok, scfg, err);
+    if (rc != 0 && !err.empty()) {
+        std::fprintf(stderr, "server error: %s\n", err.c_str());
+    }
+    return rc;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -174,10 +338,15 @@ int main(int argc, char** argv) {
     }
     const std::string cmd = argv[1];
     const std::string model_dir = argv[2];
-    uint32_t ctx_tokens = 32768;
+    uint32_t ctx_tokens = 4096;
+    uint32_t max_tokens = 128;
+    float temperature = 0.0f;
     std::string prompt;
-    std::string effort = "high";
+    std::string effort = "low";
+    std::string host = "127.0.0.1";
+    uint16_t port = 8087;
     bool direct_ple = true;
+    bool raw_prompt = false;
 
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -187,8 +356,18 @@ int main(int argc, char** argv) {
             prompt = argv[++i];
         } else if (a == "--effort" && i + 1 < argc) {
             effort = argv[++i];
+        } else if (a == "--max-tokens" && i + 1 < argc) {
+            max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--temp" && i + 1 < argc) {
+            temperature = std::stof(argv[++i]);
+        } else if (a == "--host" && i + 1 < argc) {
+            host = argv[++i];
+        } else if (a == "--port" && i + 1 < argc) {
+            port = static_cast<uint16_t>(std::stoul(argv[++i]));
         } else if (a == "--buffered-ple") {
             direct_ple = false;
+        } else if (a == "--raw") {
+            raw_prompt = true;
         } else {
             std::fprintf(stderr, "unknown flag: %s\n", a.c_str());
             return 2;
@@ -204,6 +383,16 @@ int main(int argc, char** argv) {
         return cmd_tokenize(model_dir, prompt, effort);
     }
     if (cmd == "load-test") return cmd_load_test(model_dir, ctx_tokens, direct_ple);
+    if (cmd == "generate") {
+        if (prompt.empty()) {
+            std::fprintf(stderr, "generate requires --prompt TEXT\n");
+            return 2;
+        }
+        return cmd_generate(model_dir, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt);
+    }
+    if (cmd == "serve") {
+        return cmd_serve(model_dir, host, port, effort, ctx_tokens, direct_ple);
+    }
 
     print_usage();
     return 2;

@@ -48,10 +48,10 @@ struct PleTableStore {
 };
 
 struct HyperConnWeights {
-    ops::Fp8Matrix down;        // [256, 8192]
-    ops::Fp8Matrix up;          // [8192, 256]
-    void* block_inject{nullptr};// BF16 [4, 8192] (null on final mixer)
-    void* hc_norm{nullptr};     // BF16 [8192]
+    ops::Fp8Matrix down;            // [256, 8192]
+    ops::Fp8Matrix up;              // [8192, 256]
+    uint16_t* block_inject{nullptr};// BF16 [4, 8192] (null on final mixer)
+    float* hc_norm{nullptr};        // F32 [8192] (pre-added +1.0f on load)
 };
 
 struct LayerWeights {
@@ -60,33 +60,33 @@ struct LayerWeights {
     HyperConnWeights mlp_hc;
 
     // Gated DeltaNet weights (when !is_qsa)
-    ops::Fp8Matrix gdn_qkv;     // [8192, 2048]
-    ops::Fp8Matrix gdn_z;       // [4096, 2048]
-    ops::Fp8Matrix gdn_out;     // [2048, 4096]
-    void* gdn_in_a{nullptr};    // BF16 [32, 2048]
-    void* gdn_in_b{nullptr};    // BF16 [32, 2048]
-    void* gdn_conv1d{nullptr};  // BF16 [8192, 1, 4]
-    void* gdn_a_log{nullptr};   // BF16 [32]
-    void* gdn_dt_bias{nullptr}; // BF16 [32]
-    void* gdn_norm{nullptr};    // BF16 [128]
+    ops::Fp8Matrix gdn_qkv;         // [8192, 2048]
+    ops::Fp8Matrix gdn_z;           // [4096, 2048]
+    ops::Fp8Matrix gdn_out;         // [2048, 4096]
+    uint16_t* gdn_in_a{nullptr};    // BF16 [32, 2048]
+    uint16_t* gdn_in_b{nullptr};    // BF16 [32, 2048]
+    float* gdn_conv1d{nullptr};     // F32 [8192, 4]
+    float* gdn_a_negexp{nullptr};   // F32 [32] (-exp(double(A_log)))
+    float* gdn_dt_bias{nullptr};    // F32 [32]
+    float* gdn_norm{nullptr};       // F32 [128] (NO +1.0f)
 
     // QSA weights (when is_qsa)
-    ops::Fp8Matrix qsa_q;       // [8192, 2048]
-    ops::Fp8Matrix qsa_k;       // [512, 2048]
-    ops::Fp8Matrix qsa_v;       // [512, 2048]
-    ops::Fp8Matrix qsa_o;       // [2048, 4096]
-    ops::Fp8Matrix idx_qk;      // [640, 2048]
-    void* qsa_q_norm{nullptr};  // BF16 [256]
-    void* qsa_k_norm{nullptr};  // BF16 [256]
-    void* idx_q_ln{nullptr};    // BF16 [128]
-    void* idx_k_ln{nullptr};    // BF16 [128]
+    ops::Fp8Matrix qsa_q;           // [8192, 2048]
+    ops::Fp8Matrix qsa_k;           // [512, 2048]
+    ops::Fp8Matrix qsa_v;           // [512, 2048]
+    ops::Fp8Matrix qsa_o;           // [2048, 4096]
+    ops::Fp8Matrix idx_qk;          // [640, 2048]
+    float* qsa_q_norm{nullptr};     // F32 [256] (+1.0f)
+    float* qsa_k_norm{nullptr};     // F32 [256] (+1.0f)
+    float* idx_q_ln{nullptr};       // F32 [128] (+1.0f)
+    float* idx_k_ln{nullptr};       // F32 [128] (+1.0f)
 
     // Shared expert + router
-    void* router_gate{nullptr};         // BF16 [256, 2048]
-    ops::Fp8Matrix shared_gate;         // [512, 2048]
-    ops::Fp8Matrix shared_up;           // [512, 2048]
-    ops::Fp8Matrix shared_down;         // [2048, 512]
-    void* shared_expert_gate{nullptr};  // BF16 [1, 2048]
+    uint16_t* router_gate{nullptr};         // BF16 [256, 2048]
+    ops::Fp8Matrix shared_gate;             // [512, 2048]
+    ops::Fp8Matrix shared_up;               // [512, 2048]
+    ops::Fp8Matrix shared_down;             // [2048, 512]
+    uint16_t* shared_expert_gate{nullptr};  // BF16 [1, 2048]
 };
 
 struct Qwen4Weights {
@@ -104,10 +104,10 @@ struct Qwen4Weights {
     // Layer 1 PLE projection weights (on device)
     ops::Fp8Matrix ple_key_proj;   // [8192, 2048]
     ops::Fp8Matrix ple_val_proj;   // [2048, 2048]
-    void* ple_conv1d{nullptr};     // BF16 [8192, 1, 4]
-    void* ple_norm_conv{nullptr};  // BF16 [8192]
-    void* ple_norm_key{nullptr};   // BF16 [8192]
-    void* ple_norm_query{nullptr}; // BF16 [8192]
+    float* ple_conv1d{nullptr};    // F32 [8192, 4]
+    float* ple_norm_conv{nullptr}; // F32 [8192] (+1.0f)
+    float* ple_norm_key{nullptr};  // F32 [8192] (+1.0f)
+    float* ple_norm_query{nullptr};// F32 [8192] (+1.0f)
 
     uint32_t expert_cache_slots{0};
     double dense_load_sec{0.0};

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -33,22 +34,57 @@ bool PleTableStore::fetch_rows(const uint64_t* global_row_ids, size_t count, uin
 
 namespace {
 
+inline float bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+enum class F32Transform { Identity, AddOne, NegExp };
+
 struct StagingUploader {
     SafeTensorsArchive& ar;
     VramArena& vram;
     VramArena& staging;
 
-    bool load_bf16_raw(const std::string& name, void*& out_dev, std::string& err) {
+    bool load_bf16_raw(const std::string& name, uint16_t*& out_dev, std::string& err) {
         const TensorInfo* t = ar.find(name);
         if (!t) { err = "missing tensor: " + name; return false; }
-        if (t->dtype != DType::BF16 && t->dtype != DType::F32) {
-            err = "unexpected dtype for " + name + ": " + dtype_name(t->dtype);
+        if (t->dtype != DType::BF16) {
+            err = "expected BF16 for " + name + ", got " + dtype_name(t->dtype);
             return false;
         }
         const uint8_t* ptr = ar.tensor_ptr(*t, err);
         if (!ptr) return false;
-        out_dev = vram.alloc(t->nbytes, 256);
+        out_dev = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
         return cuda_copy_h2d(out_dev, ptr, t->nbytes, err);
+    }
+
+    bool load_f32_vec(const std::string& name, F32Transform xform, float*& out_dev, std::string& err) {
+        const TensorInfo* t = ar.find(name);
+        if (!t) { err = "missing tensor: " + name; return false; }
+        if (t->dtype != DType::BF16 && t->dtype != DType::F32) {
+            err = "expected BF16/F32 for " + name + ", got " + dtype_name(t->dtype);
+            return false;
+        }
+        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        if (!ptr) return false;
+        const size_t n = static_cast<size_t>(t->numel());
+        std::vector<float> host(n);
+        if (t->dtype == DType::BF16) {
+            const auto* src = reinterpret_cast<const uint16_t*>(ptr);
+            for (size_t i = 0; i < n; ++i) host[i] = bf16_bits_to_f32(src[i]);
+        } else {
+            std::memcpy(host.data(), ptr, n * sizeof(float));
+        }
+        if (xform == F32Transform::AddOne) {
+            for (size_t i = 0; i < n; ++i) host[i] += 1.0f;
+        } else if (xform == F32Transform::NegExp) {
+            for (size_t i = 0; i < n; ++i) host[i] = static_cast<float>(-std::exp(static_cast<double>(host[i])));
+        }
+        out_dev = static_cast<float*>(vram.alloc(n * sizeof(float), 256));
+        return cuda_copy_h2d(out_dev, host.data(), n * sizeof(float), err);
     }
 
     bool load_fp8_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
@@ -96,7 +132,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
     SafeTensorsArchive ar;
     if (!ar.open(model_dir, err)) return false;
 
-    const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/true, /*q4_kv=*/true);
+    const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/true, /*q4_kv=*/false);
 
     // 1. Setup PLE io_uring store (Shards 1..5, ZERO RAM copy!)
     {
@@ -173,7 +209,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
                 return false;
             if (!up.load_fp8_quant(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
                 return false;
-            if (!up.load_bf16_raw(prefix + ".hc_norm.weight", hc.hc_norm, err)) return false;
+            if (!up.load_f32_vec(prefix + ".hc_norm.weight", F32Transform::AddOne, hc.hc_norm, err)) return false;
             if (has_inject) {
                 if (!up.load_bf16_raw(prefix + ".block_inject_weight.weight", hc.block_inject, err)) return false;
             }
@@ -195,10 +231,10 @@ bool Qwen4Weights::load(const std::string& model_dir,
                 if (!up.load_fp8_quant(ap + ".out_proj.weight", S::kHiddenSize, S::kGdnValDim, lw.gdn_out, err)) return false;
                 if (!up.load_bf16_raw(ap + ".in_proj_a.weight", lw.gdn_in_a, err)) return false;
                 if (!up.load_bf16_raw(ap + ".in_proj_b.weight", lw.gdn_in_b, err)) return false;
-                if (!up.load_bf16_raw(ap + ".conv1d.weight", lw.gdn_conv1d, err)) return false;
-                if (!up.load_bf16_raw(ap + ".A_log", lw.gdn_a_log, err)) return false;
-                if (!up.load_bf16_raw(ap + ".dt_bias", lw.gdn_dt_bias, err)) return false;
-                if (!up.load_bf16_raw(ap + ".norm.weight", lw.gdn_norm, err)) return false;
+                if (!up.load_f32_vec(ap + ".conv1d.weight", F32Transform::Identity, lw.gdn_conv1d, err)) return false;
+                if (!up.load_f32_vec(ap + ".A_log", F32Transform::NegExp, lw.gdn_a_negexp, err)) return false;
+                if (!up.load_f32_vec(ap + ".dt_bias", F32Transform::Identity, lw.gdn_dt_bias, err)) return false;
+                if (!up.load_f32_vec(ap + ".norm.weight", F32Transform::Identity, lw.gdn_norm, err)) return false;
             } else {
                 const std::string ap = lp + ".self_attn";
                 if (!up.load_fp8_quant(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q, err)) return false;
@@ -206,10 +242,10 @@ bool Qwen4Weights::load(const std::string& model_dir,
                 if (!up.load_fp8_quant(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v, err)) return false;
                 if (!up.load_fp8_quant(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o, err)) return false;
                 if (!up.load_fp8_quant(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk, err)) return false;
-                if (!up.load_bf16_raw(ap + ".q_norm.weight", lw.qsa_q_norm, err)) return false;
-                if (!up.load_bf16_raw(ap + ".k_norm.weight", lw.qsa_k_norm, err)) return false;
-                if (!up.load_bf16_raw(ap + ".indexer.q_layernorm.weight", lw.idx_q_ln, err)) return false;
-                if (!up.load_bf16_raw(ap + ".indexer.k_layernorm.weight", lw.idx_k_ln, err)) return false;
+                if (!up.load_f32_vec(ap + ".q_norm.weight", F32Transform::AddOne, lw.qsa_q_norm, err)) return false;
+                if (!up.load_f32_vec(ap + ".k_norm.weight", F32Transform::AddOne, lw.qsa_k_norm, err)) return false;
+                if (!up.load_f32_vec(ap + ".indexer.q_layernorm.weight", F32Transform::AddOne, lw.idx_q_ln, err)) return false;
+                if (!up.load_f32_vec(ap + ".indexer.k_layernorm.weight", F32Transform::AddOne, lw.idx_k_ln, err)) return false;
             }
 
             if (!up.load_bf16_raw(lp + ".mlp.gate.weight", lw.router_gate, err)) return false;
@@ -223,10 +259,10 @@ bool Qwen4Weights::load(const std::string& model_dir,
         const std::string pp = "model.language_model.layers.1.ple";
         if (!up.load_fp8_quant(pp + ".key_proj.weight", S::kHcStreamDim, S::kHiddenSize, ple_key_proj, err)) return false;
         if (!up.load_fp8_quant(pp + ".value_proj.weight", S::kHiddenSize, S::kHiddenSize, ple_val_proj, err)) return false;
-        if (!up.load_bf16_raw(pp + ".conv1d.weight", ple_conv1d, err)) return false;
-        if (!up.load_bf16_raw(pp + ".norm_conv.weight", ple_norm_conv, err)) return false;
-        if (!up.load_bf16_raw(pp + ".norm_key.weight", ple_norm_key, err)) return false;
-        if (!up.load_bf16_raw(pp + ".norm_query.weight", ple_norm_query, err)) return false;
+        if (!up.load_f32_vec(pp + ".conv1d.weight", F32Transform::Identity, ple_conv1d, err)) return false;
+        if (!up.load_f32_vec(pp + ".norm_conv.weight", F32Transform::AddOne, ple_norm_conv, err)) return false;
+        if (!up.load_f32_vec(pp + ".norm_key.weight", F32Transform::AddOne, ple_norm_key, err)) return false;
+        if (!up.load_f32_vec(pp + ".norm_query.weight", F32Transform::AddOne, ple_norm_query, err)) return false;
 
         // Final hyper-connection mixer + lm_head
         if (!load_hc("model.language_model.hyper_connection_mixer", false, final_hc_mixer)) return false;

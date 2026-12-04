@@ -156,12 +156,57 @@ bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::str
     return check_cuda(cudaMemcpy(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy(D2H)", err);
 }
 
+bool cuda_copy_h2d_async(void* dst_dev, const void* src_host, uint64_t bytes, void* stream, std::string& err) {
+    return check_cuda(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice,
+                                      static_cast<cudaStream_t>(stream)),
+                      "cudaMemcpyAsync(H2D)", err);
+}
+
+bool cuda_copy_d2h_async(void* dst_host, const void* src_dev, uint64_t bytes, void* stream, std::string& err) {
+    return check_cuda(cudaMemcpyAsync(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost,
+                                      static_cast<cudaStream_t>(stream)),
+                      "cudaMemcpyAsync(D2H)", err);
+}
+
 bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err) {
     return check_cuda(cudaMemset(dst_dev, 0, bytes), "cudaMemset", err);
 }
 
+bool cuda_memset_zero_async(void* dst_dev, uint64_t bytes, void* stream, std::string& err) {
+    return check_cuda(cudaMemsetAsync(dst_dev, 0, bytes, static_cast<cudaStream_t>(stream)),
+                      "cudaMemsetAsync", err);
+}
+
 bool cuda_sync(std::string& err) {
     return check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize", err);
+}
+
+bool cuda_stream_create(void*& out_stream, std::string& err) {
+    cudaStream_t s = nullptr;
+    if (!check_cuda(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "cudaStreamCreate", err)) return false;
+    out_stream = static_cast<void*>(s);
+    return true;
+}
+
+void cuda_stream_destroy(void* stream) {
+    if (stream != nullptr) {
+        cudaStreamDestroy(static_cast<cudaStream_t>(stream));
+    }
+}
+
+bool cuda_stream_sync(void* stream, std::string& err) {
+    return check_cuda(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)), "cudaStreamSynchronize", err);
+}
+
+bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err) {
+    out_host = nullptr;
+    return check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocDefault), "cudaHostAlloc(small)", err);
+}
+
+void cuda_free_pinned_small(void* host_ptr) {
+    if (host_ptr != nullptr) {
+        cudaFreeHost(host_ptr);
+    }
 }
 
 }  // namespace extensa

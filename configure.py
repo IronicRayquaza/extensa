@@ -9,11 +9,13 @@ CORE_CXX = [
     "src/core/safetensors.cpp",
     "src/core/io_uring_store.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
+    "src/server/http_server.cpp",
 ]
 
 CORE_CU = [
     "src/core/memory.cu",
     "src/ops/fp8_pack.cu",
+    "src/ops/gemv.cu",
 ]
 
 MODEL_SOURCES = {
@@ -21,8 +23,11 @@ MODEL_SOURCES = {
         "cxx": [
             "src/models/qwen4_moe/config.cpp",
             "src/models/qwen4_moe/weights.cpp",
+            "src/models/qwen4_moe/engine.cpp",
         ],
-        "cu": [],
+        "cu": [
+            "src/models/qwen4_moe/ops.cu",
+        ],
         "define": "EXTENSA_MODEL_QWEN4_MOE=1",
     },
 }
