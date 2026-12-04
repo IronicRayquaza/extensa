@@ -1,0 +1,167 @@
+#include "extensa/core/memory.hpp"
+
+#include "extensa/core/assert.hpp"
+
+#include <cstdlib>
+#include <cuda_runtime.h>
+#include <fstream>
+#include <string>
+
+namespace extensa {
+
+namespace {
+bool check_cuda(cudaError_t st, const char* op, std::string& err) {
+    if (st == cudaSuccess) return true;
+    err = std::string(op) + " failed: " + cudaGetErrorString(st);
+    return false;
+}
+}  // namespace
+
+bool query_device_info(int device_id, DeviceInfo& out, std::string& err) {
+    int count = 0;
+    if (!check_cuda(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
+    if (device_id < 0 || device_id >= count) {
+        err = "invalid CUDA device id " + std::to_string(device_id) + " (count=" + std::to_string(count) + ")";
+        return false;
+    }
+    if (!check_cuda(cudaSetDevice(device_id), "cudaSetDevice", err)) return false;
+
+    cudaDeviceProp prop{};
+    if (!check_cuda(cudaGetDeviceProperties(&prop, device_id), "cudaGetDeviceProperties", err)) return false;
+
+    size_t free_b = 0, total_b = 0;
+    if (!check_cuda(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo", err)) return false;
+
+    out.device_id = device_id;
+    out.name = prop.name;
+    out.cc_major = prop.major;
+    out.cc_minor = prop.minor;
+    out.sm_count = prop.multiProcessorCount;
+    out.vram_total_bytes = static_cast<uint64_t>(total_b);
+    out.vram_free_bytes = static_cast<uint64_t>(free_b);
+    out.l2_cache_bytes = static_cast<uint64_t>(prop.l2CacheSize);
+    out.max_persisting_l2_bytes = static_cast<uint64_t>(prop.persistingL2CacheMaxSize);
+    out.pcie_gen = 0;
+    out.pcie_width = 0;
+    return true;
+}
+
+bool query_vram_usage(uint64_t& free_bytes, uint64_t& total_bytes, std::string& err) {
+    size_t f = 0, t = 0;
+    if (!check_cuda(cudaMemGetInfo(&f, &t), "cudaMemGetInfo", err)) return false;
+    free_bytes = static_cast<uint64_t>(f);
+    total_bytes = static_cast<uint64_t>(t);
+    return true;
+}
+
+VramArena::~VramArena() { release(); }
+
+bool VramArena::init(uint64_t capacity_bytes, std::string& err) {
+    release();
+    capacity_bytes = align_up(capacity_bytes, 256);
+    void* p = nullptr;
+    if (!check_cuda(cudaMalloc(&p, capacity_bytes), "cudaMalloc(VramArena)", err)) return false;
+    base_ = static_cast<uint8_t*>(p);
+    capacity_ = capacity_bytes;
+    used_ = 0;
+    return true;
+}
+
+void VramArena::release() {
+    if (base_ != nullptr) {
+        cudaFree(base_);
+        base_ = nullptr;
+    }
+    capacity_ = 0;
+    used_ = 0;
+}
+
+void* VramArena::alloc(uint64_t bytes, uint64_t alignment) {
+    EXTENSA_ASSERT(alignment >= 1 && (alignment & (alignment - 1)) == 0);
+    const uint64_t off = align_up(used_, alignment);
+    EXTENSA_ASSERT_MSG(off + bytes <= capacity_, "VramArena out of capacity");
+    used_ = off + bytes;
+    return base_ + off;
+}
+
+uint64_t query_host_mem_available() {
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t kb = 0;
+    std::string unit;
+    while (f >> key >> kb >> unit) {
+        if (key == "MemAvailable:") return kb * 1024ull;
+    }
+    return 0;
+}
+
+PinnedArena::~PinnedArena() { release(); }
+
+bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& err, uint64_t ram_headroom_bytes) {
+    release();
+    capacity_bytes = align_up(capacity_bytes, 4096);
+    const uint64_t mem_avail = query_host_mem_available();
+    const bool try_pin = (mem_avail == 0) || (mem_avail >= capacity_bytes + ram_headroom_bytes);
+
+    if (try_pin) {
+        void* p = nullptr;
+        const unsigned int flags = gpu_mapped ? cudaHostAllocMapped : cudaHostAllocDefault;
+        if (cudaHostAlloc(&p, capacity_bytes, flags) == cudaSuccess && p != nullptr) {
+            host_base_ = static_cast<uint8_t*>(p);
+            capacity_ = capacity_bytes;
+            pinned_ = true;
+            if (gpu_mapped) {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, p, 0) == cudaSuccess) {
+                    dev_base_ = static_cast<uint8_t*>(dp);
+                }
+            }
+            return true;
+        }
+        (void) cudaGetLastError();  // Clear CUDA error before pageable fallback
+    }
+
+    // Laptop-safe fallback: 4 KiB-aligned pageable host RAM (avoids OOM-killing desktop apps).
+    void* p = nullptr;
+    if (::posix_memalign(&p, 4096, capacity_bytes) != 0 || p == nullptr) {
+        err = "posix_memalign failed for host expert arena (" + std::to_string(capacity_bytes >> 20) + " MiB)";
+        return false;
+    }
+    host_base_ = static_cast<uint8_t*>(p);
+    dev_base_ = nullptr;
+    capacity_ = capacity_bytes;
+    pinned_ = false;
+    return true;
+}
+
+void PinnedArena::release() {
+    if (host_base_ != nullptr) {
+        if (pinned_) {
+            cudaFreeHost(host_base_);
+        } else {
+            std::free(host_base_);
+        }
+        host_base_ = nullptr;
+    }
+    dev_base_ = nullptr;
+    capacity_ = 0;
+    pinned_ = false;
+}
+
+bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) {
+    return check_cuda(cudaMemcpy(dst_dev, src_host, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(H2D)", err);
+}
+
+bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::string& err) {
+    return check_cuda(cudaMemcpy(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy(D2H)", err);
+}
+
+bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err) {
+    return check_cuda(cudaMemset(dst_dev, 0, bytes), "cudaMemset", err);
+}
+
+bool cuda_sync(std::string& err) {
+    return check_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize", err);
+}
+
+}  // namespace extensa

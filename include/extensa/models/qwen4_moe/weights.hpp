@@ -1,0 +1,123 @@
+#pragma once
+
+#include "extensa/core/io_uring_store.hpp"
+#include "extensa/core/memory.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/shape.hpp"
+#include "extensa/ops/fp8_pack.hpp"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace extensa::models::qwen4_moe {
+
+// Packed per-expert NVFP4 global scale metadata (256 bytes at end of each slot).
+struct alignas(256) ExpertMeta {
+    float gate_input_scale{1.0f};
+    float gate_weight_scale2{1.0f};
+    float up_input_scale{1.0f};
+    float up_weight_scale2{1.0f};
+    float down_input_scale{1.0f};
+    float down_weight_scale2{1.0f};
+    uint32_t pad[58]{};
+};
+static_assert(sizeof(ExpertMeta) == Qwen4A3BShape::kScalesMetaBytes);
+
+struct PleShardLoc {
+    uint32_t io_file_index{0};
+    uint64_t file_offset{0};
+    uint64_t rows{0};
+};
+
+struct PleTableStore {
+    IoUringStore io;
+    std::array<PleShardLoc, Qwen4A3BShape::kPleNumShards> shards{};
+    std::array<int64_t, Qwen4A3BShape::kPleNumHeads> head_offsets{};
+    std::array<int64_t, Qwen4A3BShape::kPleNumHeads> head_vocab_sizes{};
+    std::array<int64_t, 3> layer_multipliers{};
+    float weight_scale{1.0f};
+    uint64_t total_rows{0};
+    uint64_t rows_per_shard{0};
+    uint64_t total_bytes{0};
+
+    // Fetch all 16 PLE head rows (16 x 128 FP8 bytes = 2048 bytes) for a list of global row indices.
+    bool fetch_rows(const uint64_t* global_row_ids, size_t count, uint8_t* dst_fp8, std::string& err);
+};
+
+struct HyperConnWeights {
+    ops::Fp8Matrix down;        // [256, 8192]
+    ops::Fp8Matrix up;          // [8192, 256]
+    void* block_inject{nullptr};// BF16 [4, 8192] (null on final mixer)
+    void* hc_norm{nullptr};     // BF16 [8192]
+};
+
+struct LayerWeights {
+    bool is_qsa{false};
+    HyperConnWeights attn_hc;
+    HyperConnWeights mlp_hc;
+
+    // Gated DeltaNet weights (when !is_qsa)
+    ops::Fp8Matrix gdn_qkv;     // [8192, 2048]
+    ops::Fp8Matrix gdn_z;       // [4096, 2048]
+    ops::Fp8Matrix gdn_out;     // [2048, 4096]
+    void* gdn_in_a{nullptr};    // BF16 [32, 2048]
+    void* gdn_in_b{nullptr};    // BF16 [32, 2048]
+    void* gdn_conv1d{nullptr};  // BF16 [8192, 1, 4]
+    void* gdn_a_log{nullptr};   // BF16 [32]
+    void* gdn_dt_bias{nullptr}; // BF16 [32]
+    void* gdn_norm{nullptr};    // BF16 [128]
+
+    // QSA weights (when is_qsa)
+    ops::Fp8Matrix qsa_q;       // [8192, 2048]
+    ops::Fp8Matrix qsa_k;       // [512, 2048]
+    ops::Fp8Matrix qsa_v;       // [512, 2048]
+    ops::Fp8Matrix qsa_o;       // [2048, 4096]
+    ops::Fp8Matrix idx_qk;      // [640, 2048]
+    void* qsa_q_norm{nullptr};  // BF16 [256]
+    void* qsa_k_norm{nullptr};  // BF16 [256]
+    void* idx_q_ln{nullptr};    // BF16 [128]
+    void* idx_k_ln{nullptr};    // BF16 [128]
+
+    // Shared expert + router
+    void* router_gate{nullptr};         // BF16 [256, 2048]
+    ops::Fp8Matrix shared_gate;         // [512, 2048]
+    ops::Fp8Matrix shared_up;           // [512, 2048]
+    ops::Fp8Matrix shared_down;         // [2048, 512]
+    void* shared_expert_gate{nullptr};  // BF16 [1, 2048]
+};
+
+struct Qwen4Weights {
+    Qwen4Config config;
+    VramArena dense_vram;
+    VramArena expert_cache_vram;
+    PinnedArena pinned_experts;
+    std::vector<uint16_t> host_embed_tokens;  // BF16 [248320, 2048]
+    PleTableStore ple;
+
+    std::array<LayerWeights, Qwen4A3BShape::kNumLayers> layers{};
+    HyperConnWeights final_hc_mixer;
+    ops::Fp8Matrix lm_head;  // [248320, 2048]
+
+    // Layer 1 PLE projection weights (on device)
+    ops::Fp8Matrix ple_key_proj;   // [8192, 2048]
+    ops::Fp8Matrix ple_val_proj;   // [2048, 2048]
+    void* ple_conv1d{nullptr};     // BF16 [8192, 1, 4]
+    void* ple_norm_conv{nullptr};  // BF16 [8192]
+    void* ple_norm_key{nullptr};   // BF16 [8192]
+    void* ple_norm_query{nullptr}; // BF16 [8192]
+
+    uint32_t expert_cache_slots{0};
+    double dense_load_sec{0.0};
+    double experts_load_sec{0.0};
+
+    bool load(const std::string& model_dir,
+              const DeviceInfo& dev,
+              uint32_t ctx_tokens,
+              bool direct_io_ple,
+              std::string& err);
+};
+
+}  // namespace extensa::models::qwen4_moe

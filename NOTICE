@@ -1,0 +1,9 @@
+Extensa — Modular 8 GB Blackwell Inference Engine
+Copyright (c) 2026 dialectmaterial
+
+Architectural ideas and lessons informed by:
+- squid5060 / squid5090 (Apache-2.0) — 8 GB unified expert cache, hybrid AVX-VNNI + PCIe miss splitting, lazy KV & idle-sleep
+- Basalt / Strata (MIT) — Qwen4-Exp architecture documentation, io_uring/direct PLE streaming, Hadamard Q4 KV
+- FlashInfer / NVIDIA Model Optimizer (Apache-2.0) — SM120 NVFP4 block-scaled numerics
+- Google Research TurboQuant / PolarQuant — Hadamard-rotated low-bit KV compression
+- RadixArk / Qwen Team (Apache-2.0) — Qwen4-35B-A3B model & NVFP4/DFlash2 checkpoints

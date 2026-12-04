@@ -1,0 +1,90 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace extensa {
+
+struct DeviceInfo {
+    int device_id{0};
+    std::string name;
+    int cc_major{0};
+    int cc_minor{0};
+    int sm_count{0};
+    uint64_t vram_total_bytes{0};
+    uint64_t vram_free_bytes{0};
+    uint64_t l2_cache_bytes{0};
+    uint64_t max_persisting_l2_bytes{0};
+    int pcie_gen{0};
+    int pcie_width{0};
+};
+
+bool query_device_info(int device_id, DeviceInfo& out, std::string& err);
+bool query_vram_usage(uint64_t& free_bytes, uint64_t& total_bytes, std::string& err);
+
+inline constexpr uint64_t align_up(uint64_t x, uint64_t a) {
+    return (x + (a - 1)) & ~(a - 1);
+}
+
+// Monotonic 256-byte-aligned VRAM bump arena (owns one cudaMalloc slab).
+class VramArena {
+public:
+    VramArena() = default;
+    ~VramArena();
+
+    VramArena(const VramArena&) = delete;
+    VramArena& operator=(const VramArena&) = delete;
+
+    bool init(uint64_t capacity_bytes, std::string& err);
+    void release();
+
+    void* alloc(uint64_t bytes, uint64_t alignment = 256);
+    void reset() { used_ = 0; }
+
+    uint8_t* base() const { return base_; }
+    uint64_t capacity() const { return capacity_; }
+    uint64_t used() const { return used_; }
+    uint64_t remaining() const { return capacity_ - used_; }
+
+private:
+    uint8_t* base_{nullptr};
+    uint64_t capacity_{0};
+    uint64_t used_{0};
+};
+
+// Host RAM arena for offloaded experts:
+// Uses GPU-mapped page-locked RAM when MemAvailable comfortably exceeds capacity + headroom,
+// and gracefully falls back to 4 KiB-aligned pageable RAM (never OOM-killing desktop apps).
+class PinnedArena {
+public:
+    PinnedArena() = default;
+    ~PinnedArena();
+
+    PinnedArena(const PinnedArena&) = delete;
+    PinnedArena& operator=(const PinnedArena&) = delete;
+
+    bool init(uint64_t capacity_bytes, bool gpu_mapped, std::string& err, uint64_t ram_headroom_bytes = (4ull << 30));
+    void release();
+
+    uint8_t* host_base() const { return host_base_; }
+    uint8_t* dev_base() const { return dev_base_; }
+    uint64_t capacity() const { return capacity_; }
+    bool is_pinned() const { return pinned_; }
+
+private:
+    uint8_t* host_base_{nullptr};
+    uint8_t* dev_base_{nullptr};
+    uint64_t capacity_{0};
+    bool pinned_{false};
+};
+
+uint64_t query_host_mem_available();
+
+// Simple synchronous H2D / D2H helpers for loader & tests.
+bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err);
+bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::string& err);
+bool cuda_memset_zero(void* dst_dev, uint64_t bytes, std::string& err);
+bool cuda_sync(std::string& err);
+
+}  // namespace extensa

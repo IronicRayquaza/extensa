@@ -1,0 +1,210 @@
+#include "extensa/core/memory.hpp"
+#include "extensa/core/safetensors.hpp"
+#include "extensa/models/qwen4_moe/config.hpp"
+#include "extensa/models/qwen4_moe/weights.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+void print_usage() {
+    std::printf(
+        "Extensa — Modular 8 GB Blackwell Inference Engine (Phase 1)\n"
+        "Usage:\n"
+        "  extensa inspect   <model_dir> [--ctx N]\n"
+        "  extensa tokenize  <model_dir> --prompt TEXT [--effort xhigh|high|low|off]\n"
+        "  extensa load-test <model_dir> [--ctx N] [--buffered-ple]\n");
+}
+
+int cmd_inspect(const std::string& model_dir, uint32_t ctx_tokens) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    std::string err;
+    Qwen4Config cfg;
+    if (!load_config(model_dir, cfg, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+    std::string mismatch;
+    if (!cfg.matches_a3b_shape(mismatch)) {
+        std::fprintf(stderr, "error: shape mismatch: %s\n", mismatch.c_str());
+        return 1;
+    }
+
+    SafeTensorsArchive ar;
+    if (!ar.open(model_dir, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+
+    DeviceInfo dev{};
+    if (!query_device_info(0, dev, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::printf("Model directory: %s\n", model_dir.c_str());
+    std::printf("Architecture:    %s (%u layers: %u GDN + %u QSA, H=%u, E=%u top-%u, V=%u)\n",
+                cfg.model_type.c_str(), cfg.num_hidden_layers,
+                Qwen4A3BShape::kNumGdnLayers, Qwen4A3BShape::kNumQsaLayers,
+                cfg.hidden_size, cfg.num_experts, cfg.num_experts_per_tok, cfg.vocab_size);
+    std::printf("Safetensors:     %zu shards, %zu tensors, %.2f GiB total\n",
+                ar.shards().size(), ar.tensors().size(),
+                static_cast<double>(ar.total_tensor_bytes()) / (1024.0 * 1024.0 * 1024.0));
+
+    auto plan = compute_memory_plan(cfg, dev, ctx_tokens, /*fp8_dense=*/true, /*q4_kv=*/true);
+    print_memory_plan(plan, dev);
+    return 0;
+}
+
+int cmd_tokenize(const std::string& model_dir, const std::string& prompt, const std::string& effort) {
+    extensa::tokenizer::Qwen4Tokenizer tok;
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!tok.load(model_dir, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::vector<extensa::tokenizer::ChatMessage> msgs = {{"user", prompt, ""}};
+    extensa::tokenizer::ChatOptions opts;
+    opts.reasoning_effort = effort;
+    const auto ids = tok.encode_chat(msgs, opts);
+
+    std::printf("Loaded %u tokens in %.1f ms. Encoded %zu tokens:\n", tok.vocab_size(), load_ms, ids.size());
+    for (int32_t id : ids) {
+        const std::string piece = tok.decode_token(id);
+        std::printf("%6d  '", id);
+        for (unsigned char c : piece) {
+            if (c == '\n') std::printf("\\n");
+            else if (c == '\r') std::printf("\\r");
+            else if (c == '\t') std::printf("\\t");
+            else if (c < 0x20 || c >= 0x7F) std::printf("\\x%02x", c);
+            else std::putchar(c);
+        }
+        std::printf("'\n");
+    }
+    return 0;
+}
+
+int cmd_load_test(const std::string& model_dir, uint32_t ctx_tokens, bool direct_ple) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    std::string err;
+    DeviceInfo dev{};
+    if (!query_device_info(0, dev, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+    const uint64_t free_before = dev.vram_free_bytes;
+
+    Qwen4Weights w;
+    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+
+    uint64_t free_after = 0, total_after = 0;
+    if (!query_vram_usage(free_after, total_after, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+
+    auto gib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0); };
+    std::printf("\n=== Extensa Phase 1 Real-Model Load Verified ===\n");
+    std::printf("  Dense FP8 VRAM:         %.2f / %.2f GiB used (loaded & quantized in %.2fs)\n",
+                gib(w.dense_vram.used()), gib(w.dense_vram.capacity()), w.dense_load_sec);
+    std::printf("  Host NVFP4 Experts:     %.2f GiB (10,240 slots packed in %.2fs, pinned=%s, GPU-mapped=%s)\n",
+                gib(w.pinned_experts.capacity()), w.experts_load_sec,
+                w.pinned_experts.is_pinned() ? "yes" : "pageable-safe",
+                w.pinned_experts.dev_base() ? "yes" : "no");
+    std::printf("  VRAM Expert Cache:      %u / %u slots (%.2f GiB, bulk-DMA verified)\n",
+                w.expert_cache_slots, Qwen4A3BShape::kTotalExperts, gib(w.expert_cache_vram.capacity()));
+    std::printf("  Live VRAM free:         %.2f GiB -> %.2f GiB (delta %.2f GiB)\n",
+                gib(free_before), gib(free_after),
+                gib(free_before > free_after ? free_before - free_after : 0));
+    std::printf("  PLE io_uring store:     %zu files, %llu rows (%.2f GiB, O_DIRECT=%s, scale=%.6f)\n",
+                w.ple.io.file_count(), static_cast<unsigned long long>(w.ple.total_rows),
+                gib(w.ple.total_bytes), w.ple.io.direct_io() ? "ON" : "OFF", w.ple.weight_scale);
+
+    // Benchmark 100 token lookups (each = 16 random PLE heads x 128B = 2048B) over io_uring!
+    constexpr size_t kIters = 100;
+    constexpr size_t kHeads = Qwen4A3BShape::kPleNumHeads;
+    uint8_t row_buf[kHeads * Qwen4A3BShape::kPleRowDim];
+    uint64_t row_ids[kHeads];
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+
+    const auto t_ple0 = std::chrono::steady_clock::now();
+    uint64_t checksum = 0;
+    for (size_t it = 0; it < kIters; ++it) {
+        for (size_t h = 0; h < kHeads; ++h) {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            row_ids[h] = (rng * 0x2545F4914F6CDD1Dull) % w.ple.total_rows;
+        }
+        if (!w.ple.fetch_rows(row_ids, kHeads, row_buf, err)) {
+            std::fprintf(stderr, "PLE fetch failed: %s\n", err.c_str());
+            return 1;
+        }
+        checksum += row_buf[0] + row_buf[kHeads * Qwen4A3BShape::kPleRowDim - 1];
+    }
+    const double ple_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_ple0).count() / kIters;
+    std::printf("  PLE NVMe benchmark:     %.1f us / token (16 random 128B rows via io_uring, chk=%llu)\n",
+                ple_us, static_cast<unsigned long long>(checksum));
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        print_usage();
+        return 2;
+    }
+    const std::string cmd = argv[1];
+    const std::string model_dir = argv[2];
+    uint32_t ctx_tokens = 32768;
+    std::string prompt;
+    std::string effort = "high";
+    bool direct_ple = true;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--ctx" && i + 1 < argc) {
+            ctx_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--prompt" && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (a == "--effort" && i + 1 < argc) {
+            effort = argv[++i];
+        } else if (a == "--buffered-ple") {
+            direct_ple = false;
+        } else {
+            std::fprintf(stderr, "unknown flag: %s\n", a.c_str());
+            return 2;
+        }
+    }
+
+    if (cmd == "inspect") return cmd_inspect(model_dir, ctx_tokens);
+    if (cmd == "tokenize") {
+        if (prompt.empty()) {
+            std::fprintf(stderr, "tokenize requires --prompt TEXT\n");
+            return 2;
+        }
+        return cmd_tokenize(model_dir, prompt, effort);
+    }
+    if (cmd == "load-test") return cmd_load_test(model_dir, ctx_tokens, direct_ple);
+
+    print_usage();
+    return 2;
+}
