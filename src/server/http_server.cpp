@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace extensa::server {
@@ -507,6 +509,51 @@ void handle_chat_completions(int fd,
     }
 }
 
+bool is_fast_path_peek(std::string_view peek) {
+    const size_t line_end = peek.find("\r\n");
+    const std::string_view req_line = (line_end == std::string_view::npos) ? peek : peek.substr(0, line_end);
+    const size_t sp1 = req_line.find(' ');
+    if (sp1 == std::string_view::npos) return false;
+    const std::string_view method = req_line.substr(0, sp1);
+    if (method == "OPTIONS") return true;
+    if (method != "GET") return false;
+    const std::string_view rest = req_line.substr(sp1 + 1);
+    const size_t sp2 = rest.find(' ');
+    std::string_view path = (sp2 == std::string_view::npos) ? rest : rest.substr(0, sp2);
+    if (const size_t q = path.find('?'); q != std::string_view::npos) path = path.substr(0, q);
+    return path == "/health" || path == "/" || path == "/v1/models";
+}
+
+bool pipe_write_fd(int pipe_fd, int client_fd) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&client_fd);
+    size_t off = 0;
+    while (off < sizeof(client_fd)) {
+        const ssize_t n = ::write(pipe_fd, p + off, sizeof(client_fd) - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool pipe_read_fd(int pipe_fd, int& out_fd) {
+    uint8_t* p = reinterpret_cast<uint8_t*>(&out_fd);
+    size_t off = 0;
+    while (off < sizeof(out_fd)) {
+        const ssize_t n = ::read(pipe_fd, p + off, sizeof(out_fd) - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
 }  // namespace
 
 int run_openai_server(const ServerHooks& hooks,
@@ -539,15 +586,87 @@ int run_openai_server(const ServerHooks& hooks,
         err = "bind(" + cfg.host + ":" + std::to_string(cfg.port) + ") failed: " + std::strerror(errno);
         return 1;
     }
-    if (::listen(sfd, 16) < 0) {
+    if (::listen(sfd, 32) < 0) {
         ::close(sfd);
         err = "listen() failed: " + std::string(std::strerror(errno));
         return 1;
     }
 
-    // 1-second accept timeout so SIGINT/SIGTERM and --idle-sleep fire cleanly.
-    timeval tv{1, 0};
-    ::setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int work_pipe[2] = {-1, -1};
+    if (::pipe(work_pipe) != 0) {
+        ::close(sfd);
+        err = "pipe() failed: " + std::string(std::strerror(errno));
+        return 1;
+    }
+
+    std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
+
+    // Dedicated accept/fast-path thread so /health, /v1/models, and OPTIONS never block behind long prefills.
+    std::thread accept_thread([&]() {
+        const timeval peek_tv{2, 0};
+        const timeval work_tv{30, 0};
+        while (!g_stop.load(std::memory_order_acquire)) {
+            pollfd pfd{sfd, POLLIN, 0};
+            const int prc = ::poll(&pfd, 1, 500);
+            if (prc == 0) continue;
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            sockaddr_in cli{};
+            socklen_t clilen = sizeof(cli);
+            const int cfd = ::accept(sfd, reinterpret_cast<sockaddr*>(&cli), &clilen);
+            if (cfd < 0) {
+                if (errno == EINTR) continue;
+                if (g_stop.load(std::memory_order_acquire)) break;
+                continue;
+            }
+            int nodelay = 1;
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &peek_tv, sizeof(peek_tv));
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &peek_tv, sizeof(peek_tv));
+
+            char peek_buf[256];
+            const ssize_t pn = ::recv(cfd, peek_buf, sizeof(peek_buf), MSG_PEEK);
+            if (pn <= 0) {
+                ::close(cfd);
+                continue;
+            }
+            if (is_fast_path_peek(std::string_view(peek_buf, static_cast<size_t>(pn)))) {
+                HttpRequest req;
+                if (read_http_request(cfd, req)) {
+                    if (req.method == "OPTIONS") {
+                        send_json_response(cfd, 200, "OK", "{}");
+                    } else if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
+                        const bool sleeping = sleeping_flag.load(std::memory_order_acquire);
+                        send_json_response(cfd, 200, "OK",
+                                           std::string("{\"status\":\"ok\",\"sleeping\":") + (sleeping ? "true" : "false") +
+                                               ",\"model\":\"" + json_escape(cfg.model_id) +
+                                               "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) + "}");
+                    } else if (!is_authorized(req, cfg)) {
+                        send_json_response(cfd, 401, "Unauthorized",
+                                           R"({"error":{"message":"invalid or missing Bearer token","type":"authentication_error"}})");
+                    } else if (req.method == "GET" && req.path == "/v1/models") {
+                        send_json_response(cfd, 200, "OK",
+                                           "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
+                                               "\",\"object\":\"model\",\"owned_by\":\"extensa\"}]}");
+                    } else {
+                        send_json_response(cfd, 404, "Not Found", R"({"error":{"message":"not found"}})");
+                    }
+                }
+                ::close(cfd);
+                continue;
+            }
+
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &work_tv, sizeof(work_tv));
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &work_tv, sizeof(work_tv));
+            if (!pipe_write_fd(work_pipe[1], cfd)) {
+                ::close(cfd);
+                break;
+            }
+        }
+        ::close(work_pipe[1]);
+    });
 
     std::fprintf(stderr, "[extensa-srv] listening on http://%s:%u (model=%s, max_ctx=%u, idle_sleep=%us, auth=%s)\n",
                  cfg.host.c_str(), cfg.port, cfg.model_id.c_str(), cfg.max_ctx, cfg.idle_sleep_sec,
@@ -556,24 +675,25 @@ int run_openai_server(const ServerHooks& hooks,
     using Clock = std::chrono::steady_clock;
     auto last_activity = Clock::now();
 
-    while (!g_stop.load(std::memory_order_relaxed)) {
-        sockaddr_in cli{};
-        socklen_t clilen = sizeof(cli);
-        const int cfd = ::accept(sfd, reinterpret_cast<sockaddr*>(&cli), &clilen);
-        if (cfd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now && hooks.is_awake()) {
-                    const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_activity).count();
-                    if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) {
-                        hooks.sleep_now();
-                    }
+    while (!g_stop.load(std::memory_order_acquire)) {
+        pollfd wpfd{work_pipe[0], POLLIN, 0};
+        const int prc = ::poll(&wpfd, 1, 1000);
+        if (prc == 0) {
+            if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now && hooks.is_awake()) {
+                const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_activity).count();
+                if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) {
+                    hooks.sleep_now();
+                    sleeping_flag.store(true, std::memory_order_release);
                 }
-                continue;
             }
+            continue;
+        }
+        if (prc < 0) {
+            if (errno == EINTR) continue;
             break;
         }
-        int nodelay = 1;
-        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        int cfd = -1;
+        if (!pipe_read_fd(work_pipe[0], cfd)) break;
 
         HttpRequest req;
         if (read_http_request(cfd, req)) {
@@ -596,6 +716,7 @@ int run_openai_server(const ServerHooks& hooks,
                 last_activity = Clock::now();
                 std::string wake_err;
                 models::qwen4_moe::Qwen4Engine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
+                sleeping_flag.store(hooks.is_awake ? !hooks.is_awake() : false, std::memory_order_release);
                 if (!eng) {
                     send_json_response(cfd, 503, "Service Unavailable",
                                        "{\"error\":{\"message\":\"" + json_escape(wake_err) + "\",\"type\":\"server_error\"}}");
@@ -610,7 +731,10 @@ int run_openai_server(const ServerHooks& hooks,
         ::close(cfd);
     }
 
+    g_stop.store(true, std::memory_order_release);
     ::close(sfd);
+    if (accept_thread.joinable()) accept_thread.join();
+    ::close(work_pipe[0]);
     std::fprintf(stderr, "[extensa-srv] stopped cleanly.\n");
     return 0;
 }
