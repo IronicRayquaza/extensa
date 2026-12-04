@@ -269,23 +269,17 @@ void handle_chat_completions(int fd,
     max_tokens = std::min<uint32_t>(max_tokens, engine.max_ctx() - static_cast<uint32_t>(prompt_ids.size()));
 
     std::string err;
-    if (!engine.reset(err)) {
+    uint32_t cached_tokens = 0;
+
+    // Batched + prefix-cached prefill!
+    const auto t_pf0 = std::chrono::steady_clock::now();
+    if (!engine.prefill_cached(prompt_ids, cached_tokens, err)) {
         send_json_response(fd, 500, "Internal Server Error",
                            "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
         return;
     }
-
-    // Prefill
-    const auto t_pf0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        const bool is_last = (i + 1 == prompt_ids.size());
-        if (!engine.forward_token(prompt_ids[i], is_last, err)) {
-            send_json_response(fd, 500, "Internal Server Error",
-                               "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
-            return;
-        }
-    }
     const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+    const uint32_t new_pf_tokens = static_cast<uint32_t>(prompt_ids.size()) - cached_tokens;
 
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
     const std::string req_id = "chatcmpl-extensa-" + std::to_string(created);
@@ -372,8 +366,9 @@ void handle_chat_completions(int fd,
 
     const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     std::fprintf(stderr,
-                 "[extensa-srv] req=%s prompt=%zu (%.1f tok/s) gen=%zu (%.2f tok/s) finish=%s\n",
-                 req_id.c_str(), prompt_ids.size(), prompt_ids.size() / std::max(pf_sec, 1e-6),
+                 "[extensa-srv] req=%s prompt=%zu/%uc (%.1f tok/s) gen=%zu (%.2f tok/s) finish=%s\n",
+                 req_id.c_str(), prompt_ids.size(), cached_tokens,
+                 new_pf_tokens / std::max(pf_sec, 1e-6),
                  generated.size(), generated.size() / std::max(dec_sec, 1e-6), finish_reason.c_str());
 
     if (stream) {

@@ -2,6 +2,8 @@
 
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/ops/gemm.hpp"
 
 #include <array>
 #include <cstdint>
@@ -28,6 +30,15 @@ struct EngineStats {
     uint64_t ple_ssd_reads{0};
     double ple_io_ms{0.0};
     double miss_h2d_ms{0.0};
+    // Optional fine-grained GPU profile breakdown (populated when set_profile(true))
+    double prof_ple_gpu_ms{0.0};
+    double prof_hc_ms{0.0};
+    double prof_gdn_ms{0.0};
+    double prof_qsa_ms{0.0};
+    double prof_router_shared_ms{0.0};
+    double prof_miss_dma_ms{0.0};
+    double prof_moe_gpu_ms{0.0};
+    double prof_lm_head_ms{0.0};
 };
 
 // Compute the 16 global PLE table row IDs for token `tok` with predecessors `prev1` (t-1) and `prev2` (t-2).
@@ -56,6 +67,21 @@ public:
     // When `compute_logits` is true, runs final_hc_mixer + lm_head into device logits buffer.
     bool forward_token(int32_t token_id, bool compute_logits, std::string& err);
 
+    // Batched prefill (chunked via cuBLAS Tensor Cores): reads dense weights ONCE per 32 tokens!
+    // Advances internal state for all `count` tokens and optionally computes logits for the last token.
+    bool forward_batch(const int32_t* token_ids, uint32_t count, bool compute_last_logits, std::string& err);
+
+    // Smart prefix-cached prefill for multi-turn chat servers:
+    // Reuses live engine state on exact continuation or restores system-prompt RAM checkpoint,
+    // returning how many prefix tokens were skipped (`out_cached_tokens`).
+    bool prefill_cached(const std::vector<int32_t>& prompt_ids,
+                        uint32_t& out_cached_tokens,
+                        std::string& err);
+
+    // Snapshot / restore recurrent state (~63 MiB) to host RAM for instant system-prompt reuse.
+    bool save_checkpoint(std::string& err);
+    bool restore_checkpoint(std::string& err);
+
     // Sample next token from the current logits buffer.
     bool sample_next(const SamplingParams& params,
                      const std::vector<int32_t>& recent_tokens,
@@ -69,22 +95,49 @@ public:
     uint32_t max_ctx() const { return max_ctx_; }
     const EngineStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
+    void set_profile(bool enabled) { profile_ = enabled; }
 
 private:
     bool fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPleNumHeads],
                               uint8_t* dst_2048,
                               std::string& err);
+    bool fetch_ple_batch_with_cache(const uint64_t* row_ids,
+                                    uint32_t n_tok,
+                                    uint8_t* dst_fp8,
+                                    std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err);
+    bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
+    bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err);
+    bool forward_chunk(const int32_t* token_ids, uint32_t batch, bool compute_last_logits, std::string& err);
 
     Qwen4Weights* w_{nullptr};
     uint32_t max_ctx_{4096};
     int32_t pos_{0};
     int32_t prev_tok1_{-1};
     int32_t prev_tok2_{-1};
+    std::vector<int32_t> history_tokens_;
+
+    // 1-slot host RAM recurrent-state checkpoint (system prompt / prefix reuse)
+    struct PrefixCheckpoint {
+        std::vector<int32_t> tokens;
+        int32_t pos{0};
+        int32_t prev_tok1{-1};
+        int32_t prev_tok2{-1};
+        std::vector<uint8_t> state_bytes;
+    };
+    PrefixCheckpoint ckpt_;
+
     void* stream_{nullptr};
+    void* copy_stream_{nullptr};
+    void* ev_router_{nullptr};
+    void* ev_a_{nullptr};
+    void* ev_b_{nullptr};
+    bool profile_{false};
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
+    ops::CpuNvfp4Pool cpu_pool_;
+    ops::BlasContext blas_;
 
     VramArena runtime_vram_;
 
@@ -94,8 +147,13 @@ private:
     std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_state_{};
     std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_conv_hist_{};
     float* d_ple_hist_{nullptr};
-    std::array<uint16_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_k_cache_{};
-    std::array<uint16_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_v_cache_{};
+    std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail_{};
+    // Lossless INT8 KV cache + FP32 MQA Indexer pooled keys
+    std::array<int8_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_k_cache_{};
+    std::array<uint16_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_k_scales_{};
+    std::array<int8_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_v_cache_{};
+    std::array<uint16_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_v_scales_{};
+    std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_pooled_k_{};
 
     // Scratch activation buffers
     uint16_t* d_emb_bf16_{nullptr};
@@ -131,6 +189,9 @@ private:
     float* d_qsa_v_{nullptr};
     float* d_qsa_q_{nullptr};
     float* d_qsa_attn_{nullptr};
+    float* d_idx_qk_{nullptr};
+    float* d_idx_scores_{nullptr};
+    int32_t* d_idx_cells_{nullptr};
 
     float* d_router_logits_{nullptr};
     int32_t* d_router_ids_{nullptr};
@@ -142,23 +203,77 @@ private:
     float* d_shared_gate_scalar_{nullptr};
     float* d_moe_inter_{nullptr};
     const uint8_t** d_slot_ptrs_{nullptr};
+    float* d_hit_weights_{nullptr};
+    float* d_cpu_moe_out_{nullptr};
     uint8_t* d_miss_staging_{nullptr};  // fallback if cache_slots < 8
 
     float* d_logits_{nullptr};
     int32_t* d_argmax_id_{nullptr};
 
+    // Batched prefill scratch (allocated inside runtime_vram_, up to kMaxPrefillBatch=32 tokens)
+    static constexpr uint32_t kMaxPrefillBatch = 32;
+    uint16_t* d_w_bf16_scratch_{nullptr};  // 32 MiB (8192 x 2048 BF16) for cuBLAS FP8->BF16 Tensor Core GEMM
+    uint16_t* d_x_bf16_scratch_{nullptr};  // 32 x 8192 BF16
+    uint16_t* d_b_emb_bf16_{nullptr};      // 32 x 2048 BF16
+    uint8_t* d_b_ple_fp8_{nullptr};        // 32 x 2048 FP8
+    float* d_b_R_{nullptr};                // 32 x 8192
+    float* d_b_xn_{nullptr};               // 32 x 8192
+    float* d_b_hc_lo_{nullptr};            // 32 x 256
+    float* d_b_hc_gate_{nullptr};          // 32 x 8192
+    float* d_b_hc_inject_{nullptr};        // 32 x 4
+    float* d_b_mixed_{nullptr};            // 32 x 2048
+    float* d_b_block_out_{nullptr};        // 32 x 2048
+    float* d_b_tmp8192_{nullptr};          // 32 x 8192 (reused for ple_key/query/gated/norm, gdn_qkv, qsa_qfull)
+    float* d_b_tmp4096_{nullptr};          // 32 x 4096 (reused for gdn_z, gdn_attn, gdn_out, qsa_attn)
+    float* d_b_tmp2048_{nullptr};          // 32 x 2048 (reused for ple_emb, ple_val, shared_out, cpu_moe_out)
+    float* d_b_tmp512_{nullptr};           // 32 x 640  (reused for qsa_k, qsa_v, idx_qk, shared_gate/up/inter)
+    float* d_b_tmp512_b_{nullptr};         // 32 x 512  (second 512-wide slot for qsa_v / shared_up)
+    float* d_b_tmp512_c_{nullptr};         // 32 x 512  (third 512-wide slot for shared_inter)
+    float* d_b_small_a_{nullptr};          // 32 x 256  (reused for gdn_alpha, router_logits)
+    float* d_b_small_b_{nullptr};          // 32 x 32   (reused for gdn_beta, shared_gate_scalar)
+    int32_t* d_b_router_ids_{nullptr};     // 32 x 8
+    float* d_b_router_weights_{nullptr};   // 32 x 8
+    const uint8_t** d_b_slot_ptrs_{nullptr}; // 32 x 8
+    float* d_b_hit_weights_{nullptr};        // 32 x 8
+
+    // Persistent pinned host batch buffers (for safe async H2D/D2H during forward_batch)
+    int32_t* h_b_ids_{nullptr};            // 32 x 8
+    float* h_b_weights_{nullptr};          // 32 x 8
+    const uint8_t** h_b_slot_ptrs_{nullptr}; // 32 x 8
+    float* h_b_hit_weights_{nullptr};      // 32 x 8
+    float* h_b_mixed_{nullptr};            // 32 x 2048 (256 KB)
+    float* h_b_cpu_out_{nullptr};          // 32 x 2048 (256 KB)
+    uint16_t* h_b_emb_{nullptr};           // 32 x 2048 (128 KB)
+    uint8_t* h_b_ple_fp8_{nullptr};        // 32 x 2048 (64 KB)
+
     // Small pinned host buffers for fast async transfers
     void* h_pinned_block_{nullptr};
     int32_t* h_router_ids_{nullptr};
+    float* h_router_weights_{nullptr};
     int32_t* h_argmax_id_{nullptr};
     const uint8_t** h_slot_ptrs_{nullptr};
+    float* h_hit_weights_{nullptr};
+    float* h_mixed_{nullptr};
+    float* h_cpu_moe_out_{nullptr};
     uint8_t* h_ple_fp8_{nullptr};
-    uint8_t* h_miss_bounce_{nullptr};  // 8 x kExpertSlotBytes (~13.5 MiB)
+    uint8_t* h_promo_bounce_{nullptr};  // 1 x kExpertSlotBytes (~1.7 MiB) for async LRFU promotion
 
-    // Clock second-chance VRAM expert cache
+    // 8-slot race-free async LRFU background promotion ring on copy_stream_
+    static constexpr uint32_t kPromoRing = 8;
+    struct PromoSlot {
+        void* ev_wait{nullptr};
+        void* ev_done{nullptr};
+        uint8_t* h_bounce{nullptr};
+        uint32_t vram_slot{0};
+        uint32_t expert_gid{0};
+        bool active{false};
+    };
+    std::array<PromoSlot, kPromoRing> promo_ring_{};
     std::vector<int32_t> expert_to_slot_;
     std::vector<int32_t> slot_to_expert_;
     std::vector<uint8_t> slot_ref_bit_;
+    std::vector<uint8_t> miss_seen_bit_;  // 2-hit admission filter once cache is full (stops cold memcpy thrash!)
+    uint32_t free_slot_cursor_{0};
     uint32_t clock_hand_{0};
 
     // Direct-mapped in-RAM PLE row cache (65,536 rows x 128 B = 8 MiB)

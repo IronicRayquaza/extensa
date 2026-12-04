@@ -1,0 +1,177 @@
+#include "extensa/ops/gemm.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace extensa::ops {
+namespace {
+
+__device__ __forceinline__ float2 fp8x2_to_f32x2(uint16_t pair) {
+    return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3)));
+}
+
+// Fast vectorized FP8-E4M3 (with per-row scale) -> BF16 dequantizer for cuBLAS Tensor Core GEMM.
+// Each thread converts 16 FP8 weights -> 16 BF16 weights (32 bytes = 2 x uint4) per iteration.
+__global__ void dequant_fp8_to_bf16_kernel(const uint8_t* __restrict__ src,
+                                           const float* __restrict__ row_scales,
+                                           uint16_t* __restrict__ dst,
+                                           uint32_t rows,
+                                           uint32_t cols) {
+    const uint32_t nvec = cols >> 4;  // cols / 16
+    const size_t total_vecs = static_cast<size_t>(rows) * nvec;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_vecs) return;
+
+    const uint32_t row = static_cast<uint32_t>(idx / nvec);
+    const float sc = row_scales[row];
+    const uint4 wb = reinterpret_cast<const uint4*>(src)[idx];
+    const uint32_t words[4] = {wb.x, wb.y, wb.z, wb.w};
+
+    uint4 out0, out1;
+    uint32_t* o32_0 = reinterpret_cast<uint32_t*>(&out0);
+    uint32_t* o32_1 = reinterpret_cast<uint32_t*>(&out1);
+
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float2 f01 = fp8x2_to_f32x2(static_cast<uint16_t>(words[j] & 0xFFFFu));
+        const float2 f23 = fp8x2_to_f32x2(static_cast<uint16_t>(words[j] >> 16));
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(f01.x * sc, f01.y * sc);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(f23.x * sc, f23.y * sc);
+        o32_0[j * 2] = *reinterpret_cast<const uint32_t*>(&b01);
+        o32_0[j * 2 + 1] = *reinterpret_cast<const uint32_t*>(&b23);
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float2 f01 = fp8x2_to_f32x2(static_cast<uint16_t>(words[j + 2] & 0xFFFFu));
+        const float2 f23 = fp8x2_to_f32x2(static_cast<uint16_t>(words[j + 2] >> 16));
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(f01.x * sc, f01.y * sc);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(f23.x * sc, f23.y * sc);
+        o32_1[j * 2] = *reinterpret_cast<const uint32_t*>(&b01);
+        o32_1[j * 2 + 1] = *reinterpret_cast<const uint32_t*>(&b23);
+    }
+
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    dst4[idx * 2u] = out0;
+    dst4[idx * 2u + 1u] = out1;
+}
+
+__global__ void f32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, uint32_t n) {
+    const uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (i >= n) return;
+    if (i + 3u < n) {
+        const float4 f = *reinterpret_cast<const float4*>(src + i);
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(f.x, f.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(f.z, f.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&b0);
+        u.y = *reinterpret_cast<const uint32_t*>(&b1);
+        *reinterpret_cast<uint2*>(dst + i) = u;
+    } else {
+        for (uint32_t k = i; k < n; ++k) {
+            const __nv_bfloat16 b = __float2bfloat16(src[k]);
+            dst[k] = *reinterpret_cast<const uint16_t*>(&b);
+        }
+    }
+}
+
+}  // namespace
+
+BlasContext::~BlasContext() { release(); }
+
+bool BlasContext::init(void* stream, std::string& err) {
+    release();
+    cublasHandle_t h = nullptr;
+    cublasStatus_t st = cublasCreate(&h);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        err = "cublasCreate failed: status " + std::to_string(static_cast<int>(st));
+        return false;
+    }
+    st = cublasSetStream(h, static_cast<cudaStream_t>(stream));
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        cublasDestroy(h);
+        err = "cublasSetStream failed: status " + std::to_string(static_cast<int>(st));
+        return false;
+    }
+    handle_ = static_cast<void*>(h);
+    return true;
+}
+
+void BlasContext::release() {
+    if (handle_) {
+        cublasDestroy(static_cast<cublasHandle_t>(handle_));
+        handle_ = nullptr;
+    }
+}
+
+bool BlasContext::gemm_bf16_batch(const uint16_t* w_bf16_dev,
+                                  const float* x_f32_dev,
+                                  float* y_f32_dev,
+                                  uint32_t batch,
+                                  uint32_t rows,
+                                  uint32_t cols,
+                                  uint16_t* x_bf16_scratch,
+                                  void* stream,
+                                  std::string& err) {
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t x_numel = batch * cols;
+    f32_to_bf16_kernel<<<(x_numel + 1023u) / 1024u, 256u, 0, cs>>>(x_f32_dev, x_bf16_scratch, x_numel);
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("f32_to_bf16_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+
+    // Row-major: Y[B, rows] = X[B, cols] @ W[rows, cols]^T
+    // Equivalent Col-major: Y^T[rows, B] = W^T^T(=W_cm^T)[rows, cols] @ X^T[cols, B]
+    // Specifically: A = W (stored row-major [rows, cols] -> col-major [cols, rows]), opA = T -> [rows, cols]
+    //               B = X (stored row-major [B, cols]    -> col-major [cols, B]),    opB = N -> [cols, B]
+    //               C = Y (stored row-major [B, rows]    -> col-major [rows, B]),    m = rows, n = B, k = cols!
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(
+        static_cast<cublasHandle_t>(handle_),
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        static_cast<int>(rows), static_cast<int>(batch), static_cast<int>(cols),
+        &alpha,
+        w_bf16_dev, CUDA_R_16BF, static_cast<int>(cols),
+        x_bf16_scratch, CUDA_R_16BF, static_cast<int>(cols),
+        &beta,
+        y_f32_dev, CUDA_R_32F, static_cast<int>(rows),
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        err = "cublasGemmEx(bf16) failed: status " + std::to_string(static_cast<int>(st));
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::gemm_fp8_batch(const Fp8Matrix& w,
+                                 const float* x_f32_dev,
+                                 float* y_f32_dev,
+                                 uint32_t batch,
+                                 uint16_t* w_bf16_scratch,
+                                 uint16_t* x_bf16_scratch,
+                                 void* stream,
+                                 std::string& err) {
+    if ((w.cols & 15u) != 0) {
+        err = "gemm_fp8_batch requires cols % 16 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const size_t total_vecs = static_cast<size_t>(w.rows) * (w.cols >> 4);
+    dequant_fp8_to_bf16_kernel<<<static_cast<uint32_t>((total_vecs + 255u) / 256u), 256u, 0, cs>>>(
+        w.data, w.row_scales, w_bf16_scratch, w.rows, w.cols);
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_fp8_to_bf16_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return gemm_bf16_batch(w_bf16_scratch, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
+}
+
+}  // namespace extensa::ops

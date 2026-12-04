@@ -178,7 +178,8 @@ int cmd_generate(const std::string& model_dir,
                  uint32_t max_tokens,
                  float temperature,
                  bool direct_ple,
-                 bool raw_prompt) {
+                 bool raw_prompt,
+                 bool profile) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -224,15 +225,12 @@ int cmd_generate(const std::string& model_dir,
     std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
                  w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts);
 
-    // Prefill prompt tokens
+    // Batched prefill prompt tokens (cuBLAS Tensor Cores)
     eng.reset_stats();
     const auto t_pf0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        const bool is_last = (i + 1 == prompt_ids.size());
-        if (!eng.forward_token(prompt_ids[i], /*compute_logits=*/is_last, err)) {
-            std::fprintf(stderr, "prefill error at tok %zu: %s\n", i, err.c_str());
-            return 1;
-        }
+    if (!eng.forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err)) {
+        std::fprintf(stderr, "prefill error: %s\n", err.c_str());
+        return 1;
     }
     const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
     const auto pf_stats = eng.stats();
@@ -243,6 +241,7 @@ int cmd_generate(const std::string& model_dir,
 
     // Decode loop
     eng.reset_stats();
+    eng.set_profile(profile);
     SamplingParams sp;
     sp.temperature = temperature;
     std::vector<int32_t> generated;
@@ -279,6 +278,15 @@ int cmd_generate(const std::string& model_dir,
                  "[extensa] decode: %zu tok in %.2fs (%.2f tok/s | cache hit %.1f%% | ple_io %.1fms | miss_h2d %.1fms)\n",
                  generated.size(), dec_sec, generated.size() / std::max(dec_sec, 1e-6),
                  hit_pct, ds.ple_io_ms, ds.miss_h2d_ms);
+    if (profile && ds.tokens_processed > 0) {
+        const double nt = static_cast<double>(ds.tokens_processed);
+        std::fprintf(stderr,
+                     "[profile ms/tok] hc=%.2f gdn=%.2f qsa=%.2f rtr+sh=%.2f miss_dma=%.2f moe_gpu=%.2f lm_head=%.2f ple_gpu=%.2f ple_io=%.2f\n",
+                     ds.prof_hc_ms / nt, ds.prof_gdn_ms / nt, ds.prof_qsa_ms / nt,
+                     ds.prof_router_shared_ms / nt, ds.prof_miss_dma_ms / nt,
+                     ds.prof_moe_gpu_ms / nt, ds.prof_lm_head_ms / nt,
+                     ds.prof_ple_gpu_ms / nt, ds.ple_io_ms / nt);
+    }
     return 0;
 }
 
@@ -338,7 +346,7 @@ int main(int argc, char** argv) {
     }
     const std::string cmd = argv[1];
     const std::string model_dir = argv[2];
-    uint32_t ctx_tokens = 4096;
+    uint32_t ctx_tokens = 16384;
     uint32_t max_tokens = 128;
     float temperature = 0.0f;
     std::string prompt;
@@ -347,6 +355,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8087;
     bool direct_ple = true;
     bool raw_prompt = false;
+    bool profile = false;
 
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -368,6 +377,8 @@ int main(int argc, char** argv) {
             direct_ple = false;
         } else if (a == "--raw") {
             raw_prompt = true;
+        } else if (a == "--profile") {
+            profile = true;
         } else {
             std::fprintf(stderr, "unknown flag: %s\n", a.c_str());
             return 2;
@@ -388,7 +399,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "generate requires --prompt TEXT\n");
             return 2;
         }
-        return cmd_generate(model_dir, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt);
+        return cmd_generate(model_dir, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt, profile);
     }
     if (cmd == "serve") {
         return cmd_serve(model_dir, host, port, effort, ctx_tokens, direct_ple);

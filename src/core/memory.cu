@@ -209,4 +209,40 @@ void cuda_free_pinned_small(void* host_ptr) {
     }
 }
 
+bool cuda_event_create(void*& out_event, std::string& err) {
+    cudaEvent_t ev = nullptr;
+    if (!check_cuda(cudaEventCreate(&ev), "cudaEventCreate", err)) return false;
+    out_event = static_cast<void*>(ev);
+    return true;
+}
+
+void cuda_event_destroy(void* event) {
+    if (event != nullptr) cudaEventDestroy(static_cast<cudaEvent_t>(event));
+}
+
+bool cuda_event_record(void* event, void* stream, std::string& err) {
+    return check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(stream)),
+                      "cudaEventRecord", err);
+}
+
+bool cuda_event_sync(void* event, std::string& err) {
+    return check_cuda(cudaEventSynchronize(static_cast<cudaEvent_t>(event)), "cudaEventSynchronize", err);
+}
+
+bool cuda_event_query_ready(void* event) {
+    return cudaEventQuery(static_cast<cudaEvent_t>(event)) == cudaSuccess;
+}
+
+float cuda_event_elapsed_ms(void* start_ev, void* end_ev) {
+    float ms = 0.0f;
+    cudaEventSynchronize(static_cast<cudaEvent_t>(end_ev));
+    cudaEventElapsedTime(&ms, static_cast<cudaEvent_t>(start_ev), static_cast<cudaEvent_t>(end_ev));
+    return ms;
+}
+
+bool cuda_stream_wait_event(void* stream, void* event, std::string& err) {
+    return check_cuda(cudaStreamWaitEvent(static_cast<cudaStream_t>(stream), static_cast<cudaEvent_t>(event), 0),
+                      "cudaStreamWaitEvent", err);
+}
+
 }  // namespace extensa

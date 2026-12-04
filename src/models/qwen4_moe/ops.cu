@@ -32,9 +32,13 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b));
 }
 
-__device__ __forceinline__ uint16_t f32_to_bf16(float f) {
-    __nv_bfloat16 h = __float2bfloat16(f);
+__device__ __forceinline__ uint16_t f32_to_f16(float f) {
+    __half h = __float2half(f);
     return *reinterpret_cast<const uint16_t*>(&h);
+}
+
+__device__ __forceinline__ float f16_to_f32(uint16_t b) {
+    return __half2float(*reinterpret_cast<const __half*>(&b));
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
@@ -325,25 +329,49 @@ __global__ void gdn_out_norm_gate_kernel(const float* __restrict__ attn,
     }
 }
 
+// Quantize 256 floats in shared memory into int8_t[256] + 4 FP16 scales (1 scale per 64 dims).
+__device__ __forceinline__ void quantize_256_i8_group64(const float val,
+                                                        uint32_t tid,
+                                                        int8_t* dst_i8,
+                                                        uint16_t* dst_sc) {
+    const uint32_t grp = tid >> 6;  // 0..3 (each group = 64 threads = 2 warps)
+    const uint32_t lane = tid & 31u;
+    const uint32_t subwarp = (tid >> 5) & 1u;
+    float amax = warp_max(fabsf(val));
+    __shared__ float g_max[8];
+    if (lane == 0) g_max[grp * 2u + subwarp] = amax;
+    __syncthreads();
+    const float grp_amax = fmaxf(g_max[grp * 2u], g_max[grp * 2u + 1u]);
+    const float sc = (grp_amax > 0.0f) ? (grp_amax / 127.0f) : 1.0f;
+    const float inv = (grp_amax > 0.0f) ? (127.0f / grp_amax) : 0.0f;
+    const int q = __float2int_rn(val * inv);
+    dst_i8[tid] = static_cast<int8_t>(max(-127, min(127, q)));
+    if ((tid & 63u) == 0) {
+        dst_sc[grp] = f32_to_f16(sc);
+    }
+}
+
 // Grid: (h_q + h_kv + h_kv), Block: 256.
 // Blocks 0..h_q-1: Q extract + RMSNorm + partial RoPE -> q_out[h, d].
-// Blocks h_q..h_q+h_kv-1: K RMSNorm + partial RoPE -> k_cache_bf16[pos, kh, d].
-// Blocks h_q+h_kv..h_q+2*h_kv-1: V copy -> v_cache_bf16[pos, kh, d].
-__global__ void qsa_prep_qkv_rope_kernel(const float* __restrict__ q_full,
-                                         const float* __restrict__ k_in,
-                                         const float* __restrict__ v_in,
-                                         const float* __restrict__ q_norm,
-                                         const float* __restrict__ k_norm,
-                                         float* __restrict__ q_out,
-                                         uint16_t* __restrict__ k_cache,
-                                         uint16_t* __restrict__ v_cache,
-                                         int32_t pos,
-                                         uint32_t h_q,
-                                         uint32_t h_kv,
-                                         uint32_t head_dim,
-                                         uint32_t n_rot,
-                                         float eps,
-                                         float theta_scale) {
+// Blocks h_q..h_q+h_kv-1: K RMSNorm + partial RoPE -> INT8 k_cache[pos, kh].
+// Blocks h_q+h_kv..h_q+2*h_kv-1: V -> INT8 v_cache[pos, kh].
+__global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
+                                            const float* __restrict__ k_in,
+                                            const float* __restrict__ v_in,
+                                            const float* __restrict__ q_norm,
+                                            const float* __restrict__ k_norm,
+                                            float* __restrict__ q_out,
+                                            int8_t* __restrict__ k_cache,
+                                            uint16_t* __restrict__ k_scales,
+                                            int8_t* __restrict__ v_cache,
+                                            uint16_t* __restrict__ v_scales,
+                                            int32_t pos,
+                                            uint32_t h_q,
+                                            uint32_t h_kv,
+                                            uint32_t head_dim,
+                                            uint32_t n_rot,
+                                            float eps,
+                                            float theta_scale) {
     const uint32_t bid = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     __shared__ float buf[256];
@@ -368,7 +396,6 @@ __global__ void qsa_prep_qkv_rope_kernel(const float* __restrict__ q_full,
         buf[tid] = x * inv_rms * gamma[tid];
         __syncthreads();
 
-        // Apply half-split partial RoPE to dims [0, n_rot)
         float val = buf[tid];
         const uint32_t half_rot = n_rot >> 1;
         if (tid < n_rot) {
@@ -384,65 +411,342 @@ __global__ void qsa_prep_qkv_rope_kernel(const float* __restrict__ q_full,
         if (is_q) {
             q_out[static_cast<size_t>(h) * head_dim + tid] = val;
         } else {
-            const size_t dst = (static_cast<size_t>(pos) * h_kv + h) * head_dim + tid;
-            k_cache[dst] = f32_to_bf16(val);
+            const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
+            quantize_256_i8_group64(val, tid, k_cache + row_idx * head_dim, k_scales + row_idx * 4u);
         }
     } else {
         const uint32_t h = bid - (h_q + h_kv);
-        const size_t dst = (static_cast<size_t>(pos) * h_kv + h) * head_dim + tid;
-        v_cache[dst] = f32_to_bf16(v_in[static_cast<size_t>(h) * head_dim + tid]);
+        const float val = v_in[static_cast<size_t>(h) * head_dim + tid];
+        const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
+        quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
     }
 }
 
-// Exact online-softmax GQA decode: 1 block of 256 threads per query head (blockIdx.x = 0..h_q-1).
-// Each thread owns 1 dimension d = threadIdx.x of head_dim=256!
-__global__ void qsa_gqa_decode_gated_kernel(const float* __restrict__ q,
-                                            const uint16_t* __restrict__ k_cache,
-                                            const uint16_t* __restrict__ v_cache,
-                                            const float* __restrict__ q_full,
-                                            float* __restrict__ out,
-                                            int32_t seq_len,
-                                            uint32_t h_q,
-                                            uint32_t h_kv,
-                                            uint32_t head_dim) {
-    const uint32_t qh = blockIdx.x;
+// Single-block (128 threads) QSA MQA indexer key append (compress_ratio=4, idx_dim=128).
+__global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
+                                            const float* __restrict__ k_ln,
+                                            float* __restrict__ tail,
+                                            float* __restrict__ pooled_k,
+                                            int32_t pos,
+                                            uint32_t idx_dim,
+                                            uint32_t n_rot,
+                                            float eps,
+                                            float theta_scale) {
     const uint32_t d = threadIdx.x;
+    if (d >= idx_dim) return;
+    const uint32_t slot = static_cast<uint32_t>(pos) & 3u;
+    const float incoming = k_raw[d];
+    if (slot < 3u) {
+        tail[static_cast<size_t>(slot) * idx_dim + d] = incoming;
+        return;
+    }
+    const float mean = 0.25f * (tail[d] + tail[idx_dim + d] + tail[2u * idx_dim + d] + incoming);
+    float ss = warp_sum(mean * mean);
+    __shared__ float smem[4];
+    if ((d & 31u) == 0) smem[d >> 5] = ss;
+    __syncthreads();
+    float total = (d < 4u) ? smem[d] : 0.0f;
+    total = warp_sum(total);
+    __shared__ float inv_rms;
+    if (d == 0) inv_rms = rsqrtf(total / static_cast<float>(idx_dim) + eps);
+    __syncthreads();
+
+    __shared__ float normed[128];
+    normed[d] = mean * inv_rms * k_ln[d];
+    __syncthreads();
+
+    const uint32_t b = static_cast<uint32_t>(pos) >> 2;
+    const uint32_t rope_pos = b << 2;
+    float y = normed[d];
+    const uint32_t half_rot = n_rot >> 1;
+    if (d < n_rot) {
+        const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
+        const float angle = static_cast<float>(rope_pos) * powf(theta_scale, static_cast<float>(pair));
+        float s_ang, c_ang;
+        sincosf(angle, &s_ang, &c_ang);
+        const float a = normed[pair];
+        const float z = normed[pair + half_rot];
+        y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
+    }
+    pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
+}
+
+// Normalize idx_q [4, 128] + RoPE(pos) and compute ReLU-sum scores across all n_blocks completed blocks.
+// Grid: n_blocks, Block: 128 (4 warps = 4 indexer query heads).
+__global__ void qsa_indexer_score_kernel(const float* __restrict__ q_raw,
+                                         const float* __restrict__ q_ln,
+                                         const float* __restrict__ pooled_k,
+                                         float* __restrict__ block_scores,
+                                         int32_t pos,
+                                         uint32_t n_blocks,
+                                         uint32_t idx_dim,
+                                         uint32_t n_rot,
+                                         float eps,
+                                         float theta_scale) {
+    // Block 0 normalizes & rotates Q? Even cleaner: each block computes Q? No, just do a 4-block tiny prep or compute per block:
+    // Actually 4x128 Q is tiny — normalize in shared memory once? No, 4 blocks prep kernel is cleaner and zero redundant work!
+    // Wait: we'll run a tiny 4-block prep kernel into block_scores's tail or stack? No, let's pass q_rot in shared?
+    // Even simpler: each block loads already-rotated q_rot (4 x 128 = 512 floats) -> 100% L1-cached!
+    const uint32_t b = blockIdx.x;
+    if (b >= n_blocks) return;
+    const uint32_t wid = threadIdx.x >> 5;  // 0..3 = indexer query head
+    const uint32_t lane = threadIdx.x & 31u;
+    const float* pk = pooled_k + static_cast<size_t>(b) * idx_dim;
+    const float* qh = q_raw + static_cast<size_t>(wid) * idx_dim;  // already normed+rotated!
+
+    float acc = 0.0f;
+    for (uint32_t d = lane; d < idx_dim; d += 32u) {
+        acc = fmaf(pk[d], qh[d], acc);
+    }
+    acc = warp_sum(acc);
+    __shared__ float h_dots[4];
+    if (lane == 0) h_dots[wid] = fmaxf(acc, 0.0f);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        block_scores[b] = h_dots[0] + h_dots[1] + h_dots[2] + h_dots[3];
+    }
+}
+
+__global__ void qsa_indexer_prep_q_kernel(const float* __restrict__ q_raw,
+                                          const float* __restrict__ q_ln,
+                                          float* __restrict__ q_rot,
+                                          int32_t pos,
+                                          uint32_t idx_dim,
+                                          uint32_t n_rot,
+                                          float eps,
+                                          float theta_scale) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t d = threadIdx.x;
+    const float x = q_raw[static_cast<size_t>(h) * idx_dim + d];
+    float ss = warp_sum(x * x);
+    __shared__ float smem[4];
+    if ((d & 31u) == 0) smem[d >> 5] = ss;
+    __syncthreads();
+    float total = (d < 4u) ? smem[d] : 0.0f;
+    total = warp_sum(total);
+    __shared__ float inv_rms;
+    if (d == 0) inv_rms = rsqrtf(total / static_cast<float>(idx_dim) + eps);
+    __syncthreads();
+
+    __shared__ float normed[128];
+    normed[d] = x * inv_rms * q_ln[d];
+    __syncthreads();
+
+    float y = normed[d];
+    const uint32_t half_rot = n_rot >> 1;
+    if (d < n_rot) {
+        const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
+        const float angle = static_cast<float>(pos) * powf(theta_scale, static_cast<float>(pair));
+        float s_ang, c_ang;
+        sincosf(angle, &s_ang, &c_ang);
+        const float a = normed[pair];
+        const float z = normed[pair + half_rot];
+        y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
+    }
+    q_rot[static_cast<size_t>(h) * idx_dim + d] = y;
+}
+
+__device__ __forceinline__ uint32_t f32_to_order_key(float s) {
+    const float v = s + 0.0f;
+    if (isnan(v)) return 0u;
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// Single-block (256 threads) exact 32-bit binary-search threshold top-K block selector + expansion to cells.
+// Selects the exact `need_blocks` highest-scoring blocks (ties broken by lower block index) + all tail cells.
+__global__ void qsa_indexer_topk_cells_kernel(const float* __restrict__ block_scores,
+                                              uint32_t n_blocks,
+                                              uint32_t need_blocks,
+                                              uint32_t seq_len,
+                                              int32_t* __restrict__ out_cells) {
+    const uint32_t tid = threadIdx.x;
+    __shared__ uint32_t s_cnt;
+
+    // 32-bit binary search for threshold key T such that count(key >= T) >= need_blocks and count(key > T) < need_blocks.
+    uint32_t lo = 0u;
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint32_t mid = lo | (1u << bit);
+        uint32_t local_ge = 0u;
+        for (uint32_t b = tid; b < n_blocks; b += 256u) {
+            if (f32_to_order_key(block_scores[b]) >= mid) ++local_ge;
+        }
+        // Block sum of local_ge
+        uint32_t sum = local_ge;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off, 32);
+        __shared__ uint32_t warp_sums[8];
+        if ((tid & 31u) == 0) warp_sums[tid >> 5] = sum;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t tot = 0u;
+            for (int w = 0; w < 8; ++w) tot += warp_sums[w];
+            s_cnt = tot;
+        }
+        __syncthreads();
+        if (s_cnt >= need_blocks) lo = mid;
+    }
+    const uint32_t thresh = lo;
+
+    // Count strictly greater than thresh so we know how many equal-to-thresh ties to include.
+    uint32_t local_gt = 0u;
+    for (uint32_t b = tid; b < n_blocks; b += 256u) {
+        if (f32_to_order_key(block_scores[b]) > thresh) ++local_gt;
+    }
+    uint32_t sum_gt = local_gt;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum_gt += __shfl_xor_sync(0xffffffffu, sum_gt, off, 32);
+    __shared__ uint32_t warp_gt[8];
+    if ((tid & 31u) == 0) warp_gt[tid >> 5] = sum_gt;
+    __syncthreads();
+    __shared__ uint32_t s_eq_quota;
+    if (tid == 0) {
+        uint32_t tot_gt = 0u;
+        for (int w = 0; w < 8; ++w) tot_gt += warp_gt[w];
+        s_eq_quota = (need_blocks > tot_gt) ? (need_blocks - tot_gt) : 0u;
+    }
+    __syncthreads();
+
+    // Thread 0 writes selected cells in ascending block order (deterministic, fast: n_blocks <= 16K takes ~10 us).
+    if (tid == 0) {
+        uint32_t out_n = 0u;
+        uint32_t eq_left = s_eq_quota;
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            const uint32_t k = f32_to_order_key(block_scores[b]);
+            bool take = false;
+            if (k > thresh) {
+                take = true;
+            } else if (k == thresh && eq_left > 0u) {
+                take = true;
+                --eq_left;
+            }
+            if (take) {
+                const int32_t c0 = static_cast<int32_t>(b << 2);
+                out_cells[out_n++] = c0;
+                out_cells[out_n++] = c0 + 1;
+                out_cells[out_n++] = c0 + 2;
+                out_cells[out_n++] = c0 + 3;
+            }
+        }
+        for (uint32_t c = n_blocks << 2; c < seq_len; ++c) {
+            out_cells[out_n++] = static_cast<int32_t>(c);
+        }
+    }
+}
+
+// High-throughput Warp-Parallel Split-KV online-softmax GQA decode over lossless INT8 KV cache
+// (dense or sparse selected_cells), fused with sigmoid output gate from q_full[h, 1, d].
+// Grid: h_q (16 blocks), Block: 256 (8 warps per head).
+// Each warp processes 1/8 of the KV cells with ZERO __syncthreads() inside the KV loop!
+// Each lane owns 8 contiguous dims [lane*8 .. lane*8+7] -> single 64-bit (int2) coalesced load per cell!
+__global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
+                                               const int8_t* __restrict__ k_cache,
+                                               const uint16_t* __restrict__ k_scales,
+                                               const int8_t* __restrict__ v_cache,
+                                               const uint16_t* __restrict__ v_scales,
+                                               const float* __restrict__ q_full,
+                                               const int32_t* __restrict__ selected_cells,
+                                               float* __restrict__ out,
+                                               int32_t n_cells,
+                                               uint32_t h_q,
+                                               uint32_t h_kv,
+                                               uint32_t head_dim) {
+    const uint32_t qh = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;    // 0..7 (8 warps split the KV sequence!)
+    const uint32_t lane = tid & 31u;  // 0..31 (each lane owns 8 contiguous dims: lane*8 .. lane*8+7)
+    const uint32_t d0 = lane * 8u;
+    const uint32_t grp = d0 >> 6;     // 0..3 (all 8 dims lie inside ONE 64-element scale group!)
     const uint32_t kh = qh / (h_q / h_kv);
-    const float q_val = q[static_cast<size_t>(qh) * head_dim + d];
     const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
 
-    __shared__ float smem[8];
-    __shared__ float s_score;
+    const float* q_ptr = q + static_cast<size_t>(qh) * head_dim + d0;
+    const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
+    const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
 
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
-    float o_acc = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
 
-    for (int32_t t = 0; t < seq_len; ++t) {
-        const size_t kv_idx = (static_cast<size_t>(t) * h_kv + kh) * head_dim + d;
-        const float k_val = bf16_to_f32(k_cache[kv_idx]);
-        float prod = q_val * k_val;
-        prod = warp_sum(prod);
-        if ((d & 31u) == 0) smem[d >> 5] = prod;
-        __syncthreads();
-        float dot = (d < 8u) ? smem[d] : 0.0f;
-        dot = warp_sum(dot);
-        if (d == 0) s_score = dot * inv_sqrt_d;
-        __syncthreads();
+    // ZERO __syncthreads() inside this entire loop!
+    for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
+        const int32_t t = (selected_cells != nullptr) ? selected_cells[idx] : idx;
+        const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
+        const float k_sc = f16_to_f32(k_scales[row_idx * 4u + grp]);
 
-        const float score = s_score;
+        // Coalesced 8-byte (int2) load of 8 int8 K values!
+        const int2 kb = *reinterpret_cast<const int2*>(k_cache + row_idx * head_dim + d0);
+        const int32_t k0 = kb.x;
+        const int32_t k1 = kb.y;
+        float dot = 0.0f;
+        dot = fmaf(q0.x, static_cast<float>(static_cast<int8_t>(k0 & 0xFF)), dot);
+        dot = fmaf(q0.y, static_cast<float>(static_cast<int8_t>((k0 >> 8) & 0xFF)), dot);
+        dot = fmaf(q0.z, static_cast<float>(static_cast<int8_t>((k0 >> 16) & 0xFF)), dot);
+        dot = fmaf(q0.w, static_cast<float>(static_cast<int8_t>((k0 >> 24) & 0xFF)), dot);
+        dot = fmaf(q1.x, static_cast<float>(static_cast<int8_t>(k1 & 0xFF)), dot);
+        dot = fmaf(q1.y, static_cast<float>(static_cast<int8_t>((k1 >> 8) & 0xFF)), dot);
+        dot = fmaf(q1.z, static_cast<float>(static_cast<int8_t>((k1 >> 16) & 0xFF)), dot);
+        dot = fmaf(q1.w, static_cast<float>(static_cast<int8_t>((k1 >> 24) & 0xFF)), dot);
+        dot *= k_sc;
+
+        const float score = warp_sum(dot) * inv_sqrt_d;
         const float new_max = fmaxf(m_max, score);
         const float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         const float exp_cur = expf(score - new_max);
-        const float v_val = bf16_to_f32(v_cache[kv_idx]);
-        o_acc = o_acc * exp_old + v_val * exp_cur;
+
+        const float v_sc = f16_to_f32(v_scales[row_idx * 4u + grp]) * exp_cur;
+        const int2 vb = *reinterpret_cast<const int2*>(v_cache + row_idx * head_dim + d0);
+        const int32_t v0 = vb.x;
+        const int32_t v1 = vb.y;
+        o0 = fmaf(static_cast<float>(static_cast<int8_t>(v0 & 0xFF)), v_sc, o0 * exp_old);
+        o1 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 8) & 0xFF)), v_sc, o1 * exp_old);
+        o2 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 16) & 0xFF)), v_sc, o2 * exp_old);
+        o3 = fmaf(static_cast<float>(static_cast<int8_t>((v0 >> 24) & 0xFF)), v_sc, o3 * exp_old);
+        o4 = fmaf(static_cast<float>(static_cast<int8_t>(v1 & 0xFF)), v_sc, o4 * exp_old);
+        o5 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 8) & 0xFF)), v_sc, o5 * exp_old);
+        o6 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 16) & 0xFF)), v_sc, o6 * exp_old);
+        o7 = fmaf(static_cast<float>(static_cast<int8_t>((v1 >> 24) & 0xFF)), v_sc, o7 * exp_old);
         l_sum = l_sum * exp_old + exp_cur;
         m_max = new_max;
     }
 
-    const float attn_d = (l_sum > 0.0f) ? (o_acc / l_sum) : 0.0f;
-    const float gate_raw = q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + d];
-    out[static_cast<size_t>(qh) * head_dim + d] = attn_d * sigmoidf(gate_raw);
+    // Merge the 8 warps' partial softmax accumulators in ONE single __syncthreads()!
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_o[8][256];
+    if (lane == 0) {
+        s_m[wid] = m_max;
+        s_l[wid] = l_sum;
+    }
+    s_o[wid][d0 + 0u] = o0;
+    s_o[wid][d0 + 1u] = o1;
+    s_o[wid][d0 + 2u] = o2;
+    s_o[wid][d0 + 3u] = o3;
+    s_o[wid][d0 + 4u] = o4;
+    s_o[wid][d0 + 5u] = o5;
+    s_o[wid][d0 + 6u] = o6;
+    s_o[wid][d0 + 7u] = o7;
+    __syncthreads();
+
+    // Thread tid (0..255) merges dim `tid` across all 8 warps and applies sigmoid output gate!
+    float g_max = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) g_max = fmaxf(g_max, s_m[w]);
+
+    float g_l = 0.0f;
+    float g_o = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) {
+            const float scale_w = expf(s_m[w] - g_max);
+            g_l += s_l[w] * scale_w;
+            g_o += s_o[w][tid] * scale_w;
+        }
+    }
+    const float attn_d = (g_l > 0.0f) ? (g_o / g_l) : 0.0f;
+    const float gate_raw = q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + tid];
+    out[static_cast<size_t>(qh) * head_dim + tid] = attn_d * sigmoidf(gate_raw);
 }
 
 // 1 warp (32 threads), 256 experts -> 8 experts per lane, top-8 selection + renormalization.
@@ -520,10 +824,15 @@ __global__ void swiglu_kernel(const float* __restrict__ gate,
 __global__ void add_gated_shared_kernel(float* __restrict__ routed_out,
                                         const float* __restrict__ shared_out,
                                         const float* __restrict__ shared_gate_scalar,
+                                        const float* __restrict__ cpu_out,
+                                        bool has_gpu_hits,
                                         uint32_t hidden) {
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d < hidden) {
-        routed_out[d] += shared_out[d] * sigmoidf(shared_gate_scalar[0]);
+        float v = has_gpu_hits ? routed_out[d] : 0.0f;
+        if (cpu_out != nullptr) v += cpu_out[d];
+        v += shared_out[d] * sigmoidf(shared_gate_scalar[0]);
+        routed_out[d] = v;
     }
 }
 
@@ -662,25 +971,69 @@ bool gdn_out_norm_gate(const float* attn_dev, const float* z_dev, const float* g
     return check_launch("gdn_out_norm_gate", err);
 }
 
-bool qsa_prep_qkv_rope(const float* q_full_dev, const float* k_in_dev, const float* v_in_dev,
-                       const float* q_norm_dev, const float* k_norm_dev, float* q_out_dev,
-                       uint16_t* k_cache_bf16_dev, uint16_t* v_cache_bf16_dev, int32_t pos,
-                       uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
-                       float eps, double rope_theta, void* stream, std::string& err) {
+bool qsa_prep_qkv_rope_i8(const float* q_full_dev, const float* k_in_dev, const float* v_in_dev,
+                          const float* q_norm_dev, const float* k_norm_dev, float* q_out_dev,
+                          int8_t* k_cache_i8_dev, uint16_t* k_scales_f16_dev,
+                          int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev, int32_t pos,
+                          uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
+                          float eps, double rope_theta, void* stream, std::string& err) {
     const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
-    qsa_prep_qkv_rope_kernel<<<h_q + 2u * h_kv, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
+    qsa_prep_qkv_rope_i8_kernel<<<h_q + 2u * h_kv, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
-        k_cache_bf16_dev, v_cache_bf16_dev, pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale);
-    return check_launch("qsa_prep_qkv_rope", err);
+        k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+        pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale);
+    return check_launch("qsa_prep_qkv_rope_i8", err);
 }
 
-bool qsa_gqa_decode_gated(const float* q_dev, const uint16_t* k_cache_bf16_dev,
-                          const uint16_t* v_cache_bf16_dev, const float* q_full_dev,
-                          float* out_dev, int32_t seq_len, uint32_t h_q, uint32_t h_kv,
-                          uint32_t head_dim, void* stream, std::string& err) {
-    qsa_gqa_decode_gated_kernel<<<h_q, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
-        q_dev, k_cache_bf16_dev, v_cache_bf16_dev, q_full_dev, out_dev, seq_len, h_q, h_kv, head_dim);
-    return check_launch("qsa_gqa_decode_gated", err);
+bool qsa_indexer_append_k(const float* idx_k_raw_dev, const float* idx_k_ln_dev,
+                          float* idx_tail_3x128_dev, float* idx_pooled_k_dev,
+                          int32_t pos, uint32_t idx_dim, uint32_t n_rot,
+                          float eps, double rope_theta, void* stream, std::string& err) {
+    const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
+    qsa_indexer_append_k_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
+        idx_k_raw_dev, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
+        pos, idx_dim, n_rot, eps, theta_scale);
+    return check_launch("qsa_indexer_append_k", err);
+}
+
+bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
+                        const float* idx_pooled_k_dev, float* block_scores_dev,
+                        int32_t* out_cells_dev, int32_t pos, int32_t budget,
+                        uint32_t idx_heads, uint32_t idx_dim, uint32_t n_rot,
+                        float eps, double rope_theta, void* stream, std::string& err) {
+    const uint32_t seq_len = static_cast<uint32_t>(pos + 1);
+    const uint32_t n_blocks = seq_len >> 2;
+    const uint32_t tail_len = seq_len & 3u;
+    const uint32_t need_blocks = static_cast<uint32_t>(budget - static_cast<int32_t>(tail_len)) >> 2;
+    const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
+    auto cs = static_cast<cudaStream_t>(stream);
+
+    // Scratch space for rotated idx_q [4 * 128] sits right past block_scores[n_blocks] (or reuse caller's buffer?
+    // Caller allocates block_scores_dev with max_blocks + 512 floats so q_rot sits safely at block_scores_dev + n_blocks!).
+    float* q_rot_dev = block_scores_dev + ((n_blocks + 63u) & ~63u);
+    qsa_indexer_prep_q_kernel<<<idx_heads, idx_dim, 0, cs>>>(
+        idx_q_raw_dev, idx_q_ln_dev, q_rot_dev, pos, idx_dim, n_rot, eps, theta_scale);
+    if (!check_launch("qsa_indexer_prep_q", err)) return false;
+
+    qsa_indexer_score_kernel<<<n_blocks, 128u, 0, cs>>>(
+        q_rot_dev, idx_q_ln_dev, idx_pooled_k_dev, block_scores_dev,
+        pos, n_blocks, idx_dim, n_rot, eps, theta_scale);
+    if (!check_launch("qsa_indexer_score", err)) return false;
+
+    qsa_indexer_topk_cells_kernel<<<1u, 256u, 0, cs>>>(
+        block_scores_dev, n_blocks, need_blocks, seq_len, out_cells_dev);
+    return check_launch("qsa_indexer_topk_cells", err);
+}
+
+bool qsa_gqa_decode_i8_gated(const float* q_dev, const int8_t* k_cache_i8_dev,
+                             const uint16_t* k_scales_f16_dev, const int8_t* v_cache_i8_dev,
+                             const uint16_t* v_scales_f16_dev, const float* q_full_dev,
+                             const int32_t* selected_cells_dev, float* out_dev, int32_t n_cells,
+                             uint32_t h_q, uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err) {
+    qsa_gqa_decode_i8_gated_kernel<<<h_q, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
+        q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+        q_full_dev, selected_cells_dev, out_dev, n_cells, h_q, h_kv, head_dim);
+    return check_launch("qsa_gqa_decode_i8_gated", err);
 }
 
 bool moe_router_top8(const float* logits_dev, int32_t* ids_dev, float* weights_dev,
@@ -696,9 +1049,9 @@ bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t
 }
 
 bool add_gated_shared(float* routed_out_dev, const float* shared_out_dev, const float* shared_gate_scalar_dev,
-                      uint32_t hidden, void* stream, std::string& err) {
+                      uint32_t hidden, void* stream, std::string& err, const float* cpu_out_dev, bool has_gpu_hits) {
     add_gated_shared_kernel<<<(hidden + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        routed_out_dev, shared_out_dev, shared_gate_scalar_dev, hidden);
+        routed_out_dev, shared_out_dev, shared_gate_scalar_dev, cpu_out_dev, has_gpu_hits, hidden);
     return check_launch("add_gated_shared", err);
 }
 

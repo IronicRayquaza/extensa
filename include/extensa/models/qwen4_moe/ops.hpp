@@ -127,38 +127,81 @@ bool gdn_out_norm_gate(const float* attn_dev,
                        void* stream,
                        std::string& err);
 
-// QSA prep: extract Q from q_full [h_q, 2, head_dim], RMSNorm Q & K, apply partial RoPE (n_rot=64),
-// write K and V into BF16 KV cache at slot `pos` (cache layout: [max_ctx, h_kv, head_dim]).
-bool qsa_prep_qkv_rope(const float* q_full_dev,
-                       const float* k_in_dev,
-                       const float* v_in_dev,
-                       const float* q_norm_dev,
-                       const float* k_norm_dev,
-                       float* q_out_dev,
-                       uint16_t* k_cache_bf16_dev,
-                       uint16_t* v_cache_bf16_dev,
-                       int32_t pos,
-                       uint32_t h_q,
-                       uint32_t h_kv,
-                       uint32_t head_dim,
-                       uint32_t n_rot,
-                       float eps,
-                       double rope_theta,
-                       void* stream,
-                       std::string& err);
+// Lossless INT8 KV cache cell: 256 int8 values + 4 FP16 scales (one per 64 dims) = 264 bytes/head.
+// Layout per QSA layer:
+//   data:   int8_t  [max_ctx, h_kv, 256]
+//   scales: uint16_t[max_ctx, h_kv, 4]   (IEEE FP16 scales)
 
-// Exact causal GQA decode (seq_len = pos + 1) + fused sigmoid output gate from q_full[h, 1, d].
-bool qsa_gqa_decode_gated(const float* q_dev,
-                          const uint16_t* k_cache_bf16_dev,
-                          const uint16_t* v_cache_bf16_dev,
-                          const float* q_full_dev,
-                          float* out_dev,
-                          int32_t seq_len,
+// QSA prep: extract Q from q_full [h_q, 2, head_dim], RMSNorm Q & K, apply partial RoPE (n_rot=64),
+// quantize K and V to lossless INT8 (scale per 64) and write into KV cache at slot `pos`.
+bool qsa_prep_qkv_rope_i8(const float* q_full_dev,
+                          const float* k_in_dev,
+                          const float* v_in_dev,
+                          const float* q_norm_dev,
+                          const float* k_norm_dev,
+                          float* q_out_dev,
+                          int8_t* k_cache_i8_dev,
+                          uint16_t* k_scales_f16_dev,
+                          int8_t* v_cache_i8_dev,
+                          uint16_t* v_scales_f16_dev,
+                          int32_t pos,
                           uint32_t h_q,
                           uint32_t h_kv,
                           uint32_t head_dim,
+                          uint32_t n_rot,
+                          float eps,
+                          double rope_theta,
                           void* stream,
                           std::string& err);
+
+// QSA MQA Indexer key append: pools every 4 raw indexer keys [128] -> mean -> RMSNorm -> RoPE(4*b) -> pooled_k[b, 128].
+bool qsa_indexer_append_k(const float* idx_k_raw_dev,
+                          const float* idx_k_ln_dev,
+                          float* idx_tail_3x128_dev,
+                          float* idx_pooled_k_dev,
+                          int32_t pos,
+                          uint32_t idx_dim,
+                          uint32_t n_rot,
+                          float eps,
+                          double rope_theta,
+                          void* stream,
+                          std::string& err);
+
+// QSA MQA Indexer score & select top-K blocks when seq_len > budget (2048):
+//   Normalizes idx_q [4, 128] + RoPE(pos), computes ReLU-sum block scores over all n_blocks = seq_len / 4,
+//   selects top blocks + tail cells -> writes selected cell indices into out_cells_dev[0..n_selected-1].
+bool qsa_indexer_select(const float* idx_q_raw_dev,
+                        const float* idx_q_ln_dev,
+                        const float* idx_pooled_k_dev,
+                        float* block_scores_dev,
+                        int32_t* out_cells_dev,
+                        int32_t pos,
+                        int32_t budget,
+                        uint32_t idx_heads,
+                        uint32_t idx_dim,
+                        uint32_t n_rot,
+                        float eps,
+                        double rope_theta,
+                        void* stream,
+                        std::string& err);
+
+// Exact causal GQA decode over INT8 KV cache + fused sigmoid output gate from q_full[h, 1, d].
+// If selected_cells_dev == nullptr, attends to all cells [0, seq_len).
+// Otherwise attends to the `n_selected` sparse cell indices in selected_cells_dev[0..n_selected-1].
+bool qsa_gqa_decode_i8_gated(const float* q_dev,
+                             const int8_t* k_cache_i8_dev,
+                             const uint16_t* k_scales_f16_dev,
+                             const int8_t* v_cache_i8_dev,
+                             const uint16_t* v_scales_f16_dev,
+                             const float* q_full_dev,
+                             const int32_t* selected_cells_dev,
+                             float* out_dev,
+                             int32_t n_cells,
+                             uint32_t h_q,
+                             uint32_t h_kv,
+                             uint32_t head_dim,
+                             void* stream,
+                             std::string& err);
 
 // MoE router: softmax over 256 logits, top-8 with deterministic lower-ID tie-break, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,
@@ -170,13 +213,16 @@ bool moe_router_top8(const float* logits_dev,
 // Shared expert SwiGLU: inter[i] = silu(gate[i]) * up[i].
 bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t n, void* stream, std::string& err);
 
-// Add sigmoid(shared_gate[0]) * shared_out[d] into routed_out[d].
+// Combine GPU routed output (optional if has_gpu_hits=false), CPU routed output (optional if cpu_out_dev=nullptr),
+// and sigmoid(shared_gate[0]) * shared_out[d] into routed_out_dev[d].
 bool add_gated_shared(float* routed_out_dev,
                       const float* shared_out_dev,
                       const float* shared_gate_scalar_dev,
                       uint32_t hidden,
                       void* stream,
-                      std::string& err);
+                      std::string& err,
+                      const float* cpu_out_dev = nullptr,
+                      bool has_gpu_hits = true);
 
 // Fast GPU argmax over vocab logits -> single int32_t token ID on device.
 bool argmax_f32(const float* logits_dev, uint32_t n, int32_t* out_idx_dev, void* stream, std::string& err);

@@ -94,5 +94,12 @@ void cuda_stream_destroy(void* stream);
 bool cuda_stream_sync(void* stream, std::string& err);
 bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err);
 void cuda_free_pinned_small(void* host_ptr);
+bool cuda_event_create(void*& out_event, std::string& err);
+void cuda_event_destroy(void* event);
+bool cuda_event_record(void* event, void* stream, std::string& err);
+bool cuda_event_sync(void* event, std::string& err);
+bool cuda_event_query_ready(void* event);
+float cuda_event_elapsed_ms(void* start_ev, void* end_ev);
+bool cuda_stream_wait_event(void* stream, void* event, std::string& err);
 
 }  // namespace extensa

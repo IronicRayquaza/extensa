@@ -6,7 +6,9 @@
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemm.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
@@ -208,6 +210,35 @@ void test_phase2_kernels_parity() {
                     ref_y[0], got_y[0], ref_y[1], got_y[1], max_fp8_err);
         EXTENSA_ASSERT_MSG(max_fp8_err < 0.5f, "gemv_fp8 parity failed");
         std::printf("[PASS] gemv_bf16 (max_err=%.2e) + gemv_fp8 (max_abs=%.4f)\n", max_bf16_err, max_fp8_err);
+
+        // Also verify cuBLAS Tensor Core batched FP8 GEMM (B=4) matches gemv_fp8!
+        ops::BlasContext blas;
+        EXTENSA_ASSERT_MSG(blas.init(nullptr, err), err.c_str());
+        constexpr uint32_t B = 4;
+        std::vector<float> h_xb(B * C);
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t c = 0; c < C; ++c) h_xb[b * C + c] = h_x[c] * (1.0f + 0.25f * static_cast<float>(b));
+        }
+        auto* d_xb = static_cast<float*>(vram.alloc(B * C * 4, 256));
+        auto* d_yb = static_cast<float*>(vram.alloc(B * R * 4, 256));
+        auto* d_w16 = static_cast<uint16_t*>(vram.alloc(R * C * 2, 256));
+        auto* d_x16 = static_cast<uint16_t*>(vram.alloc(B * C * 2, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_xb, h_xb.data(), B * C * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_batch(mat, d_xb, d_yb, B, d_w16, d_x16, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> got_yb(B * R);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_yb.data(), d_yb, B * R * 4, err), err.c_str());
+        float max_gemm_err = 0.0f;
+        for (uint32_t b = 0; b < B; ++b) {
+            const float mult = 1.0f + 0.25f * static_cast<float>(b);
+            for (uint32_t r = 0; r < R; ++r) {
+                max_gemm_err = std::max(max_gemm_err, std::fabs(got_yb[b * R + r] - got_y[r] * mult));
+            }
+        }
+        std::printf("  [debug] cublas_gemm_fp8_batch: b0(ref=%.4f got=%.4f) b3(ref=%.4f got=%.4f) max_diff=%.4f\n",
+                    got_y[0], got_yb[0], got_y[0] * 1.75f, got_yb[3 * R], max_gemm_err);
+        EXTENSA_ASSERT_MSG(max_gemm_err < 0.25f, "gemm_fp8_batch parity failed");
+        std::printf("[PASS] cublas_gemm_fp8_batch (B=4, max_diff_vs_gemv=%.2e)\n", max_gemm_err);
     }
 
     // 2. MoE Router top-8 softmax + renormalization parity
@@ -338,7 +369,25 @@ void test_phase2_kernels_parity() {
         float max_err = 0.0f;
         for (uint32_t i = 0; i < H; ++i) max_err = std::max(max_err, std::fabs(got_out[i] - out_ref[i]));
         EXTENSA_ASSERT_MSG(max_err < 1e-4f, "nvfp4_experts_topk parity failed");
-        std::printf("[PASS] nvfp4_experts_topk (max_err=%.2e)\n", max_err);
+
+        // Also verify AVX2 CPU NVFP4 pool matches GPU & exact CPU FP64 reference!
+        ops::CpuNvfp4Pool cpu_pool;
+        cpu_pool.init(4);
+        const uint8_t* h_ptr = h_slot.data();
+        std::vector<float> cpu_out(H, 0.0f);
+        cpu_pool.run_experts(&h_ptr, &rw, 1, h_x.data(), cpu_out.data(), H, I,
+                             g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off);
+        float max_cpu_err = 0.0f;
+        float max_cpu_rel = 0.0f;
+        for (uint32_t i = 0; i < H; ++i) {
+            const float d = std::fabs(cpu_out[i] - out_ref[i]);
+            max_cpu_err = std::max(max_cpu_err, d);
+            max_cpu_rel = std::max(max_cpu_rel, d / std::max(1.0f, std::fabs(out_ref[i])));
+        }
+        std::printf("  [debug] cpu_nvfp4: ref[0]=%.4f cpu[0]=%.4f ref[1]=%.4f cpu[1]=%.4f max_abs=%.4f max_rel=%.4f\n",
+                    out_ref[0], cpu_out[0], out_ref[1], cpu_out[1], max_cpu_err, max_cpu_rel);
+        EXTENSA_ASSERT_MSG(max_cpu_rel < 0.05f, "cpu_nvfp4 AVX2 parity failed");
+        std::printf("[PASS] nvfp4_experts_topk (gpu_err=%.2e, cpu_avx2_rel=%.4f)\n", max_err, max_cpu_rel);
     }
 
     // 4. PLE n-gram hash EOS-cut & XOR structure test
@@ -355,6 +404,45 @@ void test_phase2_kernels_parity() {
         compute_ple_row_ids(42, -1, -1, ple, r2);
         for (uint32_t h = 0; h < 16; ++h) EXTENSA_ASSERT(r1[h] == r2[h]);
         std::printf("[PASS] ple_ngram_hash (EOS forward cut verified)\n");
+    }
+
+    // 5. QSA MQA sparse indexer top-K block selector + tail cell inclusion test
+    {
+        constexpr uint32_t kBlocks = 10;
+        constexpr uint32_t kSeqLen = 42;  // 10 completed blocks (0..39) + 2 tail cells (40, 41)
+        constexpr int32_t kBudget = 16;   // need_blocks = (16 - 2) / 4 = 3 blocks -> 12 + 2 = 14 cells
+        std::vector<float> h_pooled(kBlocks * 128, 0.0f);
+        for (uint32_t b = 0; b < kBlocks; ++b) {
+            // Make blocks 2, 7, 9 have the highest alignment with q (all ones on dim 64..127 unrotated!)
+            const float val = (b == 2) ? 5.0f : (b == 7) ? 8.0f : (b == 9) ? 6.0f : (0.1f * static_cast<float>(b));
+            for (uint32_t d = 64; d < 128; ++d) h_pooled[b * 128 + d] = val;
+        }
+        std::vector<float> h_q(4 * 128, 0.0f), h_qln(128, 1.0f);
+        for (uint32_t h = 0; h < 4; ++h) {
+            for (uint32_t d = 64; d < 128; ++d) h_q[h * 128 + d] = 1.0f;
+        }
+
+        auto* d_pooled = static_cast<float*>(vram.alloc(h_pooled.size() * 4, 256));
+        auto* d_q = static_cast<float*>(vram.alloc(h_q.size() * 4, 256));
+        auto* d_qln = static_cast<float*>(vram.alloc(h_qln.size() * 4, 256));
+        auto* d_scores = static_cast<float*>(vram.alloc((kBlocks + 1024) * 4, 256));
+        auto* d_cells = static_cast<int32_t*>(vram.alloc(64 * 4, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pooled, h_pooled.data(), h_pooled.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_q, h_q.data(), h_q.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qln, h_qln.data(), h_qln.size() * 4, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select(d_q, d_qln, d_pooled, d_scores, d_cells,
+                                                       kSeqLen - 1, kBudget, 4, 128, 64, 1e-6f, 1e7, nullptr, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        int32_t got[14]{};
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got, d_cells, sizeof(got), err), err.c_str());
+        // Selected blocks 2, 7, 9 in ascending order + tail cells 40, 41
+        const int32_t expected[14] = {8, 9, 10, 11, 28, 29, 30, 31, 36, 37, 38, 39, 40, 41};
+        for (int i = 0; i < 14; ++i) {
+            EXTENSA_ASSERT_MSG(got[i] == expected[i], "qsa_indexer_select mismatch");
+        }
+        std::printf("[PASS] qsa_indexer_select (exact top-K blocks + tail cells)\n");
     }
 }
 

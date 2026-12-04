@@ -8,6 +8,7 @@ CORE_CXX = [
     "src/core/json.cpp",
     "src/core/safetensors.cpp",
     "src/core/io_uring_store.cpp",
+    "src/ops/cpu_nvfp4.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/http_server.cpp",
 ]
@@ -16,6 +17,7 @@ CORE_CU = [
     "src/core/memory.cu",
     "src/ops/fp8_pack.cu",
     "src/ops/gemv.cu",
+    "src/ops/gemm.cu",
 ]
 
 MODEL_SOURCES = {

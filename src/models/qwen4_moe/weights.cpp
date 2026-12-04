@@ -372,11 +372,6 @@ bool Qwen4Weights::load(const std::string& model_dir,
         const uint64_t cache_pool = free_now - runtime_reserve;
         expert_cache_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, S::kTotalExperts));
         if (!expert_cache_vram.init(static_cast<uint64_t>(expert_cache_slots) * S::kExpertSlotBytes, err)) return false;
-        // Bulk-DMA initial warm slots (0..expert_cache_slots-1) to verify H2D transfer path.
-        if (!cuda_copy_h2d(expert_cache_vram.base(), pinned_experts.host_base(),
-                           static_cast<uint64_t>(expert_cache_slots) * S::kExpertSlotBytes, err)) {
-            return false;
-        }
     }
     return true;
 }
