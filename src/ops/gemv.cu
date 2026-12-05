@@ -892,7 +892,9 @@ hc_down_splitk_fp8_tc_kernel(const uint8_t* __restrict__ w_data,
                              const float* __restrict__ row_scales,
                              const float* __restrict__ xn,
                              float* __restrict__ partial,
-                             uint32_t batch) {
+                             uint32_t batch,
+                             const uint16_t* __restrict__ block_inject_bf16,
+                             float* __restrict__ inject_out) {
     constexpr uint32_t kRows = 256u;
     constexpr uint32_t kCols = 8192u;
     constexpr uint32_t kSlice = 1024u;  // 8192 / 8
@@ -900,11 +902,45 @@ hc_down_splitk_fp8_tc_kernel(const uint8_t* __restrict__ w_data,
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
+
+    // Fused tail blocks 128..131 compute block_inject [4, 8192] BF16 dot xn [B, 8192] (eliminates 80 launches/round!)
+    if (blockIdx.x >= 128u) {
+        const uint32_t r = blockIdx.x - 128u;
+        const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (uint32_t k = tid * 4u; k < kCols; k += 128u * 4u) {
+            const uint2 wb = *reinterpret_cast<const uint2*>(wr + k);
+            const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.x));
+            const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.y));
+#pragma unroll
+            for (uint32_t b = 0; b < 8u; ++b) {
+                if (b < batch) {
+                    const float4 xv = *reinterpret_cast<const float4*>(xn + static_cast<size_t>(b) * kCols + k);
+                    acc[b] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[b]))));
+                }
+            }
+        }
+        __shared__ float s_inj[8][4];
+#pragma unroll
+        for (uint32_t b = 0; b < 8u; ++b) {
+            if (b < batch) {
+                const float ws = warp_sum(acc[b]);
+                if (lane == 0) s_inj[b][warp] = ws;
+            }
+        }
+        __syncthreads();
+        if (tid < batch) {
+            inject_out[static_cast<size_t>(tid) * 4u + r] =
+                s_inj[tid][0] + s_inj[tid][1] + s_inj[tid][2] + s_inj[tid][3];
+        }
+        return;
+    }
+
     const uint32_t g = lane >> 2;
     const uint32_t c = lane & 3u;
 
-    const uint32_t row0 = blockIdx.x * 16u;
-    const uint32_t sk = blockIdx.y;  // 0..7
+    const uint32_t row0 = (blockIdx.x & 15u) * 16u;
+    const uint32_t sk = blockIdx.x >> 4;  // 0..7
     const uint32_t r0 = row0 + g;
     const uint32_t r1 = row0 + g + 8u;
 
@@ -2174,14 +2210,17 @@ bool hc_read_fused_fp8_batch(const Fp8Matrix& down,
                              float* mixed_dev,
                              uint32_t batch,
                              void* stream,
-                             std::string& err) {
+                             std::string& err,
+                             const uint16_t* block_inject_bf16,
+                             float* inject_out_dev) {
     if (batch == 0 || batch > 8u || down.rows != 256u || down.cols != 8192u || up.rows != 8192u || up.cols != 256u) {
         err = "hc_read_fused_fp8_batch: invalid dimensions or batch";
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    hc_down_splitk_fp8_tc_kernel<<<dim3(16u, 8u), 128u, 0, cs>>>(
-        down.data, down.row_scales, xn_dev, partial_dev, batch);
+    const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 132u : 128u;
+    hc_down_splitk_fp8_tc_kernel<<<grid_down, 128u, 0, cs>>>(
+        down.data, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("hc_down_splitk launch: ") + cudaGetErrorString(e);

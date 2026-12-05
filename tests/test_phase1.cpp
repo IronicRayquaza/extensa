@@ -822,6 +822,47 @@ void test_phase6_kernels() {
         std::printf("[PASS] shared_expert_fused_fp8_batch TC (B=%u, rel_out=%.5f, gate_diff=%.2e)\n", B, max_od / max_or, max_gd);
         EXTENSA_ASSERT(max_od / max_or < 1e-3f && max_gd < 1e-3f);
     }
+
+    // 4. ReplaySSM single-launch 4-CTA/head gdn_commit_all_layers vs sequential gdn_recurrent_window (bitwise FP32!)
+    {
+        constexpr uint32_t NL = 2, HV = 4, HK = 2, S = 128, W = 8, ACC = 5;
+        constexpr uint32_t KEY_DIM = HK * S, QKV_DIM = 2 * KEY_DIM + HV * S;
+        const uint64_t layer_floats = static_cast<uint64_t>(HV) * S * S;
+        std::vector<float> h_st(NL * layer_floats), h_qkv(NL * W * QKV_DIM), h_gate(NL * W * HV), h_beta(NL * W * HV);
+        for (size_t i = 0; i < h_st.size(); ++i) h_st[i] = std::sin(static_cast<float>(i) * 0.011f) * 0.2f;
+        for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = std::cos(static_cast<float>(i) * 0.017f) * 0.3f;
+        for (size_t i = 0; i < h_gate.size(); ++i) h_gate[i] = -0.1f - 0.05f * static_cast<float>(i % 7);
+        for (size_t i = 0; i < h_beta.size(); ++i) h_beta[i] = 0.25f + 0.05f * static_cast<float>(i % 5);
+
+        auto* d_st_ref = static_cast<float*>(arena.alloc(h_st.size() * 4, 256));
+        auto* d_st_all = static_cast<float*>(arena.alloc(h_st.size() * 4, 256));
+        auto* d_qkv = static_cast<float*>(arena.alloc(h_qkv.size() * 4, 256));
+        auto* d_gate = static_cast<float*>(arena.alloc(h_gate.size() * 4, 256));
+        auto* d_beta = static_cast<float*>(arena.alloc(h_beta.size() * 4, 256));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_ref, h_st.data(), h_st.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_all, h_st.data(), h_st.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qkv, h_qkv.data(), h_qkv.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gate, h_gate.data(), h_gate.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_beta, h_beta.data(), h_beta.size() * 4, err), err.c_str());
+
+        for (uint32_t g = 0; g < NL; ++g) {
+            EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::gdn_recurrent_window(
+                d_st_ref + g * layer_floats, d_qkv + g * W * QKV_DIM, d_gate + g * W * HV, d_beta + g * W * HV,
+                nullptr, ACC, QKV_DIM, KEY_DIM, HK, HV, nullptr, err), err.c_str());
+        }
+        EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::gdn_commit_all_layers(
+            d_st_all, layer_floats, d_qkv, d_gate, d_beta, NL, W, ACC, QKV_DIM, KEY_DIM, HK, HV, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> out_ref(h_st.size()), out_all(h_st.size());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(out_ref.data(), d_st_ref, h_st.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(out_all.data(), d_st_all, h_st.size() * 4, err), err.c_str());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < out_ref.size(); ++i) max_diff = std::max(max_diff, std::fabs(out_ref[i] - out_all[i]));
+        std::printf("[PASS] gdn_commit_all_layers 4-CTA/head FP32 (NL=%u, ACC=%u, max_diff=%.2e)\n", NL, ACC, max_diff);
+        EXTENSA_ASSERT(max_diff < 1e-6f);
+    }
 }
 
 }  // namespace

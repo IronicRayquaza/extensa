@@ -188,7 +188,25 @@ bool gdn_recurrent_window(float* state_dev,
                           const float* z_dev = nullptr,
                           const float* gamma_dev = nullptr,
                           float eps = 1e-6f,
-                          float* dst_state_dev = nullptr);
+                          bool write_state = true);
+
+// Single-launch 4-CTA/head ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP32 GDN states!
+// Grid: (4 * h_v, num_gdn_layers) = 3,840 blocks of (32, 4) threads -> 100% coalesced 128B warp loads/stores,
+// zero 26-SM wave tail, replaces 30 separate rollback launches + eliminates the 60 MiB verify GDN snapshot!
+bool gdn_commit_all_layers(float* state_base_dev,
+                           uint64_t state_layer_stride_floats,
+                           const float* verify_qkv_dev,
+                           const float* verify_gate_dev,
+                           const float* verify_beta_dev,
+                           uint32_t num_gdn_layers,
+                           uint32_t max_window,
+                           uint32_t accepted,
+                           uint32_t qkv_stride,
+                           uint32_t key_dim,
+                           uint32_t h_k,
+                           uint32_t h_v,
+                           void* stream,
+                           std::string& err);
 
 // GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z), batched across `batch` tokens.
 bool gdn_out_norm_gate(const float* attn_dev,

@@ -440,8 +440,7 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_step_kernel(float* __res
 // 2. Runs all `batch` recurrent steps in registers (with smem Q/K/V reuse).
 // 3. When z != nullptr && gamma != nullptr, fuses RMSNorm(o)*gamma*sigmoid(z) directly into `out` (zero intermediate traffic!).
 // 4. Stores state back ONCE with 100% coalesced 128B writes.
-__global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(const float* __restrict__ src_state,
-                                                                      float* __restrict__ dst_state,
+__global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(float* __restrict__ state,
                                                                       const float* __restrict__ qkv,
                                                                       const float* __restrict__ gate,
                                                                       const float* __restrict__ beta,
@@ -453,7 +452,8 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(const floa
                                                                       uint32_t qkv_stride,
                                                                       uint32_t key_dim,
                                                                       uint32_t h_v,
-                                                                      uint32_t ratio_v_per_k) {
+                                                                      uint32_t ratio_v_per_k,
+                                                                      bool write_state) {
     constexpr uint32_t S = 128u;
     const uint32_t head = blockIdx.x;
     const uint32_t col = threadIdx.x;
@@ -468,12 +468,11 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(const floa
     __shared__ float smem_attn[4][S];
     __shared__ float smem_norm[4];
 
-    const float* head_src = src_state + static_cast<size_t>(head) * S * S;
-    float* head_dst = dst_state + static_cast<size_t>(head) * S * S;
+    float* head_state = state + static_cast<size_t>(head) * S * S;
     float s_reg[32];
 #pragma unroll
     for (uint32_t r = 0; r < 32u; ++r) {
-        s_reg[r] = head_src[static_cast<size_t>(row_base + r) * S + col];
+        s_reg[r] = head_state[static_cast<size_t>(row_base + r) * S + col];
     }
 
     const bool fuse_norm_gate = (out != nullptr && z != nullptr && gamma != nullptr);
@@ -536,9 +535,83 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(const floa
         }
     }
 
+    if (write_state) {
+#pragma unroll
+        for (uint32_t r = 0; r < 32u; ++r) {
+            head_state[static_cast<size_t>(row_base + r) * S + col] = s_reg[r];
+        }
+    }
+}
+
+// Single-launch 4-CTA/head ReplaySSM deferred commit across all 30 GDN layers!
+// Grid: (4 * h_v, num_gdn_layers), Block: (32, 4) = 128 threads (4 blocks/SM, 100% coalesced 128B warp R/W!).
+__global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_kernel(float* __restrict__ state_base,
+                                                                       uint64_t state_layer_stride_floats,
+                                                                       const float* __restrict__ verify_qkv,
+                                                                       const float* __restrict__ verify_gate,
+                                                                       const float* __restrict__ verify_beta,
+                                                                       uint32_t max_window,
+                                                                       uint32_t accepted,
+                                                                       uint32_t qkv_stride,
+                                                                       uint32_t key_dim,
+                                                                       uint32_t h_v,
+                                                                       uint32_t ratio_v_per_k) {
+    constexpr uint32_t S = 128u;
+    const uint32_t g = blockIdx.y;
+    const uint32_t head = blockIdx.x >> 2;
+    const uint32_t ctile = blockIdx.x & 3u;
+    const uint32_t c_local = threadIdx.x;  // 0..31
+    const uint32_t col = ctile * 32u + c_local;
+    const uint32_t rg = threadIdx.y;       // 0..3
+    const uint32_t row_base = rg * 32u;
+    const uint32_t qh = head / ratio_v_per_k;
+
+    __shared__ float smem_k[S];
+    __shared__ float smem_v[32];
+    __shared__ float smem_kv[4][32];
+
+    float* head_state = state_base + static_cast<size_t>(g) * state_layer_stride_floats
+                      + static_cast<size_t>(head) * S * S;
+    float s_reg[32];
 #pragma unroll
     for (uint32_t r = 0; r < 32u; ++r) {
-        head_dst[static_cast<size_t>(row_base + r) * S + col] = s_reg[r];
+        s_reg[r] = head_state[static_cast<size_t>(row_base + r) * S + col];
+    }
+
+    const float* qkv_layer = verify_qkv + static_cast<size_t>(g) * max_window * qkv_stride;
+    const float* gate_layer = verify_gate + static_cast<size_t>(g) * max_window * h_v;
+    const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
+
+    for (uint32_t t = 0; t < accepted; ++t) {
+        const float* qt = qkv_layer + static_cast<size_t>(t) * qkv_stride;
+        // All 128 threads cooperatively load the 128-element K vector (4 warps x 32!)
+        smem_k[row_base + c_local] = qt[key_dim + static_cast<size_t>(qh) * S + row_base + c_local];
+        if (rg == 0) smem_v[c_local] = qt[2u * key_dim + static_cast<size_t>(head) * S + col];
+        __syncthreads();
+
+        float kv_part = 0.0f;
+#pragma unroll
+        for (uint32_t r = 0; r < 32u; ++r) {
+            kv_part = fmaf(s_reg[r], smem_k[row_base + r], kv_part);
+        }
+        smem_kv[rg][c_local] = kv_part;
+        __syncthreads();
+
+        const float g_val = expf(gate_layer[static_cast<size_t>(t) * h_v + head]);
+        const float b_val = beta_layer[static_cast<size_t>(t) * h_v + head];
+        const float kv_col = smem_kv[0][c_local] + smem_kv[1][c_local] + smem_kv[2][c_local] + smem_kv[3][c_local];
+        const float delta_col = (smem_v[c_local] - g_val * kv_col) * b_val;
+
+#pragma unroll
+        for (uint32_t r = 0; r < 32u; ++r) {
+            s_reg[r] = fmaf(smem_k[row_base + r], delta_col, g_val * s_reg[r]);
+        }
+        if (t + 1u < accepted) __syncthreads();
+    }
+
+#pragma unroll
+    for (uint32_t r = 0; r < 32u; ++r) {
+        head_state[static_cast<size_t>(row_base + r) * S + col] = s_reg[r];
     }
 }
 
@@ -1543,15 +1616,37 @@ bool gdn_recurrent_window(float* state_dev,
                           const float* z_dev,
                           const float* gamma_dev,
                           float eps,
-                          float* dst_state_dev) {
+                          bool write_state) {
     if (batch == 0) return true;
     const dim3 grid(h_v);
     const dim3 block(128u, 4u);
     gdn_recurrent_window_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
-        state_dev, dst_state_dev ? dst_state_dev : state_dev,
-        qkv_dev, gate_dev, beta_dev, out_dev, z_dev, gamma_dev, eps,
-        batch, qkv_stride, key_dim, h_v, h_v / h_k);
+        state_dev, qkv_dev, gate_dev, beta_dev, out_dev, z_dev, gamma_dev, eps,
+        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state);
     return check_launch("gdn_recurrent_window", err);
+}
+
+bool gdn_commit_all_layers(float* state_base_dev,
+                           uint64_t state_layer_stride_floats,
+                           const float* verify_qkv_dev,
+                           const float* verify_gate_dev,
+                           const float* verify_beta_dev,
+                           uint32_t num_gdn_layers,
+                           uint32_t max_window,
+                           uint32_t accepted,
+                           uint32_t qkv_stride,
+                           uint32_t key_dim,
+                           uint32_t h_k,
+                           uint32_t h_v,
+                           void* stream,
+                           std::string& err) {
+    if (accepted == 0 || num_gdn_layers == 0) return true;
+    const dim3 grid(4u * h_v, num_gdn_layers);
+    const dim3 block(32u, 4u);
+    gdn_commit_all_layers_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        state_base_dev, state_layer_stride_floats, verify_qkv_dev, verify_gate_dev, verify_beta_dev,
+        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k);
+    return check_launch("gdn_commit_all_layers", err);
 }
 
 bool gdn_out_norm_gate(const float* attn_dev, const float* z_dev, const float* gamma_dev,

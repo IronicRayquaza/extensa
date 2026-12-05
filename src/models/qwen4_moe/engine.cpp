@@ -115,7 +115,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
         2u * align_up(qsa_kv_scales_per_layer, 256) +
         align_up(idx_pooled_per_layer, 256));
     const uint64_t verify_extra_bytes = drafter_ ? (
-        align_up(gdn_state_total, 256) +
         (kMaxVerifyWindow - 1u) * align_up(small_state_total, 256) +
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
         2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads * sizeof(float), 256) +
@@ -131,6 +130,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     for (uint32_t i = 0; i < S::kNumGdnLayers; ++i) {
         d_gdn_state_[i] = static_cast<float*>(runtime_vram_.alloc(gdn_state_per_layer, 256));
     }
+    gdn_state_layer_stride_floats_ = (S::kNumGdnLayers > 1u)
+        ? static_cast<uint64_t>(d_gdn_state_[1] - d_gdn_state_[0])
+        : (gdn_state_per_layer / sizeof(float));
     gdn_state_total_bytes_ = align_up(runtime_vram_.used(), 256);
     // Align small state base to 256 bytes
     d_small_state_base_ = d_state_base_ + gdn_state_total_bytes_;
@@ -224,9 +226,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     d_g_pair_tok_ = reinterpret_cast<uint32_t*>(d_g_meta + 4096u);
     d_g_pair_w_ = reinterpret_cast<float*>(d_g_meta + 5120u);
 
-    // DFlash2 verify rollback buffers (allocated only when drafter is attached)
+    // DFlash2 verify rollback buffers (allocated only when drafter is attached; NO 60 MiB GDN snapshot!)
     if (drafter_) {
-        d_verify_gdn_snap_ = static_cast<uint8_t*>(runtime_vram_.alloc(gdn_state_total_bytes_, 256));
         small_snap_stride_bytes_ = (small_state_bytes_ + 255ull) & ~255ull;
         auto* small_snap_base = static_cast<uint8_t*>(
             runtime_vram_.alloc(small_snap_stride_bytes_ * (kMaxVerifyWindow - 1u), 256));
@@ -238,7 +239,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
         d_verify_gdn_beta_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads);
         d_verify_argmax_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(kMaxVerifyWindow * sizeof(int32_t), 256));
     } else {
-        d_verify_gdn_snap_ = nullptr;
         small_snap_stride_bytes_ = 0;
         d_verify_small_snaps_.fill(nullptr);
         d_verify_gdn_qkv_ = nullptr;
@@ -1024,11 +1024,14 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
         }
     }
     if (batch <= 8u) {
-        // Fused Split-K hc.down (128 blocks) + hc.up + silu + pre_gated_mix (128 blocks) -> 2 kernels total!
+        // Fused Split-K hc.down + block_inject (132 blocks) + hc.up + silu + pre_gated_mix (128 blocks) -> 2 kernels total!
         // Uses d_b_hc_gate_ (1 MB, completely free here!) for the 64 KB split-K partial.
-        if (!ops::hc_read_fused_fp8_batch(hc.down, hc.up, d_b_xn_, d_b_hc_gate_, d_b_mixed_, batch, stream_, err)) {
+        if (!ops::hc_read_fused_fp8_batch(hc.down, hc.up, d_b_xn_, d_b_hc_gate_, d_b_mixed_, batch, stream_, err,
+                                          has_inject ? hc.block_inject : nullptr,
+                                          has_inject ? d_b_hc_inject_ : nullptr)) {
             return false;
         }
+        return true;
     } else {
         if (!blas_.gemm_fp8_batch(hc.down, d_b_xn_, d_b_hc_lo_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
             return false;
@@ -1039,14 +1042,9 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
             return false;
     }
     if (has_inject) {
-        if (batch <= 8u) {
-            if (!ops::gemv_bf16_batch(hc.block_inject, d_b_xn_, d_b_hc_inject_, batch, S::kHcCount, S::kHcStreamDim, stream_, err))
-                return false;
-        } else {
-            if (!blas_.gemm_bf16_batch(hc.block_inject, d_b_xn_, d_b_hc_inject_, batch, S::kHcCount, S::kHcStreamDim,
-                                       d_x_bf16_scratch_, stream_, err)) {
-                return false;
-            }
+        if (!blas_.gemm_bf16_batch(hc.block_inject, d_b_xn_, d_b_hc_inject_, batch, S::kHcCount, S::kHcStreamDim,
+                                   d_x_bf16_scratch_, stream_, err)) {
+            return false;
         }
     }
     return true;
@@ -1503,17 +1501,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                 eps, stream_, err)) {
                 return false;
             }
-            // Coalesced 1-block/head register-resident GDN window + fused RMSNorm * gamma * sigmoid(z) in-place!
-            // In verify_mode, write post-V state to d_verify_gdn_snap_ leaving d_gdn_state_[g] untouched!
-            float* gdn_dst_state = d_gdn_state_[gdn_idx];
-            if (verify_mode) {
-                const size_t state_off = reinterpret_cast<uint8_t*>(d_gdn_state_[gdn_idx]) - d_state_base_;
-                gdn_dst_state = reinterpret_cast<float*>(d_verify_gdn_snap_ + state_off);
-            }
+            // ReplaySSM immutable FP32 verify: read d_gdn_state_[g] without writing back during verify_mode
+            // (zero GDDR7 write traffic + eliminates 60 MiB snapshot; exact commit happens once after accept!).
             if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], qkv_base, gate_base, beta_base, d_b_tmp4096_,
                                                batch, S::kGdnQkvDim, S::kGdnKeyDim,
                                                S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
-                                               d_b_tmp4096_, lw.gdn_norm, eps, gdn_dst_state)) {
+                                               d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode)) {
                 return false;
             }
             if (!fp8_proj(lw.gdn_out, d_b_tmp4096_, d_b_block_out_)) return false;
@@ -1674,25 +1667,12 @@ bool Qwen4Engine::rollback_verify_state(uint32_t accepted,
                                         size_t base_hist_size,
                                         const int32_t* verify_ids,
                                         std::string& err) {
-    using S = Qwen4A3BShape;
-    // 1. Pre-verify 30-layer GDN states are ALREADY untouched in d_gdn_state_ (zero-copy ping-pong -> 0.00 ms!).
+    // 1. Pre-verify 30-layer GDN states are immutable & untouched in d_gdn_state_ (ReplaySSM!).
     // 2. Restore exact post-(accepted-1) conv_hist, ple_hist & idx_tail in ONE D2D copy (~0.008 ms!)
     if (!cuda_copy_d2d_async(d_small_state_base_, d_verify_small_snaps_[accepted - 1u], small_state_bytes_, stream_, err))
         return false;
 
-    // 3. Replay ONLY the accepted tokens' GDN recurrent updates in ONE register-resident launch per layer!
-    for (uint32_t g = 0; g < S::kNumGdnLayers; ++g) {
-        const float* qkv = d_verify_gdn_qkv_ + static_cast<size_t>(g) * kMaxVerifyWindow * S::kGdnQkvDim;
-        const float* gate = d_verify_gdn_gate_ + static_cast<size_t>(g) * kMaxVerifyWindow * S::kGdnValHeads;
-        const float* beta = d_verify_gdn_beta_ + static_cast<size_t>(g) * kMaxVerifyWindow * S::kGdnValHeads;
-        if (!kernels::gdn_recurrent_window(d_gdn_state_[g], qkv, gate, beta, nullptr,
-                                           accepted, S::kGdnQkvDim, S::kGdnKeyDim,
-                                           S::kGdnKeyHeads, S::kGdnValHeads, stream_, err)) {
-            return false;
-        }
-    }
-
-    // 4. Rewind host position, history & n-gram predecessors
+    // 3. Rewind host position, history & n-gram predecessors
     pos_ = base_pos + static_cast<int32_t>(accepted);
     history_tokens_.resize(base_hist_size + accepted);
     prev_tok1_ = base_prev1;
@@ -1952,17 +1932,23 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         out_tokens.push_back(bonus_tok);
     }
 
-    // 5. Zero-copy GDN ping-pong state finalize:
-    //    - If accepted < V (~90% of rounds): d_gdn_state_ is ALREADY pre-verify untouched -> replay `accepted` in-place!
-    //    - If accepted == V (all drafts matched): commit d_verify_gdn_snap_ -> d_state_base_!
-    if (accepted < V) {
+    // 5. ReplaySSM single-launch 4-CTA/head FP32 GDN commit across all 30 layers + small-state rollback if accepted < V!
+    {
         const auto t_r0 = Clock::now();
-        if (!rollback_verify_state(accepted, base_pos, base_prev1, base_prev2, base_hist_size, verify_ids, err)) {
+        if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(d_state_base_),
+                                            gdn_state_layer_stride_floats_,
+                                            d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                                            S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                            S::kGdnQkvDim, S::kGdnKeyDim,
+                                            S::kGdnKeyHeads, S::kGdnValHeads, stream_, err)) {
             return false;
         }
+        if (accepted < V) {
+            if (!rollback_verify_state(accepted, base_pos, base_prev1, base_prev2, base_hist_size, verify_ids, err)) {
+                return false;
+            }
+        }
         stats_.prof_dflash_rollback_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
-    } else {
-        if (!cuda_copy_d2d_async(d_state_base_, d_verify_gdn_snap_, gdn_state_total_bytes_, stream_, err)) return false;
     }
 
     // 6. Commit the `accepted` real target taps into DFlash2's KV ring (overwrites temporary draft K/V!)
@@ -2027,7 +2013,11 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                              /*compute_last_logits=*/true, err);
     }
 
-    // 3. Cold start: reset, prefill system prompt & snapshot checkpoint at first <|im_end|> boundary!
+    // 3. Cold start: invalidate any prior prefix checkpoint (device QSA KV is about to be overwritten!),
+    //    reset, prefill system prompt & snapshot checkpoint at first <|im_end|> boundary!
+    ckpt_.tokens.clear();
+    ckpt_.state_bytes.clear();
+    ckpt_.dflash_ring_bytes.clear();
     if (!reset(err)) return false;
     size_t sys_end = 0;
     for (size_t i = 0; i + 1 < prompt_ids.size(); ++i) {

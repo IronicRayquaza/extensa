@@ -189,7 +189,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     const uint64_t per_layer_nvfp4_bytes = (per_layer_nvfp4_params >> 1) + (per_layer_nvfp4_params >> 4);
     const uint64_t per_layer_fp8 = 2ull * KV * H + 2ull * conv_out * H;
     const uint64_t weights_cap = fc_bytes + static_cast<uint64_t>(cfg_.selector_rank) * H +
-                                 cfg_.num_hidden_layers * (per_layer_nvfp4_bytes + per_layer_fp8) + (12ull << 20);
+                                 cfg_.num_hidden_layers * (per_layer_nvfp4_bytes + per_layer_fp8) + (3ull << 20);
     if (!weights_vram_.init(weights_cap, err)) return false;
 
     {
@@ -289,7 +289,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     ring_cap_ = cfg_.sliding_window + 64u;
     const uint64_t ring_plane = static_cast<uint64_t>(ring_cap_) * KV * sizeof(uint16_t);
     const uint64_t ring_bytes = static_cast<uint64_t>(cfg_.num_hidden_layers) * 2u * align_up(ring_plane, 256);
-    const uint64_t runtime_cap = ring_bytes + (12ull << 20);
+    const uint64_t runtime_cap = ring_bytes + (5ull << 20);
     if (!runtime_vram_.init(runtime_cap, err)) return false;
 
     d_ring_base_ = runtime_vram_.base();

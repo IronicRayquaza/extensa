@@ -67,8 +67,9 @@ public:
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
 
-    // Extra VRAM needed in Qwen4Engine when DFlash2 verification + fast GPU rollback are enabled.
-    static constexpr uint64_t kDFlashVerifyReserveBytes = 104ull << 20;
+    // Extra VRAM needed in Qwen4Engine when DFlash2 verification + ReplaySSM deferred commit are enabled
+    // (immutable FP32 GDN verify eliminates the 60 MiB GDN snapshot -> +35 extra target expert slots!).
+    static constexpr uint64_t kDFlashVerifyReserveBytes = 44ull << 20;
 
     bool init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err, DFlash2Drafter* drafter = nullptr);
     void release();
@@ -265,9 +266,9 @@ private:
     float* d_logits_{nullptr};
     int32_t* d_argmax_id_{nullptr};
 
-    // DFlash2 verify rollback buffers (allocated only when drafter != nullptr)
+    // DFlash2 verify rollback buffers (allocated only when drafter != nullptr; NO 60 MiB GDN snap!)
     static constexpr uint32_t kMaxVerifyWindow = 8;
-    uint8_t* d_verify_gdn_snap_{nullptr};
+    uint64_t gdn_state_layer_stride_floats_{0};
     std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_small_snaps_{};
     float* d_verify_gdn_qkv_{nullptr};   // [30, 8, 8192]
     float* d_verify_gdn_gate_{nullptr};  // [30, 8, 32]

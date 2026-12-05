@@ -71,7 +71,9 @@ bool hc_read_fused_fp8_batch(const Fp8Matrix& down,
                              float* mixed_dev,
                              uint32_t batch,
                              void* stream,
-                             std::string& err);
+                             std::string& err,
+                             const uint16_t* block_inject_bf16 = nullptr,
+                             float* inject_out_dev = nullptr);
 // y[rows] = W_bf16[rows, cols] @ x[cols]
 // Requires cols % 8 == 0.
 bool gemv_bf16(const uint16_t* w_bf16_dev,
