@@ -863,6 +863,98 @@ void test_phase6_kernels() {
         std::printf("[PASS] gdn_commit_all_layers 4-CTA/head FP32 (NL=%u, ACC=%u, max_diff=%.2e)\n", NL, ACC, max_diff);
         EXTENSA_ASSERT(max_diff < 1e-6f);
     }
+
+    // 5. CpuNvfp4Pool::run_grouped_misses (Bias-12 unsigned-LUT + 4-row ILP + 2-row multi-token) vs GPU TC reference!
+    {
+        using S = models::qwen4_moe::Qwen4A3BShape;
+        constexpr uint32_t B = 6, H = S::kHiddenSize, INTER = S::kMoeInter;
+        constexpr uint32_t NUM_U = 3;
+        std::vector<uint8_t> host_slots(NUM_U * S::kExpertSlotBytes, 0);
+        for (uint32_t u = 0; u < NUM_U; ++u) {
+            uint8_t* sl = host_slots.data() + static_cast<size_t>(u) * S::kExpertSlotBytes;
+            for (size_t i = 0; i < S::kGateDataBytes; ++i) {
+                const uint32_t h1 = static_cast<uint32_t>(i * 2654435761u + u * 40503u + 17u);
+                const uint32_t h2 = static_cast<uint32_t>(i * 2246822519u + u * 65537u + 31u);
+                sl[S::kGateDataOff + i] = static_cast<uint8_t>((h1 >> 16) & 0xFFu);
+                sl[S::kUpDataOff + i] = static_cast<uint8_t>((h2 >> 16) & 0xFFu);
+            }
+            for (size_t i = 0; i < S::kDownDataBytes; ++i) {
+                const uint32_t h3 = static_cast<uint32_t>(i * 3266489917u + u * 99991u + 53u);
+                sl[S::kDownDataOff + i] = static_cast<uint8_t>((h3 >> 16) & 0xFFu);
+            }
+            std::memset(sl + S::kGateScaleOff, 0x38, S::kGateScaleBytes);  // FP8 E4M3 1.0
+            std::memset(sl + S::kUpScaleOff, 0x38, S::kUpScaleBytes);
+            std::memset(sl + S::kDownScaleOff, 0x38, S::kDownScaleBytes);
+            models::qwen4_moe::ExpertMeta meta{};
+            meta.gate_weight_scale2 = 0.08f;
+            meta.up_weight_scale2 = 0.08f;
+            meta.down_weight_scale2 = 0.08f;
+            std::memcpy(sl + S::kMetaOff, &meta, sizeof(meta));
+        }
+
+        // Expert 0: cnt=1 (tests 4-row ILP); Expert 1: cnt=3 (tests 2-row multi-token); Expert 2: cnt=2
+        const uint32_t u_off[NUM_U] = {0, 1, 4};
+        const uint32_t u_cnt[NUM_U] = {1, 3, 2};
+        const uint32_t p_tok[6] = {0, 1, 2, 3, 4, 5};
+        const float p_w[6] = {0.4f, 0.3f, 0.5f, 0.25f, 0.6f, 0.35f};
+
+        std::vector<float> h_x(B * H), h_cpu_out(B * H, 0.0f);
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = std::sin(static_cast<float>(i) * 0.731f + 0.3f) * 0.8f;
+        }
+
+        const uint8_t* h_ptrs[NUM_U] = {
+            host_slots.data(),
+            host_slots.data() + S::kExpertSlotBytes,
+            host_slots.data() + 2 * S::kExpertSlotBytes
+        };
+
+        ops::CpuNvfp4Pool pool;
+        pool.init(8);
+        pool.run_grouped_misses(h_ptrs, u_off, u_cnt, NUM_U, p_tok, p_w, h_x.data(), h_cpu_out.data(),
+                                B, H, INTER, S::kGateDataOff, S::kGateScaleOff,
+                                S::kUpDataOff, S::kUpScaleOff, S::kDownDataOff, S::kDownScaleOff, S::kMetaOff);
+        pool.shutdown();
+
+        auto* d_slots_blob = static_cast<uint8_t*>(arena.alloc(host_slots.size(), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_slots_blob, host_slots.data(), host_slots.size(), err), err.c_str());
+        const uint8_t* d_ptrs_h[NUM_U] = {
+            d_slots_blob, d_slots_blob + S::kExpertSlotBytes, d_slots_blob + 2 * S::kExpertSlotBytes
+        };
+        auto* d_uslots = static_cast<const uint8_t**>(arena.alloc(NUM_U * 8, 256));
+        auto* d_uoff = static_cast<uint32_t*>(arena.alloc(NUM_U * 4, 256));
+        auto* d_ucnt = static_cast<uint32_t*>(arena.alloc(NUM_U * 4, 256));
+        auto* d_ptok = static_cast<uint32_t*>(arena.alloc(6 * 4, 256));
+        auto* d_pw = static_cast<float*>(arena.alloc(6 * 4, 256));
+        auto* d_x = static_cast<float*>(arena.alloc(B * H * 4, 256));
+        auto* d_inter = static_cast<float*>(arena.alloc(6 * INTER * 4, 256));
+        auto* d_out = static_cast<float*>(arena.alloc(B * H * 4, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uslots, d_ptrs_h, NUM_U * 8, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uoff, u_off, NUM_U * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ucnt, u_cnt, NUM_U * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptok, p_tok, 6 * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw, p_w, 6 * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), B * H * 4, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+            d_uslots, d_uoff, d_ucnt, NUM_U, d_ptok, d_pw, d_x, d_inter, d_out,
+            B, H, INTER, S::kGateDataOff, S::kGateScaleOff,
+            S::kUpDataOff, S::kUpScaleOff, S::kDownDataOff, S::kDownScaleOff, S::kMetaOff,
+            nullptr, err, /*zero_out=*/true), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_gpu_out(B * H);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_gpu_out.data(), d_out, B * H * 4, err), err.c_str());
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < h_gpu_out.size(); ++i) {
+            const double d = h_cpu_out[i] - h_gpu_out[i];
+            num += d * d;
+            den += static_cast<double>(h_gpu_out[i]) * h_gpu_out[i];
+        }
+        const double rel_l2 = std::sqrt(num / std::max(den, 1e-12));
+        std::printf("[PASS] cpu_nvfp4 Bias-12 + 4-row ILP grouped_misses (B=%u, rel_l2=%.4f)\n", B, rel_l2);
+        EXTENSA_ASSERT(rel_l2 < 0.02);
+    }
 }
 
 }  // namespace

@@ -90,7 +90,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
         if (!cuda_event_create(ps.ev_done, err)) return false;
         ps.active = false;
     }
-    cpu_pool_.init(12);
+    uint32_t cpu_threads = 14u;
+    if (const char* env_t = std::getenv("EXTENSA_CPU_THREADS")) {
+        const int v = std::atoi(env_t);
+        if (v >= 1 && v <= 16) cpu_threads = static_cast<uint32_t>(v);
+    }
+    cpu_pool_.init(cpu_threads);
 
     // Compute exact runtime VRAM requirement (FP32 GDN + lossless INT8 KV + FP32 QSA indexer).
     const uint64_t gdn_state_per_layer =
