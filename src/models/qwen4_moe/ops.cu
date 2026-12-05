@@ -1577,7 +1577,24 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     out_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid] = attn_d * sigmoidf(gate_raw);
 }
 
-// 1 warp (32 threads) per token b = blockIdx.x, 256 experts -> 8 experts per lane, top-8 selection + renormalization.
+// Monotonic uint64 order key: higher float wins; on equal float, lower ID wins (SPEC-09 C3/C6/B).
+__device__ __forceinline__ uint64_t f32_id_order_key(float v, uint32_t id) {
+    if (isnan(v)) v = -FLT_MAX;
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - id);
+}
+__device__ __forceinline__ float order_key_to_f32(uint64_t key) {
+    const uint32_t ordered = static_cast<uint32_t>(key >> 32);
+    const uint32_t bits = (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
+    return __uint_as_float(bits);
+}
+__device__ __forceinline__ int32_t order_key_to_id(uint64_t key) {
+    return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFull));
+}
+
+// 1 warp (32 threads) per token b = blockIdx.x, 256 experts -> 8 experts per lane, order-key top-8 + renormalize (SPEC-09 C6).
 __global__ void moe_router_top8_kernel(const float* __restrict__ logits,
                                        int32_t* __restrict__ ids,
                                        float* __restrict__ weights) {
@@ -1602,39 +1619,39 @@ __global__ void moe_router_top8_kernel(const float* __restrict__ logits,
         sum += vals[i];
     }
     const float inv_sum = 1.0f / warp_sum(sum);
+    uint64_t keys[8];
+    uint64_t lane_best = 0ull;
 #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
         vals[i] *= inv_sum;
         if (isnan(vals[i])) vals[i] = -FLT_MAX;
+        keys[i] = f32_id_order_key(vals[i], lane + i * 32u);
+        if (keys[i] > lane_best) lane_best = keys[i];
     }
 
     float sel_w = 0.0f;
     float sel_sum = 0.0f;
     for (uint32_t rank = 0; rank < 8u; ++rank) {
-        float best = vals[0];
-        int32_t best_id = static_cast<int32_t>(lane);
-#pragma unroll
-        for (uint32_t i = 1; i < 8u; ++i) {
-            if (vals[i] > best) {
-                best = vals[i];
-                best_id = static_cast<int32_t>(lane + i * 32u);
-            }
-        }
+        uint64_t best_k = lane_best;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, best, off, 32);
-            const int32_t oid = __shfl_xor_sync(0xffffffffu, best_id, off, 32);
-            if (ov > best || (ov == best && oid < best_id)) {
-                best = ov;
-                best_id = oid;
-            }
+            const uint64_t ok = __shfl_xor_sync(0xffffffffu, best_k, off, 32);
+            if (ok > best_k) best_k = ok;
         }
+        const int32_t best_id = order_key_to_id(best_k);
+        const float best_v = order_key_to_f32(best_k);
         if ((best_id & 31) == static_cast<int32_t>(lane)) {
-            vals[best_id >> 5] = -INFINITY;
+            keys[best_id >> 5] = 0ull;
+            // Only the winning lane recomputes its local max!
+            lane_best = keys[0];
+#pragma unroll
+            for (uint32_t i = 1; i < 8u; ++i) {
+                if (keys[i] > lane_best) lane_best = keys[i];
+            }
             id_out[rank] = best_id;
-            sel_sum += best;
+            sel_sum += best_v;
         }
-        if (rank == lane) sel_w = best;
+        if (rank == lane) sel_w = best_v;
     }
     sel_sum = fmaxf(warp_sum(sel_sum), 6.103515625e-5f);
     if (lane < 8u) {
@@ -1726,6 +1743,190 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits, uint32_t n, 
             }
         }
         *out_idx = fi;
+    }
+}
+
+// SPEC-09 C3: Multi-CTA Batched Argmax (64 tiles/row across all SMs, ~25 us for 8 x 248,320!)
+constexpr uint32_t kArgmaxTiles = 64u;
+
+__global__ void argmax_batch_stage1_kernel(const float* __restrict__ logits,
+                                           uint32_t vocab,
+                                           uint64_t* __restrict__ partials) {
+    const uint32_t tile = blockIdx.x;
+    const uint32_t row = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t slice = (vocab + kArgmaxTiles - 1u) / kArgmaxTiles;
+    const uint32_t i0 = tile * slice;
+    const uint32_t i1 = min(vocab, i0 + slice);
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+
+    uint64_t best_k = 0ull;
+    for (uint32_t i = i0 + tid; i < i1; i += 256u) {
+        const uint64_t k = f32_id_order_key(lr[i], i);
+        if (k > best_k) best_k = k;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t ok = __shfl_xor_sync(0xffffffffu, best_k, off, 32);
+        if (ok > best_k) best_k = ok;
+    }
+    __shared__ uint64_t s_k[8];
+    if ((tid & 31u) == 0u) s_k[tid >> 5] = best_k;
+    __syncthreads();
+    if (tid == 0u) {
+        uint64_t fk = s_k[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_k[w] > fk) fk = s_k[w];
+        }
+        partials[static_cast<size_t>(row) * kArgmaxTiles + tile] = fk;
+    }
+}
+
+__global__ void argmax_batch_stage2_kernel(const uint64_t* __restrict__ partials,
+                                           int32_t* __restrict__ out_ids) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;  // 0..63
+    uint64_t k = partials[static_cast<size_t>(row) * kArgmaxTiles + tid];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t ok = __shfl_xor_sync(0xffffffffu, k, off, 32);
+        if (ok > k) k = ok;
+    }
+    __shared__ uint64_t s_k[2];
+    if ((tid & 31u) == 0u) s_k[tid >> 5] = k;
+    __syncthreads();
+    if (tid == 0u) {
+        const uint64_t fk = (s_k[1] > s_k[0]) ? s_k[1] : s_k[0];
+        out_ids[row] = order_key_to_id(fk);
+    }
+}
+
+// SPEC-09 B: Warp-bitonic ballot-filtered top-64 extraction (64 tiles/row -> 4 KB D2H instead of 8 MB!).
+__device__ __forceinline__ uint64_t warp_bitonic_merge32_desc(uint64_t v, uint32_t lane) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t o = __shfl_xor_sync(0xffffffffu, v, off, 32);
+        const bool upper = (lane & static_cast<uint32_t>(off)) != 0u;
+        v = upper ? min(v, o) : max(v, o);
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint64_t warp_bitonic_sort32_desc(uint64_t v, uint32_t lane) {
+#pragma unroll
+    for (uint32_t size = 2u; size <= 32u; size <<= 1) {
+        const bool dir_asc = (lane & size) != 0u;  // alternating directions for bitonic build
+        for (uint32_t stride = size >> 1; stride > 0u; stride >>= 1) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, v, static_cast<int>(stride), 32);
+            const bool upper = (lane & stride) != 0u;
+            const bool take_max = (size == 32u) ? !upper : (dir_asc ? upper : !upper);
+            v = take_max ? max(v, o) : min(v, o);
+        }
+    }
+    return v;
+}
+
+// Merge sorted descending 64-element list (a[0..31], b[32..63]) with sorted descending 32-element list c.
+__device__ __forceinline__ void warp_merge_top64_with_32(uint64_t& a, uint64_t& b, uint64_t c_sorted, uint32_t lane) {
+    // 1. Merge b (32..63) with c_sorted -> keep top-32 as b_new
+    const uint64_t c_rev = __shfl_xor_sync(0xffffffffu, c_sorted, 31, 32);
+    uint64_t b_new = warp_bitonic_merge32_desc(max(b, c_rev), lane);
+    // 2. Merge a (0..31) with b_new -> hi (new 0..31) and lo (new 32..63)
+    const uint64_t b_rev = __shfl_xor_sync(0xffffffffu, b_new, 31, 32);
+    const uint64_t hi = max(a, b_rev);
+    const uint64_t lo = min(a, b_rev);
+    a = warp_bitonic_merge32_desc(hi, lane);
+    b = warp_bitonic_merge32_desc(lo, lane);
+}
+
+__global__ void topk_batch_stage1_kernel(const float* __restrict__ logits,
+                                         uint32_t vocab,
+                                         uint64_t* __restrict__ partials) {
+    const uint32_t tile = blockIdx.x;
+    const uint32_t row = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t slice = (vocab + kArgmaxTiles - 1u) / kArgmaxTiles;
+    const uint32_t i0 = tile * slice;
+    const uint32_t i1 = min(vocab, i0 + slice);
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+
+    uint64_t top_a = 0ull;
+    uint64_t top_b = 0ull;
+
+    for (uint32_t base = i0 + wid * 32u; base < i1; base += 256u) {
+        const uint32_t idx = base + lane;
+        const uint64_t k = (idx < i1) ? f32_id_order_key(lr[idx], idx) : 0ull;
+        const uint64_t thr = __shfl_sync(0xffffffffu, top_b, 31);
+        if (__any_sync(0xffffffffu, k > thr)) {
+            const uint64_t c_sorted = warp_bitonic_sort32_desc(k, lane);
+            warp_merge_top64_with_32(top_a, top_b, c_sorted, lane);
+        }
+    }
+
+    __shared__ uint64_t s_a[8][32];
+    __shared__ uint64_t s_b[8][32];
+    s_a[wid][lane] = top_a;
+    s_b[wid][lane] = top_b;
+    __syncthreads();
+
+    if (wid == 0u) {
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            warp_merge_top64_with_32(top_a, top_b, s_a[w][lane], lane);
+            warp_merge_top64_with_32(top_a, top_b, s_b[w][lane], lane);
+        }
+        uint64_t* dst = partials + (static_cast<size_t>(row) * kArgmaxTiles + tile) * 64u;
+        dst[lane] = top_a;
+        dst[32u + lane] = top_b;
+    }
+}
+
+__global__ void topk_batch_stage2_kernel(const uint64_t* __restrict__ partials,
+                                         uint32_t top_k,
+                                         int32_t* __restrict__ out_ids,
+                                         float* __restrict__ out_vals) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint64_t* row_p = partials + static_cast<size_t>(row) * kArgmaxTiles * 64u;
+
+    uint64_t top_a = row_p[wid * 64u + lane];
+    uint64_t top_b = row_p[wid * 64u + 32u + lane];
+    for (uint32_t t = wid + 8u; t < kArgmaxTiles; t += 8u) {
+        const uint64_t ka = row_p[t * 64u + lane];
+        const uint64_t kb = row_p[t * 64u + 32u + lane];
+        const uint64_t thr = __shfl_sync(0xffffffffu, top_b, 31);
+        if (__any_sync(0xffffffffu, ka > thr)) {
+            warp_merge_top64_with_32(top_a, top_b, ka, lane);
+            if (__any_sync(0xffffffffu, kb > __shfl_sync(0xffffffffu, top_b, 31))) {
+                warp_merge_top64_with_32(top_a, top_b, kb, lane);
+            }
+        }
+    }
+
+    __shared__ uint64_t s_a[8][32];
+    __shared__ uint64_t s_b[8][32];
+    s_a[wid][lane] = top_a;
+    s_b[wid][lane] = top_b;
+    __syncthreads();
+
+    if (wid == 0u) {
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            warp_merge_top64_with_32(top_a, top_b, s_a[w][lane], lane);
+            warp_merge_top64_with_32(top_a, top_b, s_b[w][lane], lane);
+        }
+        int32_t* id_dst = out_ids + static_cast<size_t>(row) * top_k;
+        float* val_dst = out_vals + static_cast<size_t>(row) * top_k;
+        if (lane < top_k) {
+            id_dst[lane] = order_key_to_id(top_a);
+            val_dst[lane] = order_key_to_f32(top_a);
+        }
+        if (32u + lane < top_k) {
+            id_dst[32u + lane] = order_key_to_id(top_b);
+            val_dst[32u + lane] = order_key_to_f32(top_b);
+        }
     }
 }
 
@@ -2089,6 +2290,44 @@ bool add_gated_shared_batch(float* routed_out_dev, const float* shared_out_dev,
 bool argmax_f32(const float* logits_dev, uint32_t n, int32_t* out_idx_dev, void* stream, std::string& err) {
     argmax_f32_kernel<<<1u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(logits_dev, n, out_idx_dev);
     return check_launch("argmax_f32", err);
+}
+
+bool argmax_batch_f32(const float* logits_dev,
+                      uint32_t batch,
+                      uint32_t vocab,
+                      void* scratch_dev,
+                      int32_t* out_ids_dev,
+                      void* stream,
+                      std::string& err) {
+    if (batch == 0u || vocab == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    auto* partials = static_cast<uint64_t*>(scratch_dev);
+    argmax_batch_stage1_kernel<<<dim3(kArgmaxTiles, batch), 256u, 0, cs>>>(logits_dev, vocab, partials);
+    if (!check_launch("argmax_batch_stage1", err)) return false;
+    argmax_batch_stage2_kernel<<<batch, kArgmaxTiles, 0, cs>>>(partials, out_ids_dev);
+    return check_launch("argmax_batch_stage2", err);
+}
+
+bool topk_batch_f32(const float* logits_dev,
+                    uint32_t batch,
+                    uint32_t vocab,
+                    uint32_t top_k,
+                    void* scratch_dev,
+                    int32_t* out_ids_dev,
+                    float* out_vals_dev,
+                    void* stream,
+                    std::string& err) {
+    if (batch == 0u || vocab == 0u) return true;
+    if (top_k == 0u || top_k > 64u) {
+        err = "topk_batch_f32 requires 1 <= top_k <= 64";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    auto* partials = static_cast<uint64_t*>(scratch_dev);
+    topk_batch_stage1_kernel<<<dim3(kArgmaxTiles, batch), 256u, 0, cs>>>(logits_dev, vocab, partials);
+    if (!check_launch("topk_batch_stage1", err)) return false;
+    topk_batch_stage2_kernel<<<batch, 256u, 0, cs>>>(partials, top_k, out_ids_dev, out_vals_dev);
+    return check_launch("topk_batch_stage2", err);
 }
 
 }  // namespace extensa::models::qwen4_moe::kernels

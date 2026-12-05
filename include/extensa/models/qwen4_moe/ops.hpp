@@ -446,4 +446,27 @@ bool add_gated_shared_batch(float* routed_out_dev,
 // Fast GPU argmax over vocab logits -> single int32_t token ID on device.
 bool argmax_f32(const float* logits_dev, uint32_t n, int32_t* out_idx_dev, void* stream, std::string& err);
 
+// Multi-CTA batched GPU argmax over `batch` rows of `vocab` logits (64 tiles/row across all SMs).
+// `scratch_dev` needs >= batch * 64 * 8 bytes (e.g., 4 KB for batch=8).
+bool argmax_batch_f32(const float* logits_dev,
+                      uint32_t batch,
+                      uint32_t vocab,
+                      void* scratch_dev,
+                      int32_t* out_ids_dev,
+                      void* stream,
+                      std::string& err);
+
+// Multi-CTA batched GPU top-K extraction (top_k <= 64, 64 tiles/row, warp ballot-filtered bitonic merge).
+// Eliminates 8 MB pageable logits D2H + CPU nth_element on sampled (temp > 0) decode!
+// `scratch_dev` needs >= batch * 64 * 64 * 8 bytes (256 KB for batch=8).
+bool topk_batch_f32(const float* logits_dev,
+                    uint32_t batch,
+                    uint32_t vocab,
+                    uint32_t top_k,
+                    void* scratch_dev,
+                    int32_t* out_ids_dev,
+                    float* out_vals_dev,
+                    void* stream,
+                    std::string& err);
+
 }  // namespace extensa::models::qwen4_moe::kernels

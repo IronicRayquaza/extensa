@@ -29,7 +29,7 @@
 
   <!-- Top Header -->
   <text x="36" y="46" class="sans title">extensa — Qwen4-35B-A3B (57B Total · NVFP4) on 8 GB RTX 5060 Laptop</text>
-  <text x="36" y="69" class="sans subtitle">Single-stream (c=1) · 7.4 GiB peak VRAM (2,982/10,240 slots) · Phase 7: 21.4 ms/round · Q6_32 + Direct-L1 TC + Mixed DFlash2 + GPU Prefill</text>
+  <text x="36" y="69" class="sans subtitle">Single-stream (c=1) · 128K context (3,074/10,240 VRAM slots) · Phase 8+9: Elastic Paged KV + Dynamic Draft + GPU Top-K + 172.7 tok/s mean</text>
 
   <!-- Legend Row -->
   <g transform="translate(36, 90)">
@@ -40,7 +40,7 @@
     <text x="187" y="10.5" class="sans legend-text">Phase 6 (8 GB 5060)</text>
 
     <rect x="342" y="0" width="12" height="12" rx="3" fill="#34d399"/>
-    <text x="361" y="10.5" class="sans legend-text">Phase 7 extensa (8 GB RTX 5060 Laptop)</text>
+    <text x="361" y="10.5" class="sans legend-text">Phase 9 extensa (8 GB 5060 · 128K ctx)</text>
 
     <line x1="654" y1="6" x2="674" y2="6" stroke="#fbbf24" stroke-width="2" stroke-dasharray="4 3"/>
     <text x="682" y="10.5" class="sans legend-text">Basalt DGX Spark 121 GiB (105.0)</text>
@@ -51,102 +51,102 @@
 
   <!-- ====================================================================== -->
   <!-- LEFT PANEL: DECODE THROUGHPUT (tok/s)                                  -->
-  <!-- Scale: x0 = 60, 1.78 px / tok/s (200 tok/s -> 356px -> x=416)          -->
-  <!--   105.0 -> 60 + 186.90 = 246.90   |   127.65 -> 60 + 227.22 = 287.22   -->
+  <!-- Scale: x0 = 60, 1.65 px / tok/s (200 tok/s -> 330px -> x=390)          -->
+  <!--   105.0 -> 60 + 173.25 = 233.25   |   127.65 -> 60 + 210.62 = 270.62   -->
   <!-- ====================================================================== -->
   <rect x="36" y="118" width="564" height="488" rx="12" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
-  <text x="60" y="148" class="sans panel-title">Decode Speed (Single Stream, c=1)</text>
+  <text x="60" y="148" class="sans panel-title">Decode Speed (Single Stream, c=1, 128K Ctx)</text>
   <text x="576" y="148" text-anchor="end" class="mono panel-unit">tok/s (higher is better)</text>
   <line x1="60" y1="162" x2="576" y2="162" stroke="#1f2937" stroke-width="1"/>
 
-  <!-- Gridlines (0, 50, 100, 150, 200 -> x = 60, 149, 238, 327, 416) -->
+  <!-- Gridlines (0, 50, 100, 150, 200 -> x = 60, 142.5, 225, 307.5, 390) -->
   <g stroke="#1c232e" stroke-width="1">
-    <line x1="60"  y1="178" x2="60"  y2="572"/>
-    <line x1="149" y1="178" x2="149" y2="572" stroke-dasharray="3 4"/>
-    <line x1="238" y1="178" x2="238" y2="572" stroke-dasharray="3 4"/>
-    <line x1="327" y1="178" x2="327" y2="572" stroke-dasharray="3 4"/>
-    <line x1="416" y1="178" x2="416" y2="572" stroke-dasharray="3 4"/>
+    <line x1="60"    y1="178" x2="60"    y2="572"/>
+    <line x1="142.5" y1="178" x2="142.5" y2="572" stroke-dasharray="3 4"/>
+    <line x1="225"   y1="178" x2="225"   y2="572" stroke-dasharray="3 4"/>
+    <line x1="307.5" y1="178" x2="307.5" y2="572" stroke-dasharray="3 4"/>
+    <line x1="390"   y1="178" x2="390"   y2="572" stroke-dasharray="3 4"/>
   </g>
-  <!-- Reference lines: Basalt DGX Spark 105.0 (x=246.9) & Basalt 5060 Ti 127.65 (x=287.2) -->
-  <line x1="246.9" y1="180" x2="246.9" y2="572" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.45"/>
-  <line x1="287.2" y1="180" x2="287.2" y2="572" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.45"/>
-  <text x="242" y="176" text-anchor="end" class="mono ref-amber">DGX 105</text>
-  <text x="292" y="176" text-anchor="start" class="mono ref-sky">5060Ti 128</text>
+  <!-- Reference lines: Basalt DGX Spark 105.0 (x=233.3) & Basalt 5060 Ti 127.65 (x=270.6) -->
+  <line x1="233.3" y1="180" x2="233.3" y2="572" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.45"/>
+  <line x1="270.6" y1="180" x2="270.6" y2="572" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.45"/>
+  <text x="228" y="176" text-anchor="end" class="mono ref-amber">DGX 105</text>
+  <text x="275" y="176" text-anchor="start" class="mono ref-sky">5060Ti 128</text>
 
-  <text x="60"  y="590" text-anchor="middle" class="mono axis-label">0</text>
-  <text x="149" y="590" text-anchor="middle" class="mono axis-label">50</text>
-  <text x="238" y="590" text-anchor="middle" class="mono axis-label">100</text>
-  <text x="327" y="590" text-anchor="middle" class="mono axis-label">150</text>
-  <text x="416" y="590" text-anchor="middle" class="mono axis-label">200</text>
+  <text x="60"    y="590" text-anchor="middle" class="mono axis-label">0</text>
+  <text x="142.5" y="590" text-anchor="middle" class="mono axis-label">50</text>
+  <text x="225"   y="590" text-anchor="middle" class="mono axis-label">100</text>
+  <text x="307.5" y="590" text-anchor="middle" class="mono axis-label">150</text>
+  <text x="390"   y="590" text-anchor="middle" class="mono axis-label">200</text>
 
   <!-- Group D1: Structured JSON (512 tok) -->
   <g transform="translate(0, 200)">
     <text x="60" y="0" class="sans group-label">Structured JSON (512 tok)</text>
-    <text x="234" y="0" class="sans group-sub">AL 4.43 · 22.9 ms/r · +28% vs 5060 Ti</text>
-    <rect x="60" y="8"  width="63.2"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="129" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="210.0" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="276" y="31" class="mono val-mid">118.0</text>
-    <rect x="60" y="36" width="347.0" height="18" rx="4" fill="#34d399"/>
-    <text x="414" y="49.5" class="mono val-accent">195.0 tok/s</text>
+    <text x="234" y="0" class="sans group-sub">AL 5.44 · 83.9% cache · +40% vs 5060 Ti</text>
+    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
+    <text x="125" y="17" class="mono val-muted">35.5</text>
+    <rect x="60" y="22" width="194.7" height="11" rx="2.5" fill="#3b82f6"/>
+    <text x="261" y="31" class="mono val-mid">118.0</text>
+    <rect x="60" y="36" width="351.5" height="18" rx="4" fill="#34d399"/>
+    <text x="418" y="49.5" class="mono val-accent">213.0 tok/s</text>
     <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">5.49×</text>
+    <text x="546" y="49" text-anchor="middle" class="mono pill-text">6.00×</text>
   </g>
 
-  <!-- Group D2: GSM8K Math (effort=low) -->
+  <!-- Group D2: Python Algorithms (512 tok) -->
   <g transform="translate(0, 276)">
-    <text x="60" y="0" class="sans group-label">GSM8K Math (effort=low)</text>
-    <text x="228" y="0" class="sans group-sub">AL 5.50 · exact $18 · 69.8% accept</text>
-    <rect x="60" y="8"  width="63.2"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="129" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="225.7" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="292" y="31" class="mono val-mid">126.8</text>
-    <rect x="60" y="36" width="346.4" height="18" rx="4" fill="#34d399"/>
-    <text x="414" y="49.5" class="mono val-accent">194.6 tok/s</text>
+    <text x="60" y="0" class="sans group-label">Python Algorithms (512 tok)</text>
+    <text x="242" y="0" class="sans group-sub">AL 4.86 · 83.5% cache · Dijkstra + A*</text>
+    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
+    <text x="125" y="17" class="mono val-muted">35.5</text>
+    <rect x="60" y="22" width="182.3" height="11" rx="2.5" fill="#3b82f6"/>
+    <text x="249" y="31" class="mono val-mid">110.5</text>
+    <rect x="60" y="36" width="338.7" height="18" rx="4" fill="#34d399"/>
+    <text x="405" y="49.5" class="mono val-accent">205.3 tok/s</text>
     <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">5.48×</text>
+    <text x="546" y="49" text-anchor="middle" class="mono pill-text">5.78×</text>
   </g>
 
-  <!-- Group D3: Python Algorithms (384 tok) -->
+  <!-- Group D3: GSM8K Math (effort=low) -->
   <g transform="translate(0, 352)">
-    <text x="60" y="0" class="sans group-label">Python Algorithms (384 tok)</text>
-    <text x="242" y="0" class="sans group-sub">AL 3.78 · 23.2 ms/r · Dijkstra + heapq</text>
-    <rect x="60" y="8"  width="63.2"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="129" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="196.7" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="263" y="31" class="mono val-mid">110.5</text>
-    <rect x="60" y="36" width="292.1" height="18" rx="4" fill="#34d399"/>
-    <text x="359" y="49.5" class="mono val-accent">164.1 tok/s</text>
+    <text x="60" y="0" class="sans group-label">GSM8K Math (effort=low)</text>
+    <text x="228" y="0" class="sans group-sub">AL 5.33 · exact $18 · 65.0% accept</text>
+    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
+    <text x="125" y="17" class="mono val-muted">35.5</text>
+    <rect x="60" y="22" width="209.2" height="11" rx="2.5" fill="#3b82f6"/>
+    <text x="275" y="31" class="mono val-mid">126.8</text>
+    <rect x="60" y="36" width="283.0" height="18" rx="4" fill="#34d399"/>
+    <text x="350" y="49.5" class="mono val-accent">171.5 tok/s</text>
     <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">4.62×</text>
+    <text x="546" y="49" text-anchor="middle" class="mono pill-text">4.83×</text>
   </g>
 
-  <!-- Group D4: C++20 Ring Buffer (512 tok) -->
+  <!-- Group D4: Technical Prose (512 tok) -->
   <g transform="translate(0, 428)">
-    <text x="60" y="0" class="sans group-label">C++20 Ring Buffer (512 tok)</text>
-    <text x="242" y="0" class="sans group-sub">AL 2.97 · 21.7 ms/r · +28% vs 5060 Ti</text>
-    <rect x="60" y="8"  width="63.2"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="129" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="144.5" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="210" y="31" class="mono val-mid">81.2</text>
-    <rect x="60" y="36" width="244.1" height="18" rx="4" fill="#34d399"/>
-    <text x="311" y="49.5" class="mono val-accent">137.1 tok/s</text>
+    <text x="60" y="0" class="sans group-label">Technical Prose (512 tok)</text>
+    <text x="234" y="0" class="sans group-sub">AL 3.06 · 22.0 ms/r · 84.1% cache</text>
+    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
+    <text x="125" y="17" class="mono val-muted">35.5</text>
+    <rect x="60" y="22" width="129.0" height="11" rx="2.5" fill="#3b82f6"/>
+    <text x="195" y="31" class="mono val-mid">78.2</text>
+    <rect x="60" y="36" width="230.1" height="18" rx="4" fill="#34d399"/>
+    <text x="297" y="49.5" class="mono val-accent">139.5 tok/s</text>
     <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">3.86×</text>
+    <text x="546" y="49" text-anchor="middle" class="mono pill-text">3.93×</text>
   </g>
 
-  <!-- Group D5: Technical Prose (384 tok) -->
+  <!-- Group D5: C++20 Ring Buffer (512 tok) -->
   <g transform="translate(0, 504)">
-    <text x="60" y="0" class="sans group-label">Technical Prose (384 tok)</text>
-    <text x="234" y="0" class="sans group-sub">AL 2.65 · 21.4 ms/r · beats 5060 Ti</text>
-    <rect x="60" y="8"  width="63.2"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="129" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="139.2" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="205" y="31" class="mono val-mid">78.2</text>
-    <rect x="60" y="36" width="221.7" height="18" rx="4" fill="#34d399"/>
-    <text x="289" y="49.5" class="mono val-accent">124.6 tok/s</text>
+    <text x="60" y="0" class="sans group-label">C++20 Ring Buffer (512 tok)</text>
+    <text x="242" y="0" class="sans group-sub">AL 2.97 · 22.2 ms/r · +25% vs 5060 Ti</text>
+    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
+    <text x="125" y="17" class="mono val-muted">35.5</text>
+    <rect x="60" y="22" width="134.0" height="11" rx="2.5" fill="#3b82f6"/>
+    <text x="200" y="31" class="mono val-mid">81.2</text>
+    <rect x="60" y="36" width="221.2" height="18" rx="4" fill="#34d399"/>
+    <text x="288" y="49.5" class="mono val-accent">134.1 tok/s</text>
     <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">3.51×</text>
+    <text x="546" y="49" text-anchor="middle" class="mono pill-text">3.78×</text>
   </g>
 
   <!-- ====================================================================== -->
@@ -154,7 +154,7 @@
   <!-- Scale: x0 = 768, 15.5 px / ms (18.1 ms -> 280.6px -> x=1048.6)         -->
   <!-- ====================================================================== -->
   <rect x="616" y="118" width="548" height="318" rx="12" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
-  <text x="640" y="148" class="sans panel-title">Per-Round Kernel Latency (Phase 5 → 7)</text>
+  <text x="640" y="148" class="sans panel-title">Per-Round Kernel Latency (Phase 5 → 9)</text>
   <text x="1140" y="148" text-anchor="end" class="mono panel-unit">ms/round (lower is better)</text>
   <line x1="640" y1="162" x2="1140" y2="162" stroke="#1f2937" stroke-width="1"/>
 
@@ -221,9 +221,9 @@
   <!-- Row 6: Rollback + lm_head summary line -->
   <line x1="640" y1="395" x2="1140" y2="395" stroke="#1f2937" stroke-width="1"/>
   <text x="640" y="418" class="sans footer-text">
-    <tspan class="footer-strong">Unprof:</tspan> 45.6 → 21.4 ms/r  ·
-    <tspan class="footer-strong">lm_head:</tspan> 1.15 ms (Q6_32)  ·
-    <tspan class="footer-strong">Commit+RB:</tspan> 0.04 ms
+    <tspan class="footer-strong">Sampled T=0.7:</tspan> 128.3 tok/s (GPU top-K)  ·
+    <tspan class="footer-strong">lm_head:</tspan> 1.15 ms  ·
+    <tspan class="footer-strong">Commit:</tspan> 0.04 ms
   </text>
 
   <!-- ====================================================================== -->
@@ -262,10 +262,10 @@
   <!-- Footer Strip -->
   <rect x="36" y="622" width="1128" height="36" rx="8" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
   <text x="600" y="644" text-anchor="middle" class="sans footer-text">
-    <tspan class="footer-strong">Weights:</tspan> Raw NVFP4 Safetensors (0 repacking)  ·
-    <tspan class="footer-strong">VRAM Cache:</tspan> 2,982 / 10,240 slots  ·
+    <tspan class="footer-strong">Context:</tspan> 128K Elastic Paged KV  ·
+    <tspan class="footer-strong">VRAM Cache:</tspan> 3,074 / 10,240 slots  ·
     <tspan class="footer-strong">Q6_32 Dense:</tspan> 358 GB/s  ·
-    <tspan class="footer-strong">Idle-Sleep:</tspan> 7.4 GiB → 0 MiB  ·
-    <tspan class="footer-strong">Tests:</tspan> 21/21 PASS
+    <tspan class="footer-strong">Multi-Chat LRU:</tspan> 1.5 GiB  ·
+    <tspan class="footer-strong">Tests:</tspan> 27/27 PASS
   </text>
 </svg>

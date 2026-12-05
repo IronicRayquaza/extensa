@@ -101,9 +101,13 @@ public:
     bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;
     bool restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err);
 
-    // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + [248044..248108) (0 extra VRAM, 3.5x faster!).
-    void set_draft_vocab_limit(uint32_t limit) { draft_vocab_limit_ = limit; }
+    // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + dynamic 512-token supplement (specials + prompt/history).
+    void set_draft_vocab_limit(uint32_t limit);
     uint32_t draft_vocab_limit() const { return draft_vocab_limit_; }
+    void reset_supplement();
+    void add_supplement_tokens(const int32_t* ids, uint32_t count);
+    uint32_t supplement_count() const { return supp_count_; }
+    bool using_gpu_selector() const { return use_gpu_selector_; }
 
     const DFlash2Config& config() const { return cfg_; }
     bool is_loaded() const { return loaded_; }
@@ -113,8 +117,20 @@ public:
     double load_sec() const { return load_sec_; }
 
     static constexpr uint32_t kMaxTapBatch = 32;
+    static constexpr uint32_t kMaxSuppTokens = 512;
+    static constexpr uint32_t kSpecialBase = 248044;
+    static constexpr uint32_t kSpecialCount = 64;
 
 private:
+    struct DraftGraphEntry {
+        void* exec{nullptr};
+        const void* lm_head{nullptr};
+        uint32_t eff_vocab{0};
+        const void* logits{nullptr};
+        const void* stream{nullptr};
+        bool gpu_sel{false};
+    };
+
     DFlash2Config cfg_{};
     bool loaded_{false};
     double load_sec_{0.0};
@@ -129,9 +145,16 @@ private:
     float* norm_{nullptr};
     std::vector<DFlash2LayerWeights> layers_;
 
-    // Selector codebooks kept in host RAM (0 MiB VRAM!)
-    std::vector<uint16_t> host_pred_cb_;  // BF16 [vocab, rank]
-    std::vector<uint16_t> host_succ_cb_;  // BF16 [vocab, rank]
+    // Selector codebooks kept in host RAM (0 MiB VRAM!):
+    // Prefer GPU-mapped pinned RAM so the GPU lazy selector reads ~60 KB/round directly inside draft_graph_exec_!
+    // Falls back gracefully to pageable host vectors + CPU selector on low-RAM machines.
+    void* h_pred_cb_mapped_{nullptr};
+    void* d_pred_cb_mapped_{nullptr};
+    void* h_succ_cb_mapped_{nullptr};
+    void* d_succ_cb_mapped_{nullptr};
+    bool use_gpu_selector_{false};
+    std::vector<uint16_t> host_pred_cb_;  // Fallback BF16 [vocab, rank]
+    std::vector<uint16_t> host_succ_cb_;  // Fallback BF16 [vocab, rank]
 
     // Contiguous BF16 sliding-window KV ring (zeroed/checkpointed as one slab)
     uint8_t* d_ring_base_{nullptr};
@@ -169,18 +192,28 @@ private:
     int32_t* h_cand_ids_{nullptr};
     float* h_cand_lp_{nullptr};
     float* h_sel_h_{nullptr};
-    int32_t* h_pos_{nullptr};
-    int32_t* d_pos_{nullptr};
+    int32_t* h_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
+    int32_t* d_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
+    int32_t* h_supp_ids_{nullptr};     // [kMaxSuppTokens]
+    uint32_t* h_supp_count_{nullptr};  // [1]
+    int32_t* d_supp_ids_{nullptr};     // [kMaxSuppTokens]
+    uint32_t* d_supp_count_{nullptr};  // [1]
+    int32_t* h_out_draft_{nullptr};    // [16] followed immediately by float h_out_probs_[16]
+    float* h_out_probs_{nullptr};      // [16]
+    int32_t* d_out_draft_{nullptr};    // [16] followed immediately by float d_out_probs_[16]
+    float* d_out_probs_{nullptr};      // [16]
 
-    // Cached CUDA Graph for the entire 5-layer draft + pruned/full lm_head + sel_h + D2H
-    void* draft_graph_exec_{nullptr};
-    const void* graph_lm_head_key_{nullptr};
-    uint32_t graph_vocab_limit_key_{0};
-    const void* graph_logits_key_{nullptr};
-    const void* graph_stream_key_{nullptr};
+    // Dynamic per-sequence supplement state (specials + prompt/history tokens >= draft_vocab_limit_)
+    std::vector<uint8_t> supp_bitset_;
+    uint32_t supp_count_{0};
+    uint32_t supp_ring_cursor_{kSpecialCount};
+    bool supp_dirty_{true};
+
+    // Cached CUDA Graphs for up to 4 (eff_vocab, selector_mode) configurations (instant switching, zero recapture!)
+    std::vector<DraftGraphEntry> draft_graphs_;
     const void* mask_init_emb_key_{nullptr};
-    uint32_t draft_vocab_limit_{81920};  // Pruned [0..81920) + special [248044..248108) (includes ```/fraction, 0.60 ms, 0 extra VRAM!)
-    float* d_sp_logits_{nullptr};        // [block, 64] special-token logits scratch
+    uint32_t draft_vocab_limit_{81920};  // Pruned [0..81920) + dynamic 512-token supplement (specials + prompt/history)
+    float* d_sp_logits_{nullptr};        // [block, kMaxSuppTokens] dynamic supplement logits scratch
 };
 
 // CUDA kernels used by DFlash2Drafter (also exported for unit testing).
@@ -291,7 +324,27 @@ bool topk_logprobs(const float* logits_dev,
                    std::string& err,
                    const float* sp_logits_dev = nullptr,
                    uint32_t sp_id_base = 0,
-                   uint32_t sp_count = 0);
+                   uint32_t sp_count = 0,
+                   const int32_t* sp_ids_dev = nullptr,
+                   const uint32_t* sp_count_dev = nullptr,
+                   uint32_t total_vocab = 0);
+
+// GPU lazy rank-256 bilinear candidate path selector (1 block x 256 threads):
+// Reads ONLY the ~119 needed BF16 rows (~60.9 KB) from GPU-mapped pinned host codebooks inside draft_graph_exec_!
+bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
+                                const float* cand_lp_dev,
+                                const float* sel_h_dev,
+                                const uint16_t* pred_cb_dev,
+                                const uint16_t* succ_cb_dev,
+                                const int32_t* anchor_tok_dev,
+                                uint32_t n_pos,
+                                uint32_t top_k,
+                                uint32_t rank,
+                                uint32_t vocab_size,
+                                int32_t* out_tokens_dev,
+                                float* out_probs_dev,
+                                void* stream,
+                                std::string& err);
 
 }  // namespace dflash2_kernels
 

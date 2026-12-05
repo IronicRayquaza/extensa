@@ -3517,6 +3517,110 @@ gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
     }
 }
 
+// CUDA-Graph-safe indirect-row Q6Block1024 Blackwell FP16 TC GEMV (16 gathered rows/block, 4-warp Split-K).
+// Reads *n_rows_dev at runtime so the grid is fixed to ceil(max_rows / 16) and unused tail blocks exit immediately.
+__global__ void __launch_bounds__(128)
+gemv_q6_tc_batch8_gather_kernel(const uint8_t* __restrict__ blocks,
+                                const float* __restrict__ r_scales,
+                                const int32_t* __restrict__ row_ids,
+                                const uint32_t* __restrict__ n_rows_dev,
+                                const float* __restrict__ x,
+                                float* __restrict__ y,
+                                uint32_t batch,
+                                uint32_t max_rows,
+                                uint32_t total_rows,
+                                uint32_t cols) {
+    const uint32_t n_rows = min(max_rows, *n_rows_dev);
+    const uint32_t row0 = blockIdx.x * 16u;
+    if (row0 >= n_rows) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+    const bool r0_ok = (r0 < n_rows);
+    const bool r1_ok = (r1 < n_rows);
+    const int32_t id0 = r0_ok ? row_ids[r0] : 0;
+    const int32_t id1 = r1_ok ? row_ids[r1] : 0;
+    const uint32_t r0_s = (id0 >= 0 && static_cast<uint32_t>(id0) < total_rows) ? static_cast<uint32_t>(id0) : 0u;
+    const uint32_t r1_s = (id1 >= 0 && static_cast<uint32_t>(id1) < total_rows) ? static_cast<uint32_t>(id1) : 0u;
+
+    const uint32_t nblk = cols >> 10;
+    const auto* blk_r0 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r0_s) * nblk * 800ull);
+    const auto* blk_r1 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r1_s) * nblk * 800ull);
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint32_t blk = 0; blk < nblk; ++blk) {
+        const Q6Block1024Pod* bp0 = blk_r0 + blk;
+        const Q6Block1024Pod* bp1 = blk_r1 + blk;
+        const uint2 gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+        const uint2 gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
+
+        for (uint32_t p = warp; p < 8u; p += 4u) {
+            const uint32_t src_lane = (g << 2) | (p >> 1);
+            const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+            const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+            const uint2 hi0_ab = bp0->hi_pair[p * 4u + c];
+            const uint2 hi1_ab = bp1->hi_pair[p * 4u + c];
+            const uint2 lo0_a = bp0->lo[p * 8u + c];
+            const uint2 lo1_a = bp1->lo[p * 8u + c];
+            const uint2 lo0_b = bp0->lo[p * 8u + 4u + c];
+            const uint2 lo1_b = bp1->lo[p * 8u + 4u + c];
+
+            {
+                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                if (g < batch) load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u, xv0, xv1);
+                const uint32_t sh = (c >> 1) * 8u;
+                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, xv0, xv1);
+            }
+            {
+                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                if (g < batch) load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u, xv0, xv1);
+                const uint32_t sh = (2u + (c >> 1)) * 8u;
+                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
+            }
+        }
+    }
+
+    __shared__ float s_red[4][16][8];
+    const uint32_t col0 = 2u * c, col1 = 2u * c + 1u;
+    s_red[warp][g][col0] = d[0];
+    s_red[warp][g][col1] = d[1];
+    s_red[warp][g + 8u][col0] = d[2];
+    s_red[warp][g + 8u][col1] = d[3];
+    __syncthreads();
+
+    if (warp == 0) {
+        if (r0_ok) {
+            const float sc0 = r_scales[r0_s];
+            if (col0 < batch)
+                y[static_cast<size_t>(col0) * max_rows + r0] =
+                    (s_red[0][g][col0] + s_red[1][g][col0] + s_red[2][g][col0] + s_red[3][g][col0]) * sc0;
+            if (col1 < batch)
+                y[static_cast<size_t>(col1) * max_rows + r0] =
+                    (s_red[0][g][col1] + s_red[1][g][col1] + s_red[2][g][col1] + s_red[3][g][col1]) * sc0;
+        }
+        if (r1_ok) {
+            const float sc1 = r_scales[r1_s];
+            if (col0 < batch)
+                y[static_cast<size_t>(col0) * max_rows + r1] =
+                    (s_red[0][g + 8u][col0] + s_red[1][g + 8u][col0] + s_red[2][g + 8u][col0] + s_red[3][g + 8u][col0]) * sc1;
+            if (col1 < batch)
+                y[static_cast<size_t>(col1) * max_rows + r1] =
+                    (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
+        }
+    }
+}
+
 }  // namespace
 
 bool gemv_nvfp4(const Nvfp4Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err) {
@@ -3627,6 +3731,39 @@ bool gemv_q6_batch(const Q6Matrix& w,
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("gemv_q6_batch launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+bool gemv_q6_gather_batch(const Q6Matrix& w,
+                          const int32_t* row_ids_dev,
+                          const uint32_t* n_rows_dev,
+                          uint32_t max_rows,
+                          const float* x_dev,
+                          float* y_dev,
+                          uint32_t batch,
+                          void* stream,
+                          std::string& err) {
+    if (batch == 0 || max_rows == 0) return true;
+    if ((w.cols & 1023u) != 0) {
+        err = "gemv_q6_gather_batch requires cols % 1024 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t grid = (max_rows + 15u) / 16u;
+    uint32_t off = 0;
+    while (off < batch) {
+        const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+        const float* xb = x_dev + static_cast<size_t>(off) * w.cols;
+        float* yb = y_dev + static_cast<size_t>(off) * max_rows;
+        gemv_q6_tc_batch8_gather_kernel<<<grid, 128u, 0, cs>>>(
+            w.blocks, w.row_scales, row_ids_dev, n_rows_dev, xb, yb, b, max_rows, w.rows, w.cols);
+        off += b;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("gemv_q6_gather_batch launch: ") + cudaGetErrorString(e);
         return false;
     }
     return true;

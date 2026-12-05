@@ -169,6 +169,14 @@ private:
     int32_t prev_tok2_{-1};
     std::vector<int32_t> history_tokens_;
 
+    // Phase 9B O(1) full-history 6-gram + 4-gram suffix lookup tables (512 KB total, covers full 128K context!)
+    static constexpr uint32_t kNgramHashSize = 65536;
+    std::vector<int32_t> ngram6_pos_;
+    std::vector<int32_t> ngram4_pos_;
+    void ngram_clear();
+    void ngram_index_range(size_t begin_idx, size_t end_idx);
+    void ngram_rebuild();
+
     // Phase 8 Elastic Demand-Paged KV + Host-Paged Cold KV helpers
     bool ensure_kv_pages(uint32_t needed_tokens, std::string& err);
     bool release_kv_pages(std::string& err);
@@ -207,6 +215,8 @@ private:
     void* ev_b_{nullptr};
     bool profile_{false};
     uint32_t spec_window_{8};
+    uint32_t draft_oov_rej_{0};
+    uint32_t draft_oov_rounds_{0};
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;
@@ -390,6 +400,9 @@ private:
     std::vector<uint8_t> miss_seen_bit_;  // 2-hit admission filter once cache is full (stops cold memcpy thrash!)
     std::vector<float> expert_lrfu_;      // Aging LRFU priority score per expert (decayed by 0.96x every 32 steps)
     std::vector<double> expert_session_hits_;  // Cumulative session hits for warm-profile learning
+    std::array<float, Qwen4A3BShape::kNumLayers> layer_cpu_ewma_{};
+    std::array<float, Qwen4A3BShape::kNumLayers> layer_cpu_weight_{};
+    uint64_t layer_crit_rounds_{0};
     uint64_t lrfu_step_counter_{0};
     uint32_t free_slot_cursor_{0};
     uint32_t clock_hand_{0};

@@ -230,8 +230,26 @@ bool Qwen4Weights::load(const std::string& model_dir,
                        ple.head_vocab_sizes.data(), sizeof(ple.head_vocab_sizes))) return false;
         if (!read_meta("model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
                        ple.layer_multipliers.data(), sizeof(ple.layer_multipliers))) return false;
-        if (!read_meta("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale",
-                       &ple.weight_scale, sizeof(ple.weight_scale))) return false;
+        {
+            // SPEC-09 C1: Support both F32 (4 B) and BF16 (2 B, Integral-Inference) PLE weight_scale!
+            const std::string ws_name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+            const TensorInfo* ws_t = ar.find(ws_name);
+            if (!ws_t) {
+                err = "missing PLE metadata tensor: " + ws_name;
+                return false;
+            }
+            if (ws_t->dtype == DType::F32 && ws_t->nbytes == sizeof(float)) {
+                if (!ar.read_tensor(*ws_t, &ple.weight_scale, err)) return false;
+            } else if (ws_t->dtype == DType::BF16 && ws_t->nbytes == sizeof(uint16_t)) {
+                uint16_t bf16_bits = 0;
+                if (!ar.read_tensor(*ws_t, &bf16_bits, err)) return false;
+                const uint32_t f32_bits = static_cast<uint32_t>(bf16_bits) << 16;
+                std::memcpy(&ple.weight_scale, &f32_bits, sizeof(float));
+            } else {
+                err = "unsupported dtype/size for PLE weight_scale: " + ws_name;
+                return false;
+            }
+        }
 
         if (!ple.io.init(ple_paths, /*queue_depth=*/128, direct_io_ple, err)) return false;
     }

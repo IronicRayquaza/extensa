@@ -352,9 +352,16 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     miss_seen_bit_.assign(S::kTotalExperts, 0);
     expert_lrfu_.assign(S::kTotalExperts, 0.0f);
     expert_session_hits_.assign(S::kTotalExperts, 0.0);
+    layer_cpu_ewma_.fill(0.0f);
+    layer_cpu_weight_.fill(1.0f);
+    layer_crit_rounds_ = 0;
     lrfu_step_counter_ = 0;
     free_slot_cursor_ = 0;
     clock_hand_ = 0;
+
+    // 5b. Initialize O(1) full-history 6-gram + 4-gram suffix hash tables (512 KB total)
+    ngram6_pos_.assign(kNgramHashSize, -1);
+    ngram4_pos_.assign(kNgramHashSize, -1);
 
     // 6. Initialize direct-mapped in-RAM PLE row cache (8 MiB)
     ple_cache_tags_.assign(kPleCacheEntries, UINT64_MAX);
@@ -473,11 +480,61 @@ bool Qwen4Engine::release_kv_pages(std::string& err) {
     return true;
 }
 
+namespace {
+inline uint32_t hash_ngram4_key(int32_t a, int32_t b, int32_t c, int32_t d, uint32_t mask) {
+    uint64_t h = static_cast<uint32_t>(a);
+    h = (h * 0x9E3779B97F4A7C15ull) ^ static_cast<uint32_t>(b);
+    h = (h * 0xBF58476D1CE4E5B9ull) ^ static_cast<uint32_t>(c);
+    h = (h * 0x94D049BB133111EBull) ^ static_cast<uint32_t>(d);
+    h ^= h >> 30;
+    return static_cast<uint32_t>(h) & mask;
+}
+inline uint32_t hash_ngram6_key(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e, int32_t f, uint32_t mask) {
+    uint64_t h = hash_ngram4_key(a, b, c, d, 0xFFFFFFFFu);
+    h = (h * 0x9E3779B97F4A7C15ull) ^ static_cast<uint32_t>(e);
+    h = (h * 0xBF58476D1CE4E5B9ull) ^ static_cast<uint32_t>(f);
+    h ^= h >> 30;
+    return static_cast<uint32_t>(h) & mask;
+}
+}  // namespace
+
+void Qwen4Engine::ngram_clear() {
+    std::fill(ngram6_pos_.begin(), ngram6_pos_.end(), -1);
+    std::fill(ngram4_pos_.begin(), ngram4_pos_.end(), -1);
+}
+
+void Qwen4Engine::ngram_index_range(size_t begin_idx, size_t end_idx) {
+    if (ngram6_pos_.empty()) return;
+    constexpr uint32_t kMask = kNgramHashSize - 1u;
+    const size_t n = std::min(end_idx, history_tokens_.size());
+    for (size_t i = begin_idx; i < n; ++i) {
+        if (i >= 3u) {
+            const uint32_t h4 = hash_ngram4_key(history_tokens_[i - 3u], history_tokens_[i - 2u],
+                                                history_tokens_[i - 1u], history_tokens_[i], kMask);
+            ngram4_pos_[h4] = static_cast<int32_t>(i);
+        }
+        if (i >= 5u) {
+            const uint32_t h6 = hash_ngram6_key(history_tokens_[i - 5u], history_tokens_[i - 4u],
+                                                history_tokens_[i - 3u], history_tokens_[i - 2u],
+                                                history_tokens_[i - 1u], history_tokens_[i], kMask);
+            ngram6_pos_[h6] = static_cast<int32_t>(i);
+        }
+    }
+}
+
+void Qwen4Engine::ngram_rebuild() {
+    ngram_clear();
+    ngram_index_range(0u, history_tokens_.size());
+}
+
 bool Qwen4Engine::reset(std::string& err) {
     pos_ = 0;
     prev_tok1_ = -1;
     prev_tok2_ = -1;
+    draft_oov_rej_ = 0;
+    draft_oov_rounds_ = 0;
     history_tokens_.clear();
+    ngram_clear();
     if (!release_kv_pages(err)) return false;
     if (!cuda_memset_zero_async(d_state_base_, state_zero_bytes_, stream_, err)) return false;
     if (drafter_) {
@@ -566,6 +623,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
         if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err)) return false;
     }
     history_tokens_ = cp.tokens;
+    ngram_rebuild();
     pos_ = cp.pos;
     prev_tok1_ = cp.prev_tok1;
     prev_tok2_ = cp.prev_tok2;
@@ -574,7 +632,11 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     if (!cuda_copy_h2d_async(d_state_base_, cp.state_bytes.data(), state_zero_bytes_, stream_, err)) return false;
     if (drafter_) {
         if (!drafter_->restore_ring_checkpoint(cp.dflash_ring_bytes, stream_, err)) return false;
+        drafter_->reset_supplement();
+        drafter_->add_supplement_tokens(history_tokens_.data(), static_cast<uint32_t>(history_tokens_.size()));
     }
+    draft_oov_rej_ = 0;
+    draft_oov_rounds_ = 0;
     for (uint32_t p = 0; p < cp.kv_pages; ++p) {
         if (kv_pages_[p].in_vram) {
             if (!cuda_copy_h2d_async(kv_pages_[p].dev_ptr, cp.kv_page_data[p].data(), KV::kPageBytes, stream_, err))
@@ -1247,7 +1309,9 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
     }
 
     ++pos_;
+    const size_t old_hist = history_tokens_.size();
     history_tokens_.push_back(token_id);
+    ngram_index_range(old_hist, history_tokens_.size());
     ++stats_.tokens_processed;
     return true;
 }
@@ -1369,14 +1433,25 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     if (layer_idx == 0 && (++lrfu_step_counter_ & 31ull) == 0) {
         for (float& s : expert_lrfu_) s *= 0.96f;
     }
+    if (layer_idx == 0 && (++layer_crit_rounds_ & 15ull) == 0) {
+        float sum_ewma = 0.0f;
+        for (float v : layer_cpu_ewma_) sum_ewma += v;
+        const float mean_ewma = sum_ewma / static_cast<float>(S::kNumLayers);
+        if (mean_ewma > 1e-4f) {
+            for (uint32_t li = 0; li < S::kNumLayers; ++li) {
+                layer_cpu_weight_[li] = std::clamp(layer_cpu_ewma_[li] / mean_ewma, 0.65f, 2.25f);
+            }
+        }
+    }
 
+    const float layer_lrfu_inc = layer_cpu_weight_[layer_idx];
     for (uint32_t t = 0; t < batch; ++t) {
         uint32_t n_hit = 0;
         uint32_t n_miss = 0;
         for (uint32_t k = 0; k < S::kTopK; ++k) {
             const uint32_t e = static_cast<uint32_t>(h_b_ids_[t * S::kTopK + k]);
             const uint32_t gid = layer_idx * S::kNumExperts + e;
-            expert_lrfu_[gid] += 1.0f;
+            expert_lrfu_[gid] += layer_lrfu_inc;
             expert_session_hits_[gid] += 1.0;
             const int32_t slot = expert_to_slot_[gid];
             if (slot >= 0) {
@@ -1466,8 +1541,12 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                      S::kUpDataOff, S::kUpScaleOff,
                                      S::kDownDataOff, S::kDownScaleOff,
                                      S::kMetaOff);
-        stats_.miss_h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
+        const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
+        stats_.miss_h2d_ms += cpu_ms;
+        layer_cpu_ewma_[layer_idx] = 0.90f * layer_cpu_ewma_[layer_idx] + 0.10f * static_cast<float>(cpu_ms);
         if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+    } else {
+        layer_cpu_ewma_[layer_idx] *= 0.90f;
     }
 
     // 5. Fuse GPU hits + CPU misses + gated shared expert for ALL tokens in ONE launch!
@@ -1908,7 +1987,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     }
 
     pos_ += static_cast<int32_t>(batch);
+    const size_t old_hist = history_tokens_.size();
     for (uint32_t t = 0; t < batch; ++t) history_tokens_.push_back(token_ids[t]);
+    if (!verify_mode) ngram_index_range(old_hist, history_tokens_.size());
     stats_.tokens_processed += batch;
     return true;
 }
@@ -1961,44 +2042,61 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t rem_ctx = static_cast<uint32_t>(max_ctx_ - static_cast<uint32_t>(pos_));
     const uint32_t max_V = std::min<uint32_t>({B, max_new_tokens, rem_ctx});
 
-    // 1. Zero-latency 6-gram Prompt/History Lookup: only trigger on exact 6-token matches
-    //    (avoids false positives on repeated JSON/table keys where values change, while still
-    //    giving 0-ms drafts on verbatim code/prompt spans!).
+    // 1. O(1) Full-History 6-gram + 4-gram Suffix Hash Lookup across ALL committed context (up to 128K!):
+    //    Gives 0.00 ms drafts on verbatim code, RAG quotes, repeated spans, and long-context editing!
     int32_t draft_ids[16]{};
     float draft_probs[16]{};
     uint32_t V = max_V;
     bool ngram_hit = false;
-    if (max_V >= 5u && history_tokens_.size() >= 12u) {
+    if (max_V >= 4u && history_tokens_.size() >= 12u) {
         const size_t n = history_tokens_.size();
+        constexpr uint32_t kMask = kNgramHashSize - 1u;
         const int32_t t1 = history_tokens_[n - 1];
         const int32_t t2 = history_tokens_[n - 2];
         const int32_t t3 = history_tokens_[n - 3];
         const int32_t t4 = history_tokens_[n - 4];
         const int32_t t5 = history_tokens_[n - 5];
-        const size_t min_i = (n > 4096u) ? (n - 4096u) : 5u;
-        for (size_t i = n - 6u; i >= min_i; --i) {
-            if (history_tokens_[i] == anchor_tok &&
-                history_tokens_[i - 1] == t1 &&
-                history_tokens_[i - 2] == t2 &&
-                history_tokens_[i - 3] == t3 &&
-                history_tokens_[i - 4] == t4 &&
-                history_tokens_[i - 5] == t5) {
-                const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(max_V - 1u, n - 1u - i));
-                if (avail >= 4u) {
-                    uint32_t take = 0;
-                    for (uint32_t k = 0; k < avail; ++k) {
-                        const int32_t cand = history_tokens_[i + 1u + k];
-                        if (cand == S::kEosTokenId || cand == S::kEotTokenId) break;
-                        draft_ids[take++] = cand;
-                    }
-                    if (take >= 4u) {
-                        V = take + 1u;
-                        ngram_hit = true;
-                    }
-                }
-                break;
+
+        auto try_extract = [&](int32_t match_pos, uint32_t min_take) -> bool {
+            if (match_pos < 0) return false;
+            const size_t i = static_cast<size_t>(match_pos);
+            if (i + min_take >= n) return false;
+            const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(max_V - 1u, n - 1u - i));
+            if (avail < min_take) return false;
+            uint32_t take = 0;
+            for (uint32_t k = 0; k < avail; ++k) {
+                const int32_t cand = history_tokens_[i + 1u + k];
+                if (cand == S::kEosTokenId || cand == S::kEotTokenId) break;
+                draft_ids[take++] = cand;
             }
-            if (i == min_i) break;
+            if (take >= min_take) {
+                V = take + 1u;
+                return true;
+            }
+            return false;
+        };
+
+        // 1a. Exact 6-gram O(1) probe across full history
+        const int32_t p6 = ngram6_pos_[hash_ngram6_key(t5, t4, t3, t2, t1, anchor_tok, kMask)];
+        if (p6 >= 5 && static_cast<size_t>(p6) + 3u < n &&
+            history_tokens_[p6] == anchor_tok &&
+            history_tokens_[p6 - 1] == t1 &&
+            history_tokens_[p6 - 2] == t2 &&
+            history_tokens_[p6 - 3] == t3 &&
+            history_tokens_[p6 - 4] == t4 &&
+            history_tokens_[p6 - 5] == t5) {
+            ngram_hit = try_extract(p6, 3u);
+        }
+        // 1b. Exact 4-gram O(1) probe on long-context (>= 256 tok), requiring >= 4 continuation tokens
+        if (!ngram_hit && max_V >= 5u && n >= 256u) {
+            const int32_t p4 = ngram4_pos_[hash_ngram4_key(t3, t2, t1, anchor_tok, kMask)];
+            if (p4 >= 3 && static_cast<size_t>(p4) + 6u < n &&
+                history_tokens_[p4] == anchor_tok &&
+                history_tokens_[p4 - 1] == t1 &&
+                history_tokens_[p4 - 2] == t2 &&
+                history_tokens_[p4 - 3] == t3) {
+                ngram_hit = try_extract(p4, 4u);
+            }
         }
     }
 
@@ -2048,12 +2146,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     int32_t bonus_tok = -1;
 
     if (is_greedy) {
-        // Exact lossless greedy verification on GPU (32-byte D2H!)
-        for (uint32_t r = 0; r < V; ++r) {
-            if (!kernels::argmax_f32(d_logits_ + static_cast<size_t>(r) * S::kVocabSize, S::kVocabSize,
-                                     d_verify_argmax_ids_ + r, stream_, err)) {
-                return false;
-            }
+        // SPEC-09 C3: Multi-CTA batched GPU argmax across all SMs (25 us total + 32-byte D2H!)
+        if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_, stream_, err)) {
+            return false;
         }
         if (!cuda_copy_d2h_async(h_verify_argmax_ids_, d_verify_argmax_ids_, V * sizeof(int32_t), stream_, err))
             return false;
@@ -2072,39 +2167,68 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
     } else {
         // Exact lossless speculative rejection sampling for deterministic point-mass drafter q(d)=1:
-        // Accept draft `d` with prob p(d); on reject, sample from p(x) with p(d)=0 renormalized!
-        std::vector<float> all_logits(static_cast<size_t>(V) * S::kVocabSize);
-        if (!cuda_copy_d2h_async(all_logits.data(), d_logits_, all_logits.size() * sizeof(float), stream_, err))
-            return false;
-        if (!cuda_stream_sync(stream_, err)) return false;
+        // Fast GPU top-K path (SPEC-09 B): extracts top-K on GPU (<= 4 KB D2H instead of 8 MB pageable D2H + CPU sort!)
+        const uint32_t eff_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
+                                   ? static_cast<uint32_t>(params.top_k)
+                                   : 64u;
+        const bool use_gpu_topk = (params.temperature > 0.0f && params.repetition_penalty == 1.0f && eff_k <= 64u);
+
+        std::vector<int32_t> gpu_top_ids;
+        std::vector<float> gpu_top_vals;
+        std::vector<float> all_logits;
+        if (use_gpu_topk) {
+            auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
+            auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
+            if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
+                                         stream_, err)) {
+                return false;
+            }
+            gpu_top_ids.resize(static_cast<size_t>(V) * eff_k);
+            gpu_top_vals.resize(static_cast<size_t>(V) * eff_k);
+            if (!cuda_copy_d2h_async(gpu_top_ids.data(), d_tk_ids, gpu_top_ids.size() * sizeof(int32_t), stream_, err))
+                return false;
+            if (!cuda_copy_d2h_async(gpu_top_vals.data(), d_tk_vals, gpu_top_vals.size() * sizeof(float), stream_, err))
+                return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+        } else {
+            all_logits.resize(static_cast<size_t>(V) * S::kVocabSize);
+            if (!cuda_copy_d2h_async(all_logits.data(), d_logits_, all_logits.size() * sizeof(float), stream_, err))
+                return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+        }
 
         std::vector<int32_t> cur_recent = recent_tokens;
         auto build_dist = [&](uint32_t r, std::vector<std::pair<float, int32_t>>& dist_out) {
-            float* lr = all_logits.data() + static_cast<size_t>(r) * S::kVocabSize;
-            if (params.repetition_penalty != 1.0f) {
-                const float rp = params.repetition_penalty;
-                for (int32_t t : cur_recent) {
-                    if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
-                        lr[t] = (lr[t] > 0.0f) ? (lr[t] / rp) : (lr[t] * rp);
+            if (use_gpu_topk) {
+                dist_out.resize(eff_k);
+                const size_t base = static_cast<size_t>(r) * eff_k;
+                for (uint32_t i = 0; i < eff_k; ++i) {
+                    dist_out[i] = {gpu_top_vals[base + i], gpu_top_ids[base + i]};
+                }
+            } else {
+                float* lr = all_logits.data() + static_cast<size_t>(r) * S::kVocabSize;
+                if (params.repetition_penalty != 1.0f) {
+                    const float rp = params.repetition_penalty;
+                    for (int32_t t : cur_recent) {
+                        if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
+                            lr[t] = (lr[t] > 0.0f) ? (lr[t] / rp) : (lr[t] * rp);
+                        }
                     }
                 }
+                if (params.temperature <= 0.0f) {
+                    const int32_t best = static_cast<int32_t>(std::max_element(lr, lr + S::kVocabSize) - lr);
+                    dist_out = {{1.0f, best}};
+                    return;
+                }
+                dist_out.clear();
+                dist_out.reserve(S::kVocabSize);
+                for (uint32_t i = 0; i < S::kVocabSize; ++i) dist_out.emplace_back(lr[i], static_cast<int32_t>(i));
+                std::nth_element(dist_out.begin(), dist_out.begin() + eff_k, dist_out.end(),
+                                 [](const auto& a, const auto& b) { return a.first > b.first; });
+                dist_out.resize(eff_k);
+                std::sort(dist_out.begin(), dist_out.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
             }
-            if (params.temperature <= 0.0f) {
-                const int32_t best = static_cast<int32_t>(std::max_element(lr, lr + S::kVocabSize) - lr);
-                dist_out = {{1.0f, best}};
-                return;
-            }
-            const uint32_t k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
-                                   ? static_cast<uint32_t>(params.top_k)
-                                   : 64u;
-            dist_out.clear();
-            dist_out.reserve(S::kVocabSize);
-            for (uint32_t i = 0; i < S::kVocabSize; ++i) dist_out.emplace_back(lr[i], static_cast<int32_t>(i));
-            std::nth_element(dist_out.begin(), dist_out.begin() + k, dist_out.end(),
-                             [](const auto& a, const auto& b) { return a.first > b.first; });
-            dist_out.resize(k);
-            std::sort(dist_out.begin(), dist_out.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
             const float inv_t = 1.0f / params.temperature;
             const float ml = dist_out[0].first;
             float sum = 0.0f;
@@ -2115,8 +2239,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             for (auto& pr : dist_out) pr.first /= sum;
             if (params.top_p < 1.0f) {
                 float cum = 0.0f;
-                uint32_t cut = k;
-                for (uint32_t i = 0; i < k; ++i) {
+                uint32_t cut = eff_k;
+                for (uint32_t i = 0; i < eff_k; ++i) {
                     cum += dist_out[i].first;
                     if (cum >= params.top_p) { cut = i + 1u; break; }
                 }
@@ -2201,6 +2325,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 return false;
             }
         }
+        ngram_index_range(base_hist_size, base_hist_size + accepted);
         stats_.prof_dflash_rollback_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
     }
 
@@ -2208,6 +2333,28 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const auto t_c0 = Clock::now();
     if (!drafter_->commit(accepted, base_pos, stream_, err)) return false;
     stats_.prof_dflash_commit_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_c0).count();
+
+    // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
+    if (drafter_) {
+        const uint32_t cur_lim = drafter_->draft_vocab_limit();
+        if (cur_lim > 0u && !std::getenv("EXTENSA_DRAFT_VOCAB")) {
+            ++draft_oov_rounds_;
+            if (!stopped_on_draft_eos && matched_drafts < n_draft_verify &&
+                bonus_tok >= static_cast<int32_t>(cur_lim) &&
+                bonus_tok < static_cast<int32_t>(DFlash2Drafter::kSpecialBase)) {
+                ++draft_oov_rej_;
+            }
+            if (draft_oov_rounds_ >= 24u) {
+                if (draft_oov_rej_ >= 10u) {
+                    const uint32_t next_lim = (cur_lim < 81920u) ? 81920u : 0u;
+                    drafter_->set_draft_vocab_limit(next_lim);
+                }
+                draft_oov_rej_ = 0;
+                draft_oov_rounds_ = 0;
+            }
+        }
+        drafter_->add_supplement_tokens(out_tokens.data(), static_cast<uint32_t>(out_tokens.size()));
+    }
 
     ++stats_.spec_rounds;
     stats_.spec_drafted += n_draft_verify;
@@ -2921,12 +3068,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     }
 
     pos_ += static_cast<int32_t>(batch);
+    const size_t old_hist = history_tokens_.size();
     history_tokens_.insert(history_tokens_.end(), token_ids, token_ids + batch);
+    ngram_index_range(old_hist, history_tokens_.size());
     return true;
 }
 
 bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool compute_last_logits, std::string& err) {
-    // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 80K+special for English/code/math!
+    // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 32K + dynamic 512-token supplement otherwise!
     if (drafter_) {
         uint32_t high_toks = 0;
         for (uint32_t i = 0; i < count; ++i) {
@@ -2935,11 +3084,12 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool c
         if (const char* env_v = std::getenv("EXTENSA_DRAFT_VOCAB")) {
             const int v = std::atoi(env_v);
             if (v >= 0 && v <= 248320) drafter_->set_draft_vocab_limit(static_cast<uint32_t>(v));
-        } else if (high_toks >= 3u) {
-            drafter_->set_draft_vocab_limit(0u);  // full 248K
+        } else if (high_toks >= 8u) {
+            drafter_->set_draft_vocab_limit(0u);  // full 248K for non-ASCII / multilingual
         } else if (pos_ == 0) {
             drafter_->set_draft_vocab_limit(81920u);
         }
+        drafter_->add_supplement_tokens(token_ids, count);
     }
 
     // Layerwise PCIe streaming GPU prefill for prompts >= 96 tokens (1,000-2,500+ tok/s vs ~220 tok/s!)
@@ -3055,28 +3205,10 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
                               std::string& err) {
     using S = Qwen4A3BShape;
     if (params.temperature <= 0.0f && params.repetition_penalty == 1.0f) {
-        if (!kernels::argmax_f32(d_logits_, S::kVocabSize, d_argmax_id_, stream_, err)) return false;
+        if (!kernels::argmax_batch_f32(d_logits_, 1u, S::kVocabSize, d_b_tmp8192_, d_argmax_id_, stream_, err)) return false;
         if (!cuda_copy_d2h_async(h_argmax_id_, d_argmax_id_, sizeof(int32_t), stream_, err)) return false;
         if (!cuda_stream_sync(stream_, err)) return false;
         out_token = *h_argmax_id_;
-        return true;
-    }
-
-    if (!copy_logits_to_host(h_logits_, err)) return false;
-
-    if (params.repetition_penalty != 1.0f) {
-        const float rp = params.repetition_penalty;
-        for (int32_t t : recent_tokens) {
-            if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
-                float& v = h_logits_[t];
-                v = (v > 0.0f) ? (v / rp) : (v * rp);
-            }
-        }
-    }
-
-    if (params.temperature <= 0.0f) {
-        out_token = static_cast<int32_t>(
-            std::max_element(h_logits_.begin(), h_logits_.end()) - h_logits_.begin());
         return true;
     }
 
@@ -3084,13 +3216,45 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
                            ? static_cast<uint32_t>(params.top_k)
                            : 64u;
     std::vector<std::pair<float, int32_t>> top;
-    top.reserve(S::kVocabSize);
-    for (uint32_t i = 0; i < S::kVocabSize; ++i) top.emplace_back(h_logits_[i], static_cast<int32_t>(i));
-    std::nth_element(top.begin(), top.begin() + k, top.end(),
-                     [](const auto& a, const auto& b) { return a.first > b.first; });
-    top.resize(k);
-    std::sort(top.begin(), top.end(),
-              [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (params.temperature > 0.0f && params.repetition_penalty == 1.0f && k <= 64u) {
+        auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
+        auto* d_tk_vals = d_b_tmp4096_ + k;
+        if (!kernels::topk_batch_f32(d_logits_, 1u, S::kVocabSize, k, d_b_tmp8192_, d_tk_ids, d_tk_vals, stream_, err))
+            return false;
+        std::vector<int32_t> h_ids(k);
+        std::vector<float> h_vals(k);
+        if (!cuda_copy_d2h_async(h_ids.data(), d_tk_ids, k * sizeof(int32_t), stream_, err)) return false;
+        if (!cuda_copy_d2h_async(h_vals.data(), d_tk_vals, k * sizeof(float), stream_, err)) return false;
+        if (!cuda_stream_sync(stream_, err)) return false;
+        top.resize(k);
+        for (uint32_t i = 0; i < k; ++i) top[i] = {h_vals[i], h_ids[i]};
+    } else {
+        if (!copy_logits_to_host(h_logits_, err)) return false;
+
+        if (params.repetition_penalty != 1.0f) {
+            const float rp = params.repetition_penalty;
+            for (int32_t t : recent_tokens) {
+                if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
+                    float& v = h_logits_[t];
+                    v = (v > 0.0f) ? (v / rp) : (v * rp);
+                }
+            }
+        }
+
+        if (params.temperature <= 0.0f) {
+            out_token = static_cast<int32_t>(
+                std::max_element(h_logits_.begin(), h_logits_.end()) - h_logits_.begin());
+            return true;
+        }
+
+        top.reserve(S::kVocabSize);
+        for (uint32_t i = 0; i < S::kVocabSize; ++i) top.emplace_back(h_logits_[i], static_cast<int32_t>(i));
+        std::nth_element(top.begin(), top.begin() + k, top.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        top.resize(k);
+        std::sort(top.begin(), top.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
 
     const float inv_t = 1.0f / params.temperature;
     const float max_l = top[0].first;

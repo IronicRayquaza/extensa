@@ -43,6 +43,18 @@ bool gemv_q6_batch(const Q6Matrix& w,
                    void* stream,
                    std::string& err);
 
+// CUDA-Graph-safe indirect-row batched Q6_32 GEMV for dynamic draft-head supplements:
+//   y[b * max_rows + r] = W_q6[row_ids_dev[r], :] @ x[b, :]  for r < min(max_rows, *n_rows_dev).
+bool gemv_q6_gather_batch(const Q6Matrix& w,
+                          const int32_t* row_ids_dev,
+                          const uint32_t* n_rows_dev,
+                          uint32_t max_rows,
+                          const float* x_dev,
+                          float* y_dev,
+                          uint32_t batch,
+                          void* stream,
+                          std::string& err);
+
 // 2-bit screened exact-FP8-rescored lm_head operations (for 248K vocab in ~0.45 ms!):
 // Scratch buffer size needed in bytes for up to `max_batch <= 8` tokens.
 uint64_t lm_head_screen_scratch_bytes(uint32_t max_batch, uint32_t cols);

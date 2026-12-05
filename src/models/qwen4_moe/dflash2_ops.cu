@@ -324,6 +324,8 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
                                   const float* __restrict__ sp_logits,
                                   uint32_t sp_id_base,
                                   uint32_t sp_count,
+                                  const int32_t* __restrict__ sp_ids,
+                                  const uint32_t* __restrict__ sp_count_dev,
                                   uint32_t top_k,
                                   uint32_t n_lo_chunks,
                                   uint32_t n_chunks,
@@ -333,10 +335,25 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
     const uint32_t tid = threadIdx.x;
     const bool is_sp = (sp_logits != nullptr && chunk == n_lo_chunks);
     const uint32_t i0 = is_sp ? sp_id_base : (chunk * kTopkChunk);
-    const uint32_t n = is_sp ? sp_count : ((i0 + kTopkChunk <= vocab) ? kTopkChunk : (vocab - i0));
+    const uint32_t n = is_sp
+        ? ((sp_count_dev != nullptr) ? min(sp_count, *sp_count_dev) : sp_count)
+        : ((i0 + kTopkChunk <= vocab) ? kTopkChunk : (vocab - i0));
     const float* src = is_sp
         ? (sp_logits + static_cast<size_t>(row) * sp_count)
         : (logits + static_cast<size_t>(row) * vocab + i0);
+
+    float* part = scratch + (static_cast<size_t>(row) * n_chunks + chunk) * kTopkPartStride;
+    if (n == 0u) {
+        if (tid == 0u) {
+            part[0] = -FLT_MAX;
+            part[1] = 0.0f;
+            for (uint32_t k = 0; k < top_k; ++k) {
+                reinterpret_cast<int32_t*>(part)[2u + k] = -1;
+                part[2u + kTopkMaxK + k] = -FLT_MAX;
+            }
+        }
+        return;
+    }
 
     __shared__ float s_x[kTopkChunk];
     __shared__ float s_v[8];
@@ -359,7 +376,6 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
     if ((tid & 31u) == 0) s_v[tid >> 5] = sum;
     __syncthreads();
 
-    float* part = scratch + (static_cast<size_t>(row) * n_chunks + chunk) * kTopkPartStride;
     if (tid == 0) {
         float tot = 0.0f;
         for (int w = 0; w < 8; ++w) tot += s_v[w];
@@ -375,7 +391,7 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
         int32_t bi = 0x7fffffff;
         for (uint32_t i = tid; i < n; i += 256u) {
             const float v = s_x[i];
-            const int32_t idx = static_cast<int32_t>(i0 + i);
+            const int32_t idx = (is_sp && sp_ids != nullptr) ? sp_ids[i] : static_cast<int32_t>(i0 + i);
             if (topk_after(v, idx, pv, pi) && topk_better(v, idx, bv, bi)) {
                 bv = v;
                 bi = idx;
@@ -417,7 +433,7 @@ __global__ void topk_merge_kernel(uint32_t vocab,
     for (uint32_t c = tid; c < n_chunks; c += 256u) {
         const float cmx = parts[static_cast<size_t>(c) * kTopkPartStride];
         const float csum = parts[static_cast<size_t>(c) * kTopkPartStride + 1u];
-        sum += csum * expf(cmx - mx);
+        if (csum > 0.0f) sum += csum * expf(cmx - mx);
     }
     sum = warp_sum(sum);
     if ((tid & 31u) == 0) s_v[tid >> 5] = sum;
@@ -455,6 +471,86 @@ __global__ void topk_merge_kernel(uint32_t vocab,
         }
         pv = bv;
         pi = bi;
+    }
+}
+
+// 1-block x 512-thread (16-warp) Parallel GPU Lazy Rank-256 Bilinear Candidate Path Selector:
+// Each warp `c` handles candidate `c` in parallel with 128-bit coalesced PCIe loads (8 BF16/lane),
+// issuing all 16 successor rows concurrently instead of serially!
+__global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
+                                           const float* __restrict__ cand_lp,
+                                           const float* __restrict__ sel_h,
+                                           const uint16_t* __restrict__ pred_cb,
+                                           const uint16_t* __restrict__ succ_cb,
+                                           const int32_t* __restrict__ anchor_tok_dev,
+                                           uint32_t n_pos,
+                                           uint32_t top_k,
+                                           uint32_t vocab_size,
+                                           int32_t* __restrict__ out_tokens,
+                                           float* __restrict__ out_probs) {
+    const uint32_t tid = threadIdx.x;   // 0..511
+    const uint32_t warp = tid >> 5;     // 0..15 (candidate index)
+    const uint32_t lane = tid & 31u;    // 0..31 (8 rank dims per lane = 256)
+    __shared__ float s_ph[256];
+    __shared__ float s_score[16];
+    __shared__ float s_lp[16];
+    __shared__ int32_t s_cid[16];
+    __shared__ int32_t s_prev;
+
+    int32_t prev = *anchor_tok_dev;
+    for (uint32_t p = 0; p < n_pos; ++p) {
+        if (tid < 256u) {
+            const uint32_t prev_u =
+                (prev >= 0 && static_cast<uint32_t>(prev) < vocab_size) ? static_cast<uint32_t>(prev) : 0u;
+            s_ph[tid] = __bfloat162float(__ushort_as_bfloat16(pred_cb[static_cast<size_t>(prev_u) * 256u + tid])) *
+                        sel_h[static_cast<size_t>(p) * 256u + tid];
+        }
+        __syncthreads();
+
+        // All 16 warps concurrently fetch their candidate's 256 BF16 row (16 bytes/lane = 128-bit uint4!)
+        if (warp < top_k) {
+            const int32_t cid = cand_ids[static_cast<size_t>(p) * top_k + warp];
+            const uint32_t cid_u =
+                (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
+            const uint4 raw = reinterpret_cast<const uint4*>(
+                succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
+            const uint32_t r0 = lane * 8u;
+            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+            float dot = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                const uint16_t lo = static_cast<uint16_t>(words[j] & 0xFFFFu);
+                const uint16_t hi = static_cast<uint16_t>(words[j] >> 16);
+                dot += s_ph[r0 + j * 2u] * __bfloat162float(__ushort_as_bfloat16(lo));
+                dot += s_ph[r0 + j * 2u + 1u] * __bfloat162float(__ushort_as_bfloat16(hi));
+            }
+            dot = warp_sum(dot);
+            if (lane == 0u) {
+                const float lp = cand_lp[static_cast<size_t>(p) * top_k + warp];
+                s_score[warp] = lp + dot;
+                s_lp[warp] = lp;
+                s_cid[warp] = cid;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            float best_score = -FLT_MAX;
+            float best_lp = -10.0f;
+            int32_t best_id = cand_ids[static_cast<size_t>(p) * top_k];
+            for (uint32_t c = 0; c < top_k; ++c) {
+                if (s_score[c] > best_score) {
+                    best_score = s_score[c];
+                    best_lp = s_lp[c];
+                    best_id = s_cid[c];
+                }
+            }
+            out_tokens[p] = best_id;
+            if (out_probs != nullptr) out_probs[p] = expf(fminf(0.0f, best_lp));
+            s_prev = best_id;
+        }
+        __syncthreads();
+        prev = s_prev;
     }
 }
 
@@ -604,7 +700,10 @@ bool topk_logprobs(const float* logits_dev,
                    std::string& err,
                    const float* sp_logits_dev,
                    uint32_t sp_id_base,
-                   uint32_t sp_count) {
+                   uint32_t sp_count,
+                   const int32_t* sp_ids_dev,
+                   const uint32_t* sp_count_dev,
+                   uint32_t total_vocab) {
     if (top_k == 0 || top_k > kTopkMaxK) {
         err = "topk_logprobs requires 1 <= top_k <= 64";
         return false;
@@ -613,13 +712,41 @@ bool topk_logprobs(const float* logits_dev,
     const uint32_t n_chunks = n_lo_chunks + ((sp_logits_dev != nullptr && sp_count > 0) ? 1u : 0u);
     auto cs = static_cast<cudaStream_t>(stream);
     topk_chunk_kernel<<<dim3(n_chunks, rows), 256u, 0, cs>>>(
-        logits_dev, vocab, sp_logits_dev, sp_id_base, sp_count, top_k, n_lo_chunks, n_chunks, scratch_dev);
+        logits_dev, vocab, sp_logits_dev, sp_id_base, sp_count, sp_ids_dev, sp_count_dev,
+        top_k, n_lo_chunks, n_chunks, scratch_dev);
     if (!check_launch("topk_chunk", err)) return false;
-    const uint32_t max_valid_id = (sp_logits_dev != nullptr && sp_count > 0)
-                                      ? std::max(vocab, sp_id_base + sp_count)
-                                      : vocab;
+    const uint32_t max_valid_id = (total_vocab > 0u)
+                                      ? total_vocab
+                                      : ((sp_logits_dev != nullptr && sp_count > 0)
+                                             ? std::max(vocab, sp_id_base + sp_count)
+                                             : vocab);
     topk_merge_kernel<<<rows, 256u, 0, cs>>>(max_valid_id, top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev);
     return check_launch("topk_merge", err);
+}
+
+bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
+                                const float* cand_lp_dev,
+                                const float* sel_h_dev,
+                                const uint16_t* pred_cb_dev,
+                                const uint16_t* succ_cb_dev,
+                                const int32_t* anchor_tok_dev,
+                                uint32_t n_pos,
+                                uint32_t top_k,
+                                uint32_t rank,
+                                uint32_t vocab_size,
+                                int32_t* out_tokens_dev,
+                                float* out_probs_dev,
+                                void* stream,
+                                std::string& err) {
+    if (rank != 256u || top_k > 16u) {
+        err = "lazy_select_candidate_path currently requires rank == 256 and top_k <= 16";
+        return false;
+    }
+    if (n_pos == 0u || top_k == 0u) return true;
+    dflash2_lazy_select_kernel<<<1u, 512u, 0, static_cast<cudaStream_t>(stream)>>>(
+        cand_ids_dev, cand_lp_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
+        n_pos, top_k, vocab_size, out_tokens_dev, out_probs_dev);
+    return check_launch("dflash2_lazy_select", err);
 }
 
 }  // namespace extensa::models::qwen4_moe::dflash2_kernels
