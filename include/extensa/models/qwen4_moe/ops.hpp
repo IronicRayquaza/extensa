@@ -5,13 +5,14 @@
 
 namespace extensa::models::qwen4_moe::kernels {
 
-// Replicate BF16 token embedding [hidden] (already uploaded to tmp_bf16_dev) -> FP32 R[hc, hidden].
+// Replicate BF16 token embeddings [batch, hidden] -> FP32 R[batch, hc, hidden].
 bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev,
                                 float* R_dev,
                                 uint32_t hidden,
                                 uint32_t hc,
                                 void* stream,
-                                std::string& err);
+                                std::string& err,
+                                uint32_t batch = 1);
 
 // Per-stream RMSNorm (batched across `batch` tokens): xn[b, c, d] = RMSNorm(R[b, c], eps) * gamma[c, d].
 bool rmsnorm_per_stream(const float* in_dev,
@@ -96,6 +97,8 @@ bool ple_dilated_conv_residual(float* hist_dev,
                                std::string& err);
 
 // Batched PLE dilated conv1d + residual across `batch` tokens in ONE launch (9-slot history held in registers!).
+// If snap_base_dev != nullptr, writes post-step-t 9-slot history directly into
+//   snap_base_dev + t * snap_stride_bytes + ple_small_off_bytes for t = 0..batch-2 (zero D2D copies!).
 bool ple_dilated_conv_residual_window(float* hist_dev,
                                       const float* norm_dev,
                                       const float* conv_w_dev,
@@ -104,7 +107,10 @@ bool ple_dilated_conv_residual_window(float* hist_dev,
                                       uint32_t hc_dim,
                                       uint32_t batch,
                                       void* stream,
-                                      std::string& err);
+                                      std::string& err,
+                                      uint8_t* snap_base_dev = nullptr,
+                                      uint64_t snap_stride_bytes = 0,
+                                      uint64_t ple_small_off_bytes = 0);
 
 // GDN 4-tap causal conv1d + SiLU + 3-step history update.
 // hist_dev layout: [channels, 3] (channel-major, oldest to newest).
@@ -480,5 +486,22 @@ bool topk_batch_f32(const float* logits_dev,
                     float* out_vals_dev,
                     void* stream,
                     std::string& err);
+
+// SPEC-09 §3.2: On-GPU exact sequential-equivalent repetition penalty across `batch` verify rows!
+// `pen_ids_dev[0..n_pen-1]` must contain UNIQUE token IDs in [0, vocab); `pen_counts_dev[i]` is the base occurrence
+// count in recent_tokens (may be 0 for tokens appearing only in `draft_ids_dev`).
+// For row r in [0..batch-1], adds occurrences in `draft_ids_dev[0..min(r, n_draft)-1]` and applies `/ rp` or `* rp`
+// that many times, bit-exact with sequential host penalty application.
+bool apply_repetition_penalty_batch(float* logits_dev,
+                                    uint32_t batch,
+                                    uint32_t vocab,
+                                    const int32_t* pen_ids_dev,
+                                    const uint32_t* pen_counts_dev,
+                                    uint32_t n_pen,
+                                    const int32_t* draft_ids_dev,
+                                    uint32_t n_draft,
+                                    float repetition_penalty,
+                                    void* stream,
+                                    std::string& err);
 
 }  // namespace extensa::models::qwen4_moe::kernels

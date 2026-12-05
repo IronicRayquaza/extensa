@@ -29,7 +29,7 @@
 
   <!-- Top Header -->
   <text x="36" y="46" class="sans title">extensa — Qwen4-35B-A3B (57B Total · NVFP4) on 8 GB RTX 5060 Laptop</text>
-  <text x="36" y="69" class="sans subtitle">Single-stream (c=1) · 128K context (3,074/10,240 VRAM slots) · Phase 8+9: Elastic Paged KV + Dynamic Draft + GPU Top-K + 172.7 tok/s mean</text>
+  <text x="36" y="69" class="sans subtitle">Single-stream (c=1) · 128K context (3,074/10,240 VRAM slots) · Phases 8–11: 1,845 tok/s prefill · 173–213 tok/s decode · 108.7 tok/s 8K code</text>
 
   <!-- Legend Row -->
   <g transform="translate(36, 90)">
@@ -40,7 +40,7 @@
     <text x="187" y="10.5" class="sans legend-text">Phase 6 (8 GB 5060)</text>
 
     <rect x="342" y="0" width="12" height="12" rx="3" fill="#34d399"/>
-    <text x="361" y="10.5" class="sans legend-text">Phase 9 extensa (8 GB 5060 · 128K ctx)</text>
+    <text x="361" y="10.5" class="sans legend-text">Phase 11 extensa (8 GB 5060 · 128K ctx)</text>
 
     <line x1="654" y1="6" x2="674" y2="6" stroke="#fbbf24" stroke-width="2" stroke-dasharray="4 3"/>
     <text x="682" y="10.5" class="sans legend-text">Basalt DGX Spark 121 GiB (105.0)</text>
@@ -154,7 +154,7 @@
   <!-- Scale: x0 = 768, 15.5 px / ms (18.1 ms -> 280.6px -> x=1048.6)         -->
   <!-- ====================================================================== -->
   <rect x="616" y="118" width="548" height="318" rx="12" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
-  <text x="640" y="148" class="sans panel-title">Per-Round Kernel Latency (Phase 5 → 9)</text>
+  <text x="640" y="148" class="sans panel-title">Per-Round Kernel Latency (Phase 5 → 11)</text>
   <text x="1140" y="148" text-anchor="end" class="mono panel-unit">ms/round (lower is better)</text>
   <line x1="640" y1="162" x2="1140" y2="162" stroke="#1f2937" stroke-width="1"/>
 
@@ -221,42 +221,42 @@
   <!-- Row 6: Rollback + lm_head summary line -->
   <line x1="640" y1="395" x2="1140" y2="395" stroke="#1f2937" stroke-width="1"/>
   <text x="640" y="418" class="sans footer-text">
-    <tspan class="footer-strong">Sampled T=0.7:</tspan> 128.3 tok/s (GPU top-K)  ·
-    <tspan class="footer-strong">lm_head:</tspan> 1.15 ms  ·
-    <tspan class="footer-strong">Commit:</tspan> 0.04 ms
+    <tspan class="footer-strong">T=0.7:</tspan> 128.3 tok/s (GPU top-K+RP)  ·
+    <tspan class="footer-strong">8K Code:</tspan> 108.7  ·
+    <tspan class="footer-strong">128K Idx:</tspan> 3.65 ms
   </text>
 
   <!-- ====================================================================== -->
-  <!-- RIGHT PANEL BOTTOM: PROMPT PREFILL (Layerwise PCIe GPU Prefill)        -->
-  <!-- Scale: x0 = 768, 0.155 px / tok/s (1316 tok/s -> 204.0px -> x=972.0)   -->
+  <!-- RIGHT PANEL BOTTOM: PROMPT PREFILL (6-Buf PCIe + Dequant-Once + N=32)  -->
+  <!-- Scale: x0 = 768, 0.115 px / tok/s (1845 tok/s -> 212.2px -> x=980.2)   -->
   <!-- ====================================================================== -->
   <rect x="616" y="452" width="548" height="154" rx="12" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
-  <text x="640" y="482" class="sans panel-title">Prompt Prefill (Layerwise PCIe GPU Stream)</text>
+  <text x="640" y="482" class="sans panel-title">Prompt Prefill (6-Buf PCIe + N=32)</text>
   <text x="1140" y="482" text-anchor="end" class="mono panel-unit">tok/s (higher is better)</text>
   <line x1="640" y1="494" x2="1140" y2="494" stroke="#1f2937" stroke-width="1"/>
 
-  <!-- Prefill Row 1: 3K Prompt (3,077 tok): Phase 6 283.9 -> Phase 7 1,293.0 tok/s -->
+  <!-- Prefill Row 1: 8K Basalt Fixture (8,192 tok): Phase 6 283.9 -> Phase 11 1,844.6 tok/s -->
   <g transform="translate(0, 512)">
-    <text x="640" y="10" class="sans row-label">3K Ctx (3,077)</text>
-    <text x="640" y="23" class="sans row-sub">2.38s · dec 129.5</text>
-    <rect x="768" y="1" width="44.0" height="10" rx="2.5" fill="#3b82f6"/>
-    <text x="818" y="9.5" class="mono val-mid">283.9</text>
-    <rect x="768" y="14" width="200.4" height="14" rx="3" fill="#34d399"/>
-    <text x="976" y="25" class="mono val-accent">1,293 tok/s</text>
+    <text x="640" y="10" class="sans row-label">8K Basalt (8,192)</text>
+    <text x="640" y="23" class="sans row-sub">4.44s · 21.7 GB/s PCIe</text>
+    <rect x="768" y="1" width="32.6" height="10" rx="2.5" fill="#3b82f6"/>
+    <text x="807" y="9.5" class="mono val-mid">283.9</text>
+    <rect x="768" y="14" width="212.2" height="14" rx="3" fill="#34d399"/>
+    <text x="987" y="25" class="mono val-accent">1,845 tok/s</text>
     <rect x="1084" y="11" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="24" text-anchor="middle" class="mono pill-text">4.55×</text>
+    <text x="1112" y="24" text-anchor="middle" class="mono pill-text">6.50×</text>
   </g>
 
-  <!-- Prefill Row 2: 12K Prompt (12,225 tok): Phase 6 283.9 -> Phase 7 1,316.0 tok/s -->
+  <!-- Prefill Row 2: 15K Prompt (15,652 tok): Phase 6 283.9 -> Phase 11 1,705.9 tok/s -->
   <g transform="translate(0, 558)">
-    <text x="640" y="10" class="sans row-label">12K Ctx (12,225)</text>
-    <text x="640" y="23" class="sans row-sub">9.29s · sparse QSA</text>
-    <rect x="768" y="1" width="44.0" height="10" rx="2.5" fill="#3b82f6"/>
-    <text x="818" y="9.5" class="mono val-mid">283.9</text>
-    <rect x="768" y="14" width="204.0" height="14" rx="3" fill="#34d399"/>
-    <text x="979" y="25" class="mono val-accent">1,316 tok/s</text>
+    <text x="640" y="10" class="sans row-label">15K Ctx (15,652)</text>
+    <text x="640" y="23" class="sans row-sub">9.18s · 128K radix QSA</text>
+    <rect x="768" y="1" width="32.6" height="10" rx="2.5" fill="#3b82f6"/>
+    <text x="807" y="9.5" class="mono val-mid">283.9</text>
+    <rect x="768" y="14" width="196.2" height="14" rx="3" fill="#34d399"/>
+    <text x="971" y="25" class="mono val-accent">1,706 tok/s</text>
     <rect x="1084" y="11" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="24" text-anchor="middle" class="mono pill-text">4.64×</text>
+    <text x="1112" y="24" text-anchor="middle" class="mono pill-text">6.01×</text>
   </g>
 
   <!-- Footer Strip -->
@@ -266,6 +266,6 @@
     <tspan class="footer-strong">VRAM Cache:</tspan> 3,074 / 10,240 slots  ·
     <tspan class="footer-strong">Q6_32 Dense:</tspan> 358 GB/s  ·
     <tspan class="footer-strong">Multi-Chat LRU:</tspan> 1.5 GiB  ·
-    <tspan class="footer-strong">Tests:</tspan> 27/27 PASS
+    <tspan class="footer-strong">Tests:</tspan> 33/33 PASS
   </text>
 </svg>

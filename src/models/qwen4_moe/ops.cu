@@ -54,15 +54,40 @@ bool check_launch(const char* name, std::string& err) {
     return true;
 }
 
+// SPEC-09 A': Exact FP64-computed IEEE-754 float32 RoPE inv_freq for Qwen4 QSA (theta=1e7, n_rot=64).
+// Eliminates per-thread powf() AND matches HuggingFace float64->float32 RoPE frequency precision at 128K!
+__constant__ float kQsaRopeInvFreq64[32] = {
+    1.000000000e+00f, 6.042963862e-01f, 3.651741147e-01f, 2.206734121e-01f,
+    1.333521456e-01f, 8.058422059e-02f, 4.869675264e-02f, 2.942727134e-02f,
+    1.778279431e-02f, 1.074607857e-02f, 6.493816152e-03f, 3.924189601e-03f,
+    2.371373819e-03f, 1.433012541e-03f, 8.659643354e-04f, 5.232990952e-04f,
+    3.162277571e-04f, 1.910952997e-04f, 1.154782003e-04f, 6.978306192e-05f,
+    4.216964953e-05f, 2.548296834e-05f, 1.539926598e-05f, 9.305720596e-06f,
+    5.623413472e-06f, 3.398208264e-06f, 2.053525122e-06f, 1.240937763e-06f,
+    7.498941841e-07f, 4.531583500e-07f, 2.738419767e-07f, 1.654817083e-07f,
+};
+
+__device__ __forceinline__ float qsa_rope_inv_freq(uint32_t pair, float theta_scale) {
+    if (theta_scale < 0.0f && pair < 32u) return kQsaRopeInvFreq64[pair];
+    return powf(theta_scale, static_cast<float>(pair));
+}
+
+inline float qsa_rope_theta_scale_arg(double rope_theta, uint32_t n_rot) {
+    if (n_rot == 64u && std::fabs(rope_theta - 1e7) < 1e-3) return -1.0f;
+    return static_cast<float>(std::pow(rope_theta, -2.0 / static_cast<double>(n_rot)));
+}
+
 __global__ void replicate_embed_kernel(const uint16_t* __restrict__ emb_bf16,
                                        float* __restrict__ R,
                                        uint32_t hidden,
                                        uint32_t hc) {
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t b = blockIdx.y;
     if (d >= hidden) return;
-    const float v = bf16_to_f32(emb_bf16[d]);
+    const float v = bf16_to_f32(emb_bf16[static_cast<size_t>(b) * hidden + d]);
+    float* Rb = R + static_cast<size_t>(b) * hc * hidden;
     for (uint32_t c = 0; c < hc; ++c) {
-        R[static_cast<size_t>(c) * hidden + d] = v;
+        Rb[static_cast<size_t>(c) * hidden + d] = v;
     }
 }
 
@@ -244,13 +269,17 @@ __global__ void ple_dilated_conv_residual_kernel(float* __restrict__ hist,
 }
 
 // Batched PLE dilated conv1d across `batch` tokens in ONE launch: keeps 9-slot history + 4 weights in registers!
+// When snap_base != nullptr, writes post-step-t 9-slot history directly into verify small snapshot slots (0 D2D copies!).
 __global__ void ple_dilated_conv_residual_window_kernel(float* __restrict__ hist,
                                                         const float* __restrict__ norm,
                                                         const float* __restrict__ conv_w,
                                                         const float* __restrict__ gated,
                                                         float* __restrict__ R,
                                                         uint32_t hc_dim,
-                                                        uint32_t batch) {
+                                                        uint32_t batch,
+                                                        uint8_t* __restrict__ snap_base,
+                                                        uint64_t snap_stride_bytes,
+                                                        uint64_t ple_small_off_bytes) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hc_dim) return;
     float* h = hist + static_cast<size_t>(c) * 9u;
@@ -265,6 +294,13 @@ __global__ void ple_dilated_conv_residual_window_kernel(float* __restrict__ hist
         const float act = sum * sigmoidf(sum);
         R[idx] += gated[idx] + act;
         r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
+        if (snap_base != nullptr && (t + 1u) < batch) {
+            float* sh = reinterpret_cast<float*>(
+                            snap_base + static_cast<size_t>(t) * snap_stride_bytes + ple_small_off_bytes) +
+                        static_cast<size_t>(c) * 9u;
+            sh[0] = r0; sh[1] = r1; sh[2] = r2; sh[3] = r3; sh[4] = r4;
+            sh[5] = r5; sh[6] = r6; sh[7] = r7; sh[8] = r8;
+        }
     }
     h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4; h[5] = r5; h[6] = r6; h[7] = r7; h[8] = r8;
 }
@@ -752,7 +788,7 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
         const uint32_t half_rot = n_rot >> 1;
         if (tid < n_rot) {
             const uint32_t pair = (tid < half_rot) ? tid : (tid - half_rot);
-            const float angle = static_cast<float>(pos) * powf(theta_scale, static_cast<float>(pair));
+            const float angle = static_cast<float>(pos) * qsa_rope_inv_freq(pair, theta_scale);
             float s_ang, c_ang;
             sincosf(angle, &s_ang, &c_ang);
             const float a = buf[pair];
@@ -843,7 +879,7 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
         const uint32_t half_rot = n_rot >> 1;
         if (tid < n_rot) {
             const uint32_t pair = (tid < half_rot) ? tid : (tid - half_rot);
-            const float angle = static_cast<float>(pos) * powf(theta_scale, static_cast<float>(pair));
+            const float angle = static_cast<float>(pos) * qsa_rope_inv_freq(pair, theta_scale);
             float s_ang, c_ang;
             sincosf(angle, &s_ang, &c_ang);
             const float a = buf[pair];
@@ -929,7 +965,7 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
             float y = normed[d];
             if (d < n_rot) {
                 const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-                const float angle = static_cast<float>(rope_pos) * powf(theta_scale, static_cast<float>(pair));
+                const float angle = static_cast<float>(rope_pos) * qsa_rope_inv_freq(pair, theta_scale);
                 float s_ang, c_ang;
                 sincosf(angle, &s_ang, &c_ang);
                 const float a = normed[pair];
@@ -998,7 +1034,7 @@ __global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
     const uint32_t half_rot = n_rot >> 1;
     if (d < n_rot) {
         const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-        const float angle = static_cast<float>(rope_pos) * powf(theta_scale, static_cast<float>(pair));
+        const float angle = static_cast<float>(rope_pos) * qsa_rope_inv_freq(pair, theta_scale);
         float s_ang, c_ang;
         sincosf(angle, &s_ang, &c_ang);
         const float a = normed[pair];
@@ -1079,7 +1115,7 @@ __global__ void qsa_indexer_prep_q_kernel(const float* __restrict__ q_raw,
     const uint32_t half_rot = n_rot >> 1;
     if (d < n_rot) {
         const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-        const float angle = static_cast<float>(pos) * powf(theta_scale, static_cast<float>(pair));
+        const float angle = static_cast<float>(pos) * qsa_rope_inv_freq(pair, theta_scale);
         float s_ang, c_ang;
         sincosf(angle, &s_ang, &c_ang);
         const float a = normed[pair];
@@ -1331,7 +1367,7 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
                 float y = s_norm[half_blk][d];
                 if (d < n_rot) {
                     const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-                    const float angle = static_cast<float>(cur_pos) * powf(theta_scale, static_cast<float>(pair));
+                    const float angle = static_cast<float>(cur_pos) * qsa_rope_inv_freq(pair, theta_scale);
                     float s_ang, c_ang;
                     sincosf(angle, &s_ang, &c_ang);
                     const float a = s_norm[half_blk][pair];
@@ -1479,7 +1515,7 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
             float y = s_norm[half_blk][d];
             if (d < n_rot) {
                 const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-                const float angle = static_cast<float>(cur_pos) * powf(theta_scale, static_cast<float>(pair));
+                const float angle = static_cast<float>(cur_pos) * qsa_rope_inv_freq(pair, theta_scale);
                 float s_ang, c_ang;
                 sincosf(angle, &s_ang, &c_ang);
                 const float a = s_norm[half_blk][pair];
@@ -2306,11 +2342,43 @@ __global__ void topk_batch_stage2_kernel(const uint64_t* __restrict__ partials,
     }
 }
 
+// SPEC-09 §3.2: Exact sequential-equivalent on-GPU repetition penalty across `batch` rows.
+// Grid: (ceil(n_pen / 128), batch), Block: 128. Unique pen_ids guarantee zero write-write races.
+__global__ void apply_repetition_penalty_batch_kernel(float* __restrict__ logits,
+                                                      uint32_t vocab,
+                                                      const int32_t* __restrict__ pen_ids,
+                                                      const uint32_t* __restrict__ pen_counts,
+                                                      uint32_t n_pen,
+                                                      const int32_t* __restrict__ draft_ids,
+                                                      uint32_t n_draft,
+                                                      float rp) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.y;
+    if (idx >= n_pen) return;
+    const int32_t tok = pen_ids[idx];
+    if (tok < 0 || static_cast<uint32_t>(tok) >= vocab) return;
+    uint32_t c = pen_counts[idx];
+    if (draft_ids != nullptr && row > 0u) {
+        const uint32_t lim = (row < n_draft) ? row : n_draft;
+        for (uint32_t j = 0u; j < lim; ++j) {
+            if (draft_ids[j] == tok) ++c;
+        }
+    }
+    if (c == 0u) return;
+    float* slot = logits + static_cast<size_t>(row) * vocab + static_cast<uint32_t>(tok);
+    float x = *slot;
+    for (uint32_t k = 0u; k < c; ++k) {
+        x = (x > 0.0f) ? __fdiv_rn(x, rp) : __fmul_rn(x, rp);
+    }
+    *slot = x;
+}
+
 }  // namespace
 
 bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev, float* R_dev, uint32_t hidden, uint32_t hc,
-                                void* stream, std::string& err) {
-    replicate_embed_kernel<<<(hidden + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+                                void* stream, std::string& err, uint32_t batch) {
+    if (batch == 0u) return true;
+    replicate_embed_kernel<<<dim3((hidden + 255u) / 256u, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         emb_bf16_dev, R_dev, hidden, hc);
     return check_launch("replicate_embed", err);
 }
@@ -2376,10 +2444,12 @@ bool ple_dilated_conv_residual(float* hist_dev, const float* norm_dev, const flo
 
 bool ple_dilated_conv_residual_window(float* hist_dev, const float* norm_dev, const float* conv_w_dev,
                                       const float* gated_dev, float* R_dev, uint32_t hc_dim, uint32_t batch,
-                                      void* stream, std::string& err) {
+                                      void* stream, std::string& err,
+                                      uint8_t* snap_base_dev, uint64_t snap_stride_bytes, uint64_t ple_small_off_bytes) {
     if (batch == 0u) return true;
     ple_dilated_conv_residual_window_kernel<<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        hist_dev, norm_dev, conv_w_dev, gated_dev, R_dev, hc_dim, batch);
+        hist_dev, norm_dev, conv_w_dev, gated_dev, R_dev, hc_dim, batch,
+        snap_base_dev, snap_stride_bytes, ple_small_off_bytes);
     return check_launch("ple_dilated_conv_residual_window", err);
 }
 
@@ -2513,7 +2583,7 @@ bool qsa_prep_qkv_rope_i8(const float* q_full_dev, const float* k_in_dev, const 
                           int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev, int32_t pos,
                           uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
                           float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
-    const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
+    const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_prep_qkv_rope_i8_kernel<<<h_q + 2u * h_kv, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
         k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
@@ -2525,7 +2595,7 @@ bool qsa_indexer_append_k(const float* idx_k_raw_dev, const float* idx_k_ln_dev,
                           float* idx_tail_3x128_dev, float* idx_pooled_k_dev,
                           int32_t pos, uint32_t idx_dim, uint32_t n_rot,
                           float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
-    const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
+    const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_indexer_append_k_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_k_raw_dev, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
         pos, idx_dim, n_rot, eps, theta_scale, kv);
@@ -2541,7 +2611,7 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
     const uint32_t n_blocks = seq_len >> 2;
     const uint32_t tail_len = seq_len & 3u;
     const uint32_t need_blocks = static_cast<uint32_t>(budget - static_cast<int32_t>(tail_len)) >> 2;
-    const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
+    const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
 
     float* q_rot_dev = block_scores_dev + ((n_blocks + 63u) & ~63u);
@@ -2579,7 +2649,7 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                                  uint32_t head_dim, uint32_t n_rot, float eps, double rope_theta,
                                  void* stream, std::string& err, QsaKvView kv) {
     if (batch == 0) return true;
-    const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
+    const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_prep_qkv_rope_i8_window_kernel<<<dim3(h_q + 2u * h_kv, batch), head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
         k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
@@ -2594,7 +2664,7 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                                  uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes,
                                  void* stream, std::string& err, QsaKvView kv) {
     if (batch == 0) return true;
-    const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
+    const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_indexer_append_k_window_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
         base_pos, batch, idx_dim, n_rot, eps, theta_scale,
@@ -2621,7 +2691,7 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                std::string& err,
                                QsaKvView kv) {
     if (batch == 0) return true;
-    const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
+    const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
     if (batch <= 8u && idx_heads <= 4u && idx_dim == 128u) {
         const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch)) >> 2;
@@ -2735,6 +2805,24 @@ bool topk_batch_f32(const float* logits_dev,
     if (!check_launch("topk_batch_stage1", err)) return false;
     topk_batch_stage2_kernel<<<batch, 256u, 0, cs>>>(partials, top_k, out_ids_dev, out_vals_dev);
     return check_launch("topk_batch_stage2", err);
+}
+
+bool apply_repetition_penalty_batch(float* logits_dev,
+                                    uint32_t batch,
+                                    uint32_t vocab,
+                                    const int32_t* pen_ids_dev,
+                                    const uint32_t* pen_counts_dev,
+                                    uint32_t n_pen,
+                                    const int32_t* draft_ids_dev,
+                                    uint32_t n_draft,
+                                    float repetition_penalty,
+                                    void* stream,
+                                    std::string& err) {
+    if (batch == 0u || vocab == 0u || n_pen == 0u || repetition_penalty == 1.0f) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    apply_repetition_penalty_batch_kernel<<<dim3((n_pen + 127u) / 128u, batch), 128u, 0, cs>>>(
+        logits_dev, vocab, pen_ids_dev, pen_counts_dev, n_pen, draft_ids_dev, n_draft, repetition_penalty);
+    return check_launch("apply_repetition_penalty_batch", err);
 }
 
 }  // namespace extensa::models::qwen4_moe::kernels

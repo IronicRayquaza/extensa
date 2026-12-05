@@ -20,13 +20,14 @@ namespace {
 
 void print_usage() {
     std::printf(
-        "Extensa — Modular 8 GB Blackwell Inference Engine (Phase 5: Production Server + DFlash2)\n"
+        "Extensa — Blackwell NVFP4 + DFlash2 Inference Engine\n"
         "Usage:\n"
         "  extensa inspect   <model_dir> [--ctx N]\n"
-        "  extensa tokenize  <model_dir> --prompt TEXT [--effort xhigh|high|low|off]\n"
+        "  extensa tokenize  <model_dir> --prompt TEXT [--prompt-file PATH] [--effort xhigh|high|low|off]\n"
         "  extensa load-test <model_dir> [--ctx N] [--buffered-ple]\n"
-        "  extensa generate  <model_dir> --prompt TEXT [--dflash <dflash_dir>] [--spec-window N] [--max-tokens N]\n"
-        "                    [--temp F] [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw] [--profile]\n"
+        "  extensa generate  <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--dflash <dflash_dir>]\n"
+        "                    [--spec-window N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N]\n"
+        "                    [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw] [--profile]\n"
         "  extensa serve     <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
         "                    [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
         "                    [--temp F] [--top-p F] [--top-k N] [--ctx N] [--effort low|high|xhigh|off] [--buffered-ple]\n");
@@ -180,10 +181,15 @@ int cmd_generate(const std::string& model_dir,
                  uint32_t spec_window,
                  const std::string& expert_profile,
                  const std::string& prompt,
+                 const std::vector<int32_t>& pretokenized_ids,
                  const std::string& effort,
                  uint32_t ctx_tokens,
                  uint32_t max_tokens,
                  float temperature,
+                 float top_p,
+                 int32_t top_k,
+                 float rep_penalty,
+                 uint64_t seed,
                  bool direct_ple,
                  bool raw_prompt,
                  bool profile) {
@@ -204,7 +210,9 @@ int cmd_generate(const std::string& model_dir,
     }
 
     std::vector<int32_t> prompt_ids;
-    if (raw_prompt) {
+    if (!pretokenized_ids.empty()) {
+        prompt_ids = pretokenized_ids;
+    } else if (raw_prompt) {
         prompt_ids = tok.encode(prompt, /*allow_special=*/true);
     } else {
         std::vector<tokenizer::ChatMessage> msgs = {{"user", prompt, ""}};
@@ -275,6 +283,10 @@ int cmd_generate(const std::string& model_dir,
     eng.set_profile(profile);
     SamplingParams sp;
     sp.temperature = temperature;
+    sp.top_p = top_p;
+    sp.top_k = top_k;
+    sp.repetition_penalty = rep_penalty;
+    sp.seed = seed;
     std::vector<int32_t> generated;
     generated.reserve(max_tokens);
 
@@ -540,7 +552,11 @@ int main(int argc, char** argv) {
     bool temp_set = false;
     float top_p = 0.95f;
     int32_t top_k = 40;
+    float rep_penalty = 1.0f;
+    uint64_t seed = 42ull;
     std::string prompt;
+    std::string prompt_file;
+    std::string prompt_ids_file;
     std::string dflash_dir;
     uint32_t spec_window = 8;
     std::string expert_profile;
@@ -560,6 +576,10 @@ int main(int argc, char** argv) {
             ctx_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (a == "--prompt" && i + 1 < argc) {
             prompt = argv[++i];
+        } else if (a == "--prompt-file" && i + 1 < argc) {
+            prompt_file = argv[++i];
+        } else if (a == "--prompt-ids-file" && i + 1 < argc) {
+            prompt_ids_file = argv[++i];
         } else if (a == "--dflash" && i + 1 < argc) {
             dflash_dir = argv[++i];
         } else if (a == "--spec-window" && i + 1 < argc) {
@@ -577,6 +597,10 @@ int main(int argc, char** argv) {
             top_p = std::stof(argv[++i]);
         } else if (a == "--top-k" && i + 1 < argc) {
             top_k = static_cast<int32_t>(std::stol(argv[++i]));
+        } else if (a == "--rep-penalty" && i + 1 < argc) {
+            rep_penalty = std::stof(argv[++i]);
+        } else if (a == "--seed" && i + 1 < argc) {
+            seed = static_cast<uint64_t>(std::stoull(argv[++i]));
         } else if (a == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (a == "--port" && i + 1 < argc) {
@@ -599,21 +623,57 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!prompt_file.empty()) {
+        std::ifstream ifs(prompt_file, std::ios::binary);
+        if (!ifs) {
+            std::fprintf(stderr, "cannot open --prompt-file: %s\n", prompt_file.c_str());
+            return 2;
+        }
+        prompt.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+
+    std::vector<int32_t> pretokenized_ids;
+    if (!prompt_ids_file.empty()) {
+        std::ifstream ifs(prompt_ids_file, std::ios::binary);
+        if (!ifs) {
+            std::fprintf(stderr, "cannot open --prompt-ids-file: %s\n", prompt_ids_file.c_str());
+            return 2;
+        }
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        size_t pos = 0;
+        while (pos < txt.size()) {
+            while (pos < txt.size() && (txt[pos] == ',' || txt[pos] == ' ' || txt[pos] == '\n' || txt[pos] == '\r' || txt[pos] == '\t')) {
+                ++pos;
+            }
+            if (pos >= txt.size()) break;
+            size_t end = pos;
+            while (end < txt.size() && txt[end] >= '0' && txt[end] <= '9') ++end;
+            if (end == pos) {
+                std::fprintf(stderr, "malformed token ID in --prompt-ids-file at byte %zu\n", pos);
+                return 2;
+            }
+            pretokenized_ids.push_back(static_cast<int32_t>(std::stol(txt.substr(pos, end - pos))));
+            pos = end;
+        }
+    }
+
     if (cmd == "inspect") return cmd_inspect(model_dir, ctx_tokens);
     if (cmd == "tokenize") {
         if (prompt.empty()) {
-            std::fprintf(stderr, "tokenize requires --prompt TEXT\n");
+            std::fprintf(stderr, "tokenize requires --prompt TEXT or --prompt-file PATH\n");
             return 2;
         }
         return cmd_tokenize(model_dir, prompt, effort);
     }
     if (cmd == "load-test") return cmd_load_test(model_dir, ctx_tokens, direct_ple);
     if (cmd == "generate") {
-        if (prompt.empty()) {
-            std::fprintf(stderr, "generate requires --prompt TEXT\n");
+        if (prompt.empty() && pretokenized_ids.empty()) {
+            std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, or --prompt-ids-file PATH\n");
             return 2;
         }
-        return cmd_generate(model_dir, dflash_dir, spec_window, expert_profile, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt, profile);
+        return cmd_generate(model_dir, dflash_dir, spec_window, expert_profile, prompt, pretokenized_ids, effort,
+                            ctx_tokens, max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple,
+                            raw_prompt, profile);
     }
     if (cmd == "serve") {
         const float serve_temp = temp_set ? temperature : 0.7f;

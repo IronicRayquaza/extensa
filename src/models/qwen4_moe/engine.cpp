@@ -3,6 +3,7 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1722,11 +1723,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     }
 
     if (!cuda_copy_h2d_async(d_b_emb_bf16_, h_b_emb_, batch * S::kHiddenSize * sizeof(uint16_t), stream_, err)) return false;
-    for (uint32_t t = 0; t < batch; ++t) {
-        if (!kernels::replicate_embed_bf16_to_hc(d_b_emb_bf16_ + t * S::kHiddenSize,
-                                                 d_b_R_ + t * S::kHcStreamDim, S::kHiddenSize, S::kHcCount, stream_, err)) {
-            return false;
-        }
+    if (!kernels::replicate_embed_bf16_to_hc(d_b_emb_bf16_, d_b_R_, S::kHiddenSize, S::kHcCount, stream_, err, batch)) {
+        return false;
     }
 
     // Defer PLE NVMe io_uring batch fetch until after Layer 0's GPU attention + HC work is queued
@@ -1756,7 +1754,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
         const auto& lw = w_->layers[l];
 
-        // Layer 1 PLE block (batched key/val GEMMs + sequential dilated conv)
+        // Layer 1 PLE block (fully batched: 5 launches + 0 D2D copies, inline verify small snapshots!)
         if (l == S::kPleLayerIndex) {
             if (!ensure_ple_batch_ready()) return false;
             prof_start();
@@ -1764,28 +1762,23 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 return false;
             if (!q6_proj(w_->ple_key_proj, d_b_tmp2048_, d_b_tmp8192_)) return false;
             if (!q6_proj(w_->ple_val_proj, d_b_tmp2048_, d_b_block_out_)) return false;
-            for (uint32_t t = 0; t < batch; ++t) {
-                float* Rt = d_b_R_ + t * S::kHcStreamDim;
-                if (!kernels::rmsnorm_per_stream(d_b_tmp8192_ + t * S::kHcStreamDim, w_->ple_norm_key,
-                                                 d_ple_key_, S::kHiddenSize, S::kHcCount, eps, stream_, err))
-                    return false;
-                if (!kernels::rmsnorm_per_stream(Rt, w_->ple_norm_query, d_ple_query_, S::kHiddenSize, S::kHcCount, eps, stream_, err))
-                    return false;
-                if (!kernels::ple_gate_broadcast(d_ple_key_, d_ple_query_, d_b_block_out_ + t * S::kHiddenSize,
-                                                 d_ple_gated_, S::kHiddenSize, S::kHcCount, stream_, err))
-                    return false;
-                if (!kernels::rmsnorm_per_stream(d_ple_gated_, w_->ple_norm_conv, d_ple_norm_, S::kHiddenSize, S::kHcCount, eps, stream_, err))
-                    return false;
-                if (!kernels::ple_dilated_conv_residual(d_ple_hist_, d_ple_norm_, w_->ple_conv1d, d_ple_gated_, Rt,
-                                                        S::kHcStreamDim, stream_, err))
-                    return false;
-                if (verify_mode && t + 1u < batch) {
-                    if (!cuda_copy_d2d_async(d_verify_small_snaps_[t] + ple_hist_small_off_, d_ple_hist_,
-                                             static_cast<uint64_t>(S::kHcStreamDim) * 9u * sizeof(float), stream_, err)) {
-                        return false;
-                    }
-                }
-            }
+            if (!kernels::rmsnorm_per_stream(d_b_tmp8192_, w_->ple_norm_key, d_b_xn_, S::kHiddenSize, S::kHcCount, eps,
+                                             stream_, err, batch))
+                return false;
+            if (!kernels::rmsnorm_per_stream(d_b_R_, w_->ple_norm_query, d_b_hc_gate_, S::kHiddenSize, S::kHcCount, eps,
+                                             stream_, err, batch))
+                return false;
+            if (!kernels::ple_gate_broadcast(d_b_xn_, d_b_hc_gate_, d_b_block_out_, d_b_tmp8192_, S::kHiddenSize,
+                                             S::kHcCount, stream_, err, batch))
+                return false;
+            if (!kernels::rmsnorm_per_stream(d_b_tmp8192_, w_->ple_norm_conv, d_b_xn_, S::kHiddenSize, S::kHcCount, eps,
+                                             stream_, err, batch))
+                return false;
+            if (!kernels::ple_dilated_conv_residual_window(d_ple_hist_, d_b_xn_, w_->ple_conv1d, d_b_tmp8192_, d_b_R_,
+                                                           S::kHcStreamDim, batch, stream_, err,
+                                                           verify_mode ? d_verify_small_snaps_[0] : nullptr,
+                                                           small_snap_stride_bytes_, ple_hist_small_off_))
+                return false;
             prof_end(stats_.prof_ple_gpu_ms);
         }
 
@@ -2155,14 +2148,77 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const size_t base_hist_size = history_tokens_.size();
 
     // 3. Exact V-token target verification pass (single lm_head weight read for all V rows!)
-    const bool is_greedy = (params.temperature <= 0.0f && params.repetition_penalty == 1.0f);
+    const bool has_rep_pen = (params.repetition_penalty != 1.0f);
+    const bool is_greedy = (params.temperature <= 0.0f && !has_rep_pen);
     const auto t_v0 = Clock::now();
     if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy)) return false;
+
+    // SPEC-09 §3.2: Apply repetition penalty directly on GPU when unique recent tokens fit in scratch (<= 16,384)!
+    // Eliminates the 8 MB pageable logits D2H even when repetition_penalty != 1.0f!
+    bool gpu_rep_pen_applied = false;
+    if (has_rep_pen) {
+        std::vector<int32_t> sorted_rec;
+        sorted_rec.reserve(recent_tokens.size());
+        for (int32_t t : recent_tokens) {
+            if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) sorted_rec.push_back(t);
+        }
+        std::sort(sorted_rec.begin(), sorted_rec.end());
+        std::vector<int32_t> pen_ids;
+        std::vector<uint32_t> pen_counts;
+        pen_ids.reserve(sorted_rec.size() + n_draft_verify);
+        pen_counts.reserve(sorted_rec.size() + n_draft_verify);
+        for (size_t i = 0; i < sorted_rec.size();) {
+            const int32_t tok = sorted_rec[i];
+            uint32_t cnt = 1u;
+            while (i + cnt < sorted_rec.size() && sorted_rec[i + cnt] == tok) ++cnt;
+            pen_ids.push_back(tok);
+            pen_counts.push_back(cnt);
+            i += cnt;
+        }
+        const size_t base_unique = pen_ids.size();
+        for (uint32_t j = 0; j < n_draft_verify; ++j) {
+            const int32_t d = draft_ids[j];
+            if (d < 0 || static_cast<uint32_t>(d) >= S::kVocabSize) continue;
+            if (std::binary_search(pen_ids.begin(), pen_ids.begin() + static_cast<std::ptrdiff_t>(base_unique), d))
+                continue;
+            bool dup = false;
+            for (size_t k = base_unique; k < pen_ids.size(); ++k) {
+                if (pen_ids[k] == d) { dup = true; break; }
+            }
+            if (!dup) {
+                pen_ids.push_back(d);
+                pen_counts.push_back(0u);
+            }
+        }
+        constexpr size_t kMaxGpuPenUnique = static_cast<size_t>(kMaxPrefillBatch) * S::kQsaKvDim;  // 16,384
+        if (pen_ids.size() <= kMaxGpuPenUnique) {
+            if (!pen_ids.empty()) {
+                auto* d_pen_ids = reinterpret_cast<int32_t*>(d_b_tmp512_);
+                auto* d_pen_cnt = reinterpret_cast<uint32_t*>(d_b_tmp512_b_);
+                auto* d_pen_draft = reinterpret_cast<int32_t*>(d_b_tmp512_c_);
+                if (!cuda_copy_h2d_async(d_pen_ids, pen_ids.data(), pen_ids.size() * sizeof(int32_t), stream_, err))
+                    return false;
+                if (!cuda_copy_h2d_async(d_pen_cnt, pen_counts.data(), pen_counts.size() * sizeof(uint32_t), stream_, err))
+                    return false;
+                if (n_draft_verify > 0u) {
+                    if (!cuda_copy_h2d_async(d_pen_draft, draft_ids, n_draft_verify * sizeof(int32_t), stream_, err))
+                        return false;
+                }
+                if (!kernels::apply_repetition_penalty_batch(
+                        d_logits_, V, S::kVocabSize, d_pen_ids, d_pen_cnt, static_cast<uint32_t>(pen_ids.size()),
+                        n_draft_verify > 0u ? d_pen_draft : nullptr, n_draft_verify, params.repetition_penalty,
+                        stream_, err)) {
+                    return false;
+                }
+            }
+            gpu_rep_pen_applied = true;
+        }
+    }
 
     uint32_t matched_drafts = 0;
     int32_t bonus_tok = -1;
 
-    if (is_greedy) {
+    if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
         // SPEC-09 C3: Multi-CTA batched GPU argmax across all SMs (25 us total + 32-byte D2H!)
         if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_, stream_, err)) {
             return false;
@@ -2188,7 +2244,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const uint32_t eff_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                    ? static_cast<uint32_t>(params.top_k)
                                    : 64u;
-        const bool use_gpu_topk = (params.temperature > 0.0f && params.repetition_penalty == 1.0f && eff_k <= 64u);
+        const bool use_gpu_topk = (params.temperature > 0.0f && (!has_rep_pen || gpu_rep_pen_applied) && eff_k <= 64u);
 
         std::vector<int32_t> gpu_top_ids;
         std::vector<float> gpu_top_vals;
@@ -2224,7 +2280,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             } else {
                 float* lr = all_logits.data() + static_cast<size_t>(r) * S::kVocabSize;
-                if (params.repetition_penalty != 1.0f) {
+                if (has_rep_pen && !gpu_rep_pen_applied) {
                     const float rp = params.repetition_penalty;
                     for (int32_t t : cur_recent) {
                         if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
@@ -2268,16 +2324,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
         };
 
-        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+        // SPEC-09 §3.2.3: Deterministic per-(seed, position, purpose) Philox4x32-10 draws!
         std::vector<std::pair<float, int32_t>> dist;
         for (uint32_t r = 0; r < n_draft_verify; ++r) {
             build_dist(r, dist);
+            const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(r));
             const int32_t d = draft_ids[r];
             float pd = 0.0f;
             for (const auto& pr : dist) {
                 if (pr.second == d) { pd = pr.first; break; }
             }
-            if (u01(rng_) < pd) {
+            if (ops::philox_u01(params.seed, sample_pos, ops::kPhiloxAccept) < pd) {
                 ++matched_drafts;
                 cur_recent.push_back(d);
             } else {
@@ -2287,7 +2344,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 if (rem <= 0.0f) {
                     bonus_tok = d;
                 } else {
-                    float draw = u01(rng_) * rem;
+                    float draw = ops::philox_u01(params.seed, sample_pos, ops::kPhiloxCorrect) * rem;
                     bonus_tok = dist.back().second;
                     for (const auto& pr : dist) {
                         if (pr.second == d) continue;
@@ -2300,7 +2357,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
         if (bonus_tok < 0) {
             build_dist(n_draft_verify, dist);
-            float draw = u01(rng_);
+            const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(n_draft_verify));
+            float draw = ops::philox_u01(params.seed, sample_pos, ops::kPhiloxBonus);
             bonus_tok = dist.back().second;
             for (const auto& pr : dist) {
                 draw -= pr.first;
@@ -2601,12 +2659,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (!cuda_copy_h2d_async(d_t_emb, h_emb, static_cast<size_t>(tc) * S::kHiddenSize * sizeof(uint16_t), stream_, err)) {
             std::string tmp; restore_borrowed_slots(tmp); return false;
         }
-        for (uint32_t t = 0; t < tc; ++t) {
-            if (!kernels::replicate_embed_bf16_to_hc(d_t_emb + static_cast<size_t>(t) * S::kHiddenSize,
-                                                     d_m_R + static_cast<size_t>(off + t) * S::kHcStreamDim,
-                                                     S::kHiddenSize, S::kHcCount, stream_, err)) {
-                std::string tmp; restore_borrowed_slots(tmp); return false;
-            }
+        if (!kernels::replicate_embed_bf16_to_hc(d_t_emb,
+                                                 d_m_R + static_cast<size_t>(off) * S::kHcStreamDim,
+                                                 S::kHiddenSize, S::kHcCount, stream_, err, tc)) {
+            std::string tmp; restore_borrowed_slots(tmp); return false;
         }
         // Sync before reusing h_emb on next tile
         if (off + tc < batch) {
@@ -3377,7 +3433,47 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
                               int32_t& out_token,
                               std::string& err) {
     using S = Qwen4A3BShape;
-    if (params.temperature <= 0.0f && params.repetition_penalty == 1.0f) {
+    const bool has_rep_pen = (params.repetition_penalty != 1.0f);
+    bool gpu_rep_pen_applied = false;
+    if (has_rep_pen) {
+        std::vector<int32_t> sorted_rec;
+        sorted_rec.reserve(recent_tokens.size());
+        for (int32_t t : recent_tokens) {
+            if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) sorted_rec.push_back(t);
+        }
+        std::sort(sorted_rec.begin(), sorted_rec.end());
+        std::vector<int32_t> pen_ids;
+        std::vector<uint32_t> pen_counts;
+        pen_ids.reserve(sorted_rec.size());
+        pen_counts.reserve(sorted_rec.size());
+        for (size_t i = 0; i < sorted_rec.size();) {
+            const int32_t tok = sorted_rec[i];
+            uint32_t cnt = 1u;
+            while (i + cnt < sorted_rec.size() && sorted_rec[i + cnt] == tok) ++cnt;
+            pen_ids.push_back(tok);
+            pen_counts.push_back(cnt);
+            i += cnt;
+        }
+        constexpr size_t kMaxGpuPenUnique = static_cast<size_t>(kMaxPrefillBatch) * S::kQsaKvDim;  // 16,384
+        if (pen_ids.size() <= kMaxGpuPenUnique) {
+            if (!pen_ids.empty()) {
+                auto* d_pen_ids = reinterpret_cast<int32_t*>(d_b_tmp512_);
+                auto* d_pen_cnt = reinterpret_cast<uint32_t*>(d_b_tmp512_b_);
+                if (!cuda_copy_h2d_async(d_pen_ids, pen_ids.data(), pen_ids.size() * sizeof(int32_t), stream_, err))
+                    return false;
+                if (!cuda_copy_h2d_async(d_pen_cnt, pen_counts.data(), pen_counts.size() * sizeof(uint32_t), stream_, err))
+                    return false;
+                if (!kernels::apply_repetition_penalty_batch(
+                        d_logits_, 1u, S::kVocabSize, d_pen_ids, d_pen_cnt, static_cast<uint32_t>(pen_ids.size()),
+                        nullptr, 0u, params.repetition_penalty, stream_, err)) {
+                    return false;
+                }
+            }
+            gpu_rep_pen_applied = true;
+        }
+    }
+
+    if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
         if (!kernels::argmax_batch_f32(d_logits_, 1u, S::kVocabSize, d_b_tmp8192_, d_argmax_id_, stream_, err)) return false;
         if (!cuda_copy_d2h_async(h_argmax_id_, d_argmax_id_, sizeof(int32_t), stream_, err)) return false;
         if (!cuda_stream_sync(stream_, err)) return false;
@@ -3389,7 +3485,7 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
                            ? static_cast<uint32_t>(params.top_k)
                            : 64u;
     std::vector<std::pair<float, int32_t>> top;
-    if (params.temperature > 0.0f && params.repetition_penalty == 1.0f && k <= 64u) {
+    if (params.temperature > 0.0f && (!has_rep_pen || gpu_rep_pen_applied) && k <= 64u) {
         auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
         auto* d_tk_vals = d_b_tmp4096_ + k;
         if (!kernels::topk_batch_f32(d_logits_, 1u, S::kVocabSize, k, d_b_tmp8192_, d_tk_ids, d_tk_vals, stream_, err))
@@ -3404,7 +3500,7 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
     } else {
         if (!copy_logits_to_host(h_logits_, err)) return false;
 
-        if (params.repetition_penalty != 1.0f) {
+        if (has_rep_pen && !gpu_rep_pen_applied) {
             const float rp = params.repetition_penalty;
             for (int32_t t : recent_tokens) {
                 if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
@@ -3454,8 +3550,7 @@ bool Qwen4Engine::sample_next(const SamplingParams& params,
 
     float norm_sum = 0.0f;
     for (uint32_t i = 0; i < cut; ++i) norm_sum += probs[i];
-    std::uniform_real_distribution<float> dist(0.0f, norm_sum);
-    float r = dist(rng_);
+    float r = ops::philox_u01(params.seed, static_cast<uint32_t>(pos_), ops::kPhiloxSample) * norm_sum;
     for (uint32_t i = 0; i < cut; ++i) {
         r -= probs[i];
         if (r <= 0.0f) {
