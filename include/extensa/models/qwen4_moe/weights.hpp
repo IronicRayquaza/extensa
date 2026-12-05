@@ -59,10 +59,10 @@ struct LayerWeights {
     HyperConnWeights attn_hc;
     HyperConnWeights mlp_hc;
 
-    // Gated DeltaNet weights (when !is_qsa) — exact FP8 preserves peak DFlash2 acceptance & quality
-    ops::Fp8Matrix gdn_qkv;         // [8192, 2048]
-    ops::Fp8Matrix gdn_z;           // [4096, 2048]
-    ops::Fp8Matrix gdn_out;         // [2048, 4096]
+    // Gated DeltaNet weights (when !is_qsa) — Q6_32 (6.25 bpw, lower MSE than FP8, -21.9% VRAM & bandwidth!)
+    ops::Q6Matrix gdn_qkv;          // [8192, 2048]
+    ops::Q6Matrix gdn_z;            // [4096, 2048]
+    ops::Q6Matrix gdn_out;          // [2048, 4096]
     uint16_t* gdn_in_a{nullptr};    // BF16 [32, 2048]
     uint16_t* gdn_in_b{nullptr};    // BF16 [32, 2048]
     float* gdn_conv1d{nullptr};     // F32 [8192, 4]
@@ -71,11 +71,11 @@ struct LayerWeights {
     float* gdn_norm{nullptr};       // F32 [128] (NO +1.0f)
 
     // QSA weights (when is_qsa)
-    ops::Fp8Matrix qsa_q;           // [8192, 2048]
-    ops::Fp8Matrix qsa_k;           // [512, 2048]
-    ops::Fp8Matrix qsa_v;           // [512, 2048]
-    ops::Fp8Matrix qsa_o;           // [2048, 4096]
-    ops::Fp8Matrix idx_qk;          // [640, 2048]
+    ops::Q6Matrix qsa_q;            // [8192, 2048]
+    ops::Q6Matrix qsa_k;            // [512, 2048]
+    ops::Q6Matrix qsa_v;            // [512, 2048]
+    ops::Q6Matrix qsa_o;            // [2048, 4096]
+    ops::Q6Matrix idx_qk;           // [640, 2048]
     float* qsa_q_norm{nullptr};     // F32 [256] (+1.0f)
     float* qsa_k_norm{nullptr};     // F32 [256] (+1.0f)
     float* idx_q_ln{nullptr};       // F32 [128] (+1.0f)
@@ -99,11 +99,11 @@ struct Qwen4Weights {
 
     std::array<LayerWeights, Qwen4A3BShape::kNumLayers> layers{};
     HyperConnWeights final_hc_mixer;
-    ops::Fp8Matrix lm_head;  // [248320, 2048]
+    ops::Q6Matrix lm_head;  // [248320, 2048]
 
     // Layer 1 PLE projection weights (on device)
-    ops::Fp8Matrix ple_key_proj;   // [8192, 2048]
-    ops::Fp8Matrix ple_val_proj;   // [2048, 2048]
+    ops::Q6Matrix ple_key_proj;   // [8192, 2048]
+    ops::Q6Matrix ple_val_proj;   // [2048, 2048]
     float* ple_conv1d{nullptr};    // F32 [8192, 4]
     float* ple_norm_conv{nullptr}; // F32 [8192] (+1.0f)
     float* ple_norm_key{nullptr};  // F32 [8192] (+1.0f)

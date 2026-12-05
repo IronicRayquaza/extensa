@@ -101,6 +101,64 @@ __global__ void dequant_fp8_to_bf16_kernel(const uint8_t* __restrict__ src,
     dst4[idx * 2u + 1u] = out1;
 }
 
+struct Q6Block1024Pod {
+    uint2 lo[64];
+    uint2 hi_pair[32];
+    uint8_t gs[32];
+};
+
+// Fast vectorized Q6Block1024 (group=32 FP8 scales + per-row scale) -> BF16 dequantizer for cuBLAS prefill.
+__global__ void dequant_q6_to_bf16_kernel(const uint8_t* __restrict__ src_blocks,
+                                          const float* __restrict__ row_scales,
+                                          uint16_t* __restrict__ dst,
+                                          uint32_t rows,
+                                          uint32_t cols) {
+    const uint32_t n16 = cols >> 4;
+    const uint32_t nblk = cols >> 10;
+    const size_t total_16 = static_cast<size_t>(rows) * n16;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_16) return;
+
+    const uint32_t row = static_cast<uint32_t>(idx / n16);
+    const uint32_t c16 = static_cast<uint32_t>(idx - static_cast<size_t>(row) * n16);
+    const uint32_t blk = c16 >> 6;
+    const uint32_t chk = c16 & 63u;
+    const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(
+        src_blocks + (static_cast<size_t>(row) * nblk + blk) * 800ull);
+
+    const float sc = row_scales[row] * __half2float(__nv_cvt_fp8_to_halfraw(bp->gs[chk >> 1], __NV_E4M3));
+    const uint2 lo = bp->lo[chk];
+    const uint32_t p = chk >> 3;
+    const uint32_t half = (chk >> 2) & 1u;
+    const uint32_t c = chk & 3u;
+    const uint2 hp = bp->hi_pair[p * 4u + c];
+    const uint32_t hi = half ? hp.y : hp.x;
+
+    uint4 out0, out1;
+    uint32_t* o32_0 = reinterpret_cast<uint32_t*>(&out0);
+    uint32_t* o32_1 = reinterpret_cast<uint32_t*>(&out1);
+
+    auto pack8 = [&](uint32_t lo_w, uint32_t hi_shift, uint32_t* o32) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t e_lo = (lo_w >> (j * 4)) & 0xFu;
+            const uint32_t o_lo = (lo_w >> (16 + j * 4)) & 0xFu;
+            const uint32_t e_hi = (hi >> (hi_shift + j * 2)) & 3u;
+            const uint32_t o_hi = (hi >> (16 + hi_shift + j * 2)) & 3u;
+            const int q0 = static_cast<int>(e_lo | (e_hi << 4)) - 32;
+            const int q1 = static_cast<int>(o_lo | (o_hi << 4)) - 32;
+            const __nv_bfloat162 b = __floats2bfloat162_rn(static_cast<float>(q0) * sc, static_cast<float>(q1) * sc);
+            o32[j] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+    };
+    pack8(lo.x, 0u, o32_0);
+    pack8(lo.y, 8u, o32_1);
+
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    dst4[idx * 2u] = out0;
+    dst4[idx * 2u + 1u] = out1;
+}
+
 __global__ void f32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, uint32_t n) {
     const uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
     if (i >= n) return;
@@ -235,6 +293,31 @@ bool BlasContext::gemm_nvfp4_batch(const Nvfp4Matrix& w,
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("dequant_nvfp4_to_bf16_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return gemm_bf16_batch(w_bf16_scratch, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
+}
+
+bool BlasContext::gemm_q6_batch(const Q6Matrix& w,
+                                const float* x_f32_dev,
+                                float* y_f32_dev,
+                                uint32_t batch,
+                                uint16_t* w_bf16_scratch,
+                                uint16_t* x_bf16_scratch,
+                                void* stream,
+                                std::string& err) {
+    if ((w.cols & 1023u) != 0) {
+        err = "gemm_q6_batch requires cols % 1024 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const size_t total_16 = static_cast<size_t>(w.rows) * (w.cols >> 4);
+    const uint32_t grid = static_cast<uint32_t>((total_16 + 255u) / 256u);
+    dequant_q6_to_bf16_kernel<<<grid, 256u, 0, cs>>>(
+        w.blocks, w.row_scales, w_bf16_scratch, w.rows, w.cols);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_q6_to_bf16_kernel: ") + cudaGetErrorString(ce);
         return false;
     }
     return gemm_bf16_batch(w_bf16_scratch, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);

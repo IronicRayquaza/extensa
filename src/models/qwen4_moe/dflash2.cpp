@@ -432,7 +432,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const uint32_t eff_vocab = use_pruned ? draft_vocab_limit_ : target_w.lm_head.rows;
 
     const bool graph_valid = (draft_graph_exec_ != nullptr &&
-                              graph_lm_head_key_ == static_cast<const void*>(target_w.lm_head.data) &&
+                              graph_lm_head_key_ == static_cast<const void*>(target_w.lm_head.blocks) &&
                               graph_vocab_limit_key_ == eff_vocab &&
                               graph_logits_key_ == static_cast<const void*>(d_logits_buf) &&
                               graph_stream_key_ == stream);
@@ -495,26 +495,26 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (!dflash2_kernels::add_inplace(d_x_, d_bh_, B * H, stream, err)) return false;
             }
 
-            // 3. Score rows 1..7 through pruned [0..65536) + special [248044..248108) FP8 lm_head (~0.50 ms, 0 extra VRAM!)
+            // 3. Score rows 1..7 through pruned Q6_32 lm_head + special [248044..248108) (0 extra VRAM!)
             if (!dflash2_kernels::rmsnorm_rows(d_x_ + H, norm_, d_xn_, D1, H, cfg_.rms_norm_eps, stream, err)) return false;
             if (use_pruned) {
-                ops::Fp8Matrix lm_lo = target_w.lm_head;
+                ops::Q6Matrix lm_lo = target_w.lm_head;
                 lm_lo.rows = eff_vocab;
-                ops::Fp8Matrix lm_sp = target_w.lm_head;
+                ops::Q6Matrix lm_sp = target_w.lm_head;
                 constexpr uint32_t kSpBase = 248044u;
                 constexpr uint32_t kSpCount = 64u;
-                lm_sp.data = target_w.lm_head.data + static_cast<size_t>(kSpBase) * target_w.lm_head.cols;
+                lm_sp.blocks = target_w.lm_head.blocks + static_cast<size_t>(kSpBase) * target_w.lm_head.row_bytes();
                 lm_sp.row_scales = target_w.lm_head.row_scales + kSpBase;
                 lm_sp.rows = kSpCount;
-                if (!ops::gemv_fp8_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
-                if (!ops::gemv_fp8_batch(lm_sp, d_xn_, d_sp_logits_, D1, stream, err)) return false;
+                if (!ops::gemv_q6_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                if (!ops::gemv_q6_batch(lm_sp, d_xn_, d_sp_logits_, D1, stream, err)) return false;
                 if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, eff_vocab, cfg_.selector_top_k,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     d_sp_logits_, kSpBase, kSpCount)) {
                     return false;
                 }
             } else {
-                if (!ops::gemv_fp8_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
                 if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, cfg_.selector_top_k,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err)) {
                     return false;
@@ -546,7 +546,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             return false;
         }
         draft_graph_exec_ = exec;
-        graph_lm_head_key_ = static_cast<const void*>(target_w.lm_head.data);
+        graph_lm_head_key_ = static_cast<const void*>(target_w.lm_head.blocks);
         graph_vocab_limit_key_ = eff_vocab;
         graph_logits_key_ = static_cast<const void*>(d_logits_buf);
         graph_stream_key_ = stream;

@@ -250,6 +250,111 @@ __global__ void fp8_to_screen2bit_kernel(const uint8_t* __restrict__ src_fp8,
     }
 }
 
+struct Q6Block1024 {
+    uint2 lo[64];      // 512 B (16 x 32B sectors)
+    uint2 hi_pair[32]; // 256 B (8 x 32B sectors): hi_pair[p*4 + c] = {hi(p*8+c), hi(p*8+4+c)}
+    uint8_t gs[32];    //  32 B (1 x 32B sector)
+};
+static_assert(sizeof(Q6Block1024) == 800);
+
+__global__ void bf16_to_q6_32_kernel(const __nv_bfloat16* __restrict__ src,
+                                     uint8_t* __restrict__ dst_blocks,
+                                     float* __restrict__ dst_rscales,
+                                     uint32_t rows,
+                                     uint32_t cols) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+
+    const __nv_bfloat16* row_in = src + static_cast<uint64_t>(row) * cols;
+    const uint32_t nblk = cols >> 10;
+    auto* row_blks = reinterpret_cast<Q6Block1024*>(dst_blocks + static_cast<uint64_t>(row) * nblk * 800ull);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;   // 0..7
+    const uint32_t lane = tid & 31u; // 0..31
+
+    float max_abs = 0.0f;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        const float v = fabsf(__bfloat162float(row_in[c]));
+        if (v > max_abs) max_abs = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xFFFFFFFFu, max_abs, off));
+    }
+    __shared__ float warp_max[8];
+    if (lane == 0) warp_max[wid] = max_abs;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8u) ? warp_max[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+        }
+        if (lane == 0) warp_max[0] = v;
+    }
+    __syncthreads();
+
+    const float rmax = warp_max[0];
+    const float rscale = (rmax > 0.0f) ? (rmax / (31.0f * 256.0f)) : 1.0f;
+    const float inv_rscale = (rmax > 0.0f) ? ((31.0f * 256.0f) / rmax) : 0.0f;
+    if (tid == 0) dst_rscales[row] = rscale;
+
+    __shared__ uint32_t s_hi[64];
+
+    for (uint32_t b = 0; b < nblk; ++b) {
+        // 4 passes of 256 weights = 1024 weights (8 warps x 32 weights per pass)
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const float val = __bfloat162float(row_in[b * 1024u + q * 256u + tid]) * inv_rscale;
+            float gamax = fabsf(val);
+            for (int off = 16; off > 0; off >>= 1) {
+                gamax = fmaxf(gamax, __shfl_xor_sync(0xFFFFFFFFu, gamax, off));
+            }
+            uint8_t gs_fp8 = 0u;
+            uint32_t u = 32u;
+            if (gamax > 0.0f) {
+                const float gs_raw = fminf(gamax / 31.0f, 448.0f);
+                gs_fp8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(gs_raw, __NV_SATFINITE, __NV_E4M3));
+                const float gs_exact = __half2float(__nv_cvt_fp8_to_halfraw(gs_fp8, __NV_E4M3));
+                if (gs_exact > 0.0f) {
+                    const int qi = max(-31, min(31, __float2int_rn(val / gs_exact)));
+                    u = static_cast<uint32_t>(qi + 32);
+                }
+            }
+            const uint32_t half_id = lane >> 4;
+            const uint32_t sub = lane & 15u;
+            const uint32_t base_lane = half_id * 16u;
+            uint32_t lox = 0u, loy = 0u, hiw = 0u;
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                const uint32_t ue0 = __shfl_sync(0xFFFFFFFFu, u, base_lane + 2u * j);
+                const uint32_t uo0 = __shfl_sync(0xFFFFFFFFu, u, base_lane + 2u * j + 1u);
+                const uint32_t ue1 = __shfl_sync(0xFFFFFFFFu, u, base_lane + 8u + 2u * j);
+                const uint32_t uo1 = __shfl_sync(0xFFFFFFFFu, u, base_lane + 8u + 2u * j + 1u);
+                if (sub == 0u) {
+                    lox |= ((ue0 & 0xFu) << (j * 4u)) | ((uo0 & 0xFu) << (16u + j * 4u));
+                    hiw |= (((ue0 >> 4) & 3u) << (j * 2u)) | (((uo0 >> 4) & 3u) << (16u + j * 2u));
+                    loy |= ((ue1 & 0xFu) << (j * 4u)) | ((uo1 & 0xFu) << (16u + j * 4u));
+                    hiw |= (((ue1 >> 4) & 3u) << (8u + j * 2u)) | (((uo1 >> 4) & 3u) << (24u + j * 2u));
+                }
+            }
+            if (sub == 0u) {
+                const uint32_t chk = q * 16u + wid * 2u + half_id;
+                row_blks[b].lo[chk] = make_uint2(lox, loy);
+                s_hi[chk] = hiw;
+            }
+            if (lane == 0u) {
+                row_blks[b].gs[q * 8u + wid] = gs_fp8;
+            }
+        }
+        __syncthreads();
+        if (tid < 32u) {
+            const uint32_t p = tid >> 2;
+            const uint32_t c = tid & 3u;
+            row_blks[b].hi_pair[tid] = make_uint2(s_hi[p * 8u + c], s_hi[p * 8u + 4u + c]);
+        }
+        __syncthreads();
+    }
+}
+
 }  // namespace
 
 bool quantize_bf16_to_nvfp4_46(const void* src_bf16_dev,
@@ -289,6 +394,27 @@ bool pack_fp8_to_screen2bit(const Fp8Matrix& src,
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {
         err = std::string("fp8_to_screen2bit_kernel launch failed: ") + cudaGetErrorString(st);
+        return false;
+    }
+    return true;
+}
+
+bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
+                            uint8_t* dst_blocks_dev,
+                            float* dst_row_scales_dev,
+                            uint32_t rows,
+                            uint32_t cols,
+                            std::string& err) {
+    if (rows == 0 || cols == 0) return true;
+    if ((cols & 1023u) != 0) {
+        err = "quantize_bf16_to_q6_32 requires cols % 1024 == 0";
+        return false;
+    }
+    bf16_to_q6_32_kernel<<<rows, 256u>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
+    const cudaError_t st = cudaGetLastError();
+    if (st != cudaSuccess) {
+        err = std::string("bf16_to_q6_32_kernel launch failed: ") + cudaGetErrorString(st);
         return false;
     }
     return true;

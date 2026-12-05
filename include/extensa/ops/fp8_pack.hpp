@@ -70,4 +70,29 @@ bool pack_fp8_to_screen2bit(const Fp8Matrix& src,
                             float* dst_row_scales_dev,
                             std::string& err);
 
+// Q6_32 (6-bit uniform signed [-31..+31], group=32 FP8-E4M3 scales, per-row F32 scale):
+// Sector-aligned Q6Block1024 layout: 800 bytes = EXACTLY 25 x 32-byte GDDR7 sectors (0% sector amplification!).
+// Each 800-byte block (1024 weights) stores:
+//   [0..511]   64 x uint2  lo      (16 exact 32-B sectors: half2-interleaved low-4-bits)
+//   [512..767] 32 x uint2  hi_pair (8 exact 32-B sectors: paired K=64 even/odd high-2-bits)
+//   [768..799] 32 x uint8  gs      (1 exact 32-B sector: 32 FP8-E4M3 group scales in [0, 256])
+struct Q6Matrix {
+    uint8_t* blocks{nullptr};   // [rows, (cols / 1024) * 800] sector-aligned Q6Block1024
+    float* row_scales{nullptr}; // [rows] F32 (row_amax / (31.0f * 256.0f))
+    uint32_t rows{0};
+    uint32_t cols{0};
+
+    uint64_t row_bytes() const { return static_cast<uint64_t>(cols >> 10) * 800ull; }
+    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * row_bytes(); }
+    uint64_t row_scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
+};
+
+// Quantize a [rows, cols] BF16 matrix on device into sector-aligned Q6Block1024 (requires cols % 1024 == 0).
+bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
+                            uint8_t* dst_blocks_dev,
+                            float* dst_row_scales_dev,
+                            uint32_t rows,
+                            uint32_t cols,
+                            std::string& err);
+
 }  // namespace extensa::ops

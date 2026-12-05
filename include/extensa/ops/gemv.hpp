@@ -32,6 +32,17 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
                       void* stream,
                       std::string& err);
 
+// Q6_32 (6-bit uniform signed [-31..+31], group=32 FP8 scales, per-row F32 scale) Blackwell TC GEMV:
+//   y[b, rows] = (q6(W) * fp8(group_scales) * row_scales) @ x[b, cols]
+// Requires cols % 64 == 0.
+bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err);
+bool gemv_q6_batch(const Q6Matrix& w,
+                   const float* x_dev,
+                   float* y_dev,
+                   uint32_t batch,
+                   void* stream,
+                   std::string& err);
+
 // 2-bit screened exact-FP8-rescored lm_head operations (for 248K vocab in ~0.45 ms!):
 // Scratch buffer size needed in bytes for up to `max_batch <= 8` tokens.
 uint64_t lm_head_screen_scratch_bytes(uint32_t max_batch, uint32_t cols);

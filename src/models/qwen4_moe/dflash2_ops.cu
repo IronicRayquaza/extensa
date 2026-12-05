@@ -615,7 +615,10 @@ bool topk_logprobs(const float* logits_dev,
     topk_chunk_kernel<<<dim3(n_chunks, rows), 256u, 0, cs>>>(
         logits_dev, vocab, sp_logits_dev, sp_id_base, sp_count, top_k, n_lo_chunks, n_chunks, scratch_dev);
     if (!check_launch("topk_chunk", err)) return false;
-    topk_merge_kernel<<<rows, 256u, 0, cs>>>(vocab, top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev);
+    const uint32_t max_valid_id = (sp_logits_dev != nullptr && sp_count > 0)
+                                      ? std::max(vocab, sp_id_base + sp_count)
+                                      : vocab;
+    topk_merge_kernel<<<rows, 256u, 0, cs>>>(max_valid_id, top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev);
     return check_launch("topk_merge", err);
 }
 

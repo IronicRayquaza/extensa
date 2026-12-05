@@ -955,6 +955,95 @@ void test_phase6_kernels() {
         std::printf("[PASS] cpu_nvfp4 Bias-12 + 4-row ILP grouped_misses (B=%u, rel_l2=%.4f)\n", B, rel_l2);
         EXTENSA_ASSERT(rel_l2 < 0.02);
     }
+
+    // 6. Q6_32 quantizer + Blackwell TC gemv_q6 / gemv_q6_batch (small & large) + cuBLAS gemm_q6_batch vs BF16 & FP8!
+    {
+        arena.reset();
+        auto to_bf16 = [](float v) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, 4);
+            return static_cast<uint16_t>(bits >> 16);
+        };
+        auto from_bf16 = [](uint16_t b) {
+            uint32_t bits = static_cast<uint32_t>(b) << 16;
+            float f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        };
+        constexpr uint32_t R = 2048, C = 1024, B = 6;
+        std::vector<uint16_t> h_w_bf16(R * C);
+        std::vector<float> h_w(R * C), h_x(B * C);
+        for (size_t i = 0; i < h_w.size(); ++i) {
+            const float v = std::sin(static_cast<float>(i) * 0.0137f) * 0.4f +
+                            std::cos(static_cast<float>(i) * 0.0311f) * 0.15f;
+            h_w_bf16[i] = to_bf16(v);
+            h_w[i] = from_bf16(h_w_bf16[i]);
+        }
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.0193f);
+
+        auto* d_w_bf16 = static_cast<uint16_t*>(arena.alloc(R * C * 2, 256));
+        auto* d_x = static_cast<float*>(arena.alloc(B * C * 4, 256));
+        auto* d_y_q6 = static_cast<float*>(arena.alloc(B * R * 4, 256));
+        auto* d_y_q6_b1 = static_cast<float*>(arena.alloc(R * 4, 256));
+        auto* d_y_fp8 = static_cast<float*>(arena.alloc(B * R * 4, 256));
+        auto* d_y_gemm = static_cast<float*>(arena.alloc(B * R * 4, 256));
+        auto* d_w_scr = static_cast<uint16_t*>(arena.alloc(R * C * 2, 256));
+        auto* d_x_scr = static_cast<uint16_t*>(arena.alloc(B * C * 2, 256));
+
+        ops::Q6Matrix mq6;
+        mq6.rows = R; mq6.cols = C;
+        mq6.blocks = static_cast<uint8_t*>(arena.alloc(mq6.data_bytes(), 256));
+        mq6.row_scales = static_cast<float*>(arena.alloc(mq6.row_scale_bytes(), 256));
+
+        ops::Fp8Matrix mfp8;
+        mfp8.rows = R; mfp8.cols = C;
+        mfp8.data = static_cast<uint8_t*>(arena.alloc(mfp8.data_bytes(), 256));
+        mfp8.row_scales = static_cast<float*>(arena.alloc(mfp8.scale_bytes(), 256));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w_bf16, h_w_bf16.data(), R * C * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), B * C * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(
+            d_w_bf16, mq6.blocks, mq6.row_scales, R, C, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_w_bf16, mfp8.data, mfp8.row_scales, R, C, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(ops::gemv_q6(mq6, d_x, d_y_q6_b1, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_q6_batch(mq6, d_x, d_y_q6, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(mfp8, d_x, d_y_fp8, B, nullptr, err), err.c_str());
+
+        ops::BlasContext blas;
+        EXTENSA_ASSERT_MSG(blas.init(nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_q6_batch(mq6, d_x, d_y_gemm, B, d_w_scr, d_x_scr, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        blas.release();
+
+        std::vector<float> hy_q6(B * R), hy_b1(R), hy_fp8(B * R), hy_gemm(B * R);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hy_q6.data(), d_y_q6, B * R * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hy_b1.data(), d_y_q6_b1, R * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hy_fp8.data(), d_y_fp8, B * R * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hy_gemm.data(), d_y_gemm, B * R * 4, err), err.c_str());
+
+        double q6_err2 = 0.0, fp8_err2 = 0.0, ref2 = 0.0, gemm_err2 = 0.0, b1_diff = 0.0;
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t r = 0; r < R; ++r) {
+                float ref = 0.0f;
+                for (uint32_t c = 0; c < C; ++c) ref += h_w[r * C + c] * h_x[b * C + c];
+                const double eq6 = hy_q6[b * R + r] - ref;
+                const double efp8 = hy_fp8[b * R + r] - ref;
+                const double egm = hy_gemm[b * R + r] - hy_q6[b * R + r];
+                q6_err2 += eq6 * eq6;
+                fp8_err2 += efp8 * efp8;
+                gemm_err2 += egm * egm;
+                ref2 += static_cast<double>(ref) * ref;
+                if (b == 0) b1_diff = std::max(b1_diff, static_cast<double>(std::fabs(hy_b1[r] - hy_q6[r])));
+            }
+        }
+        const double q6_rel = std::sqrt(q6_err2 / ref2);
+        const double fp8_rel = std::sqrt(fp8_err2 / ref2);
+        const double gemm_rel = std::sqrt(gemm_err2 / ref2);
+        std::printf("[PASS] Q6_32 TC vs BF16 & FP8 (B=%u, q6_rel=%.5f vs fp8_rel=%.5f, b1_diff=%.2e, gemm_rel=%.5f)\n",
+                    B, q6_rel, fp8_rel, b1_diff, gemm_rel);
+        EXTENSA_ASSERT(q6_rel < fp8_rel && q6_rel < 0.015 && b1_diff < 5e-2 && gemm_rel < 5e-3);
+    }
 }
 
 }  // namespace

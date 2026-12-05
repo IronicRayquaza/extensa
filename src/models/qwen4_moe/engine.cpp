@@ -875,10 +875,10 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             prof_start();
             if (!kernels::ple_dequant_fp8(d_ple_raw_fp8_, w_->ple.weight_scale, d_ple_emb_, S::kPleEmbedDim, stream_, err))
                 return false;
-            if (!ops::gemv_fp8(w_->ple_key_proj, d_ple_emb_, d_ple_key_raw_, stream_, err)) return false;
+            if (!ops::gemv_q6(w_->ple_key_proj, d_ple_emb_, d_ple_key_raw_, stream_, err)) return false;
             if (!kernels::rmsnorm_per_stream(d_ple_key_raw_, w_->ple_norm_key, d_ple_key_, S::kHiddenSize, S::kHcCount, eps, stream_, err))
                 return false;
-            if (!ops::gemv_fp8(w_->ple_val_proj, d_ple_emb_, d_ple_val_, stream_, err)) return false;
+            if (!ops::gemv_q6(w_->ple_val_proj, d_ple_emb_, d_ple_val_, stream_, err)) return false;
             if (!kernels::rmsnorm_per_stream(d_R_, w_->ple_norm_query, d_ple_query_, S::kHiddenSize, S::kHcCount, eps, stream_, err))
                 return false;
             if (!kernels::ple_gate_broadcast(d_ple_key_, d_ple_query_, d_ple_val_, d_ple_gated_, S::kHiddenSize, S::kHcCount, stream_, err))
@@ -905,8 +905,8 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         if (!lw.is_qsa) {
             // Gated DeltaNet
             prof_start();
-            if (!ops::gemv_fp8(lw.gdn_qkv, d_mixed_, d_gdn_qkv_in_, stream_, err)) return false;
-            if (!ops::gemv_fp8(lw.gdn_z, d_mixed_, d_gdn_z_, stream_, err)) return false;
+            if (!ops::gemv_q6(lw.gdn_qkv, d_mixed_, d_gdn_qkv_in_, stream_, err)) return false;
+            if (!ops::gemv_q6(lw.gdn_z, d_mixed_, d_gdn_z_, stream_, err)) return false;
             if (!ops::gemv_bf16(lw.gdn_in_a, d_mixed_, d_gdn_alpha_, S::kGdnValHeads, S::kHiddenSize, stream_, err)) return false;
             if (!ops::gemv_bf16(lw.gdn_in_b, d_mixed_, d_gdn_beta_in_, S::kGdnValHeads, S::kHiddenSize, stream_, err)) return false;
             if (!kernels::gdn_conv_silu(d_gdn_conv_hist_[gdn_idx], d_gdn_qkv_in_, lw.gdn_conv1d, d_gdn_qkv_, S::kGdnQkvDim, stream_, err))
@@ -924,16 +924,16 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                                                d_gdn_z_, lw.gdn_norm, eps)) {
                 return false;
             }
-            if (!ops::gemv_fp8(lw.gdn_out, d_gdn_out_, d_block_out_, stream_, err)) return false;
+            if (!ops::gemv_q6(lw.gdn_out, d_gdn_out_, d_block_out_, stream_, err)) return false;
             prof_end(stats_.prof_gdn_ms);
             ++gdn_idx;
         } else {
             // QSA (lossless INT8 KV cache + exact MQA sparse indexer past 2048 tokens)
             prof_start();
-            if (!ops::gemv_fp8(lw.qsa_q, d_mixed_, d_qsa_qfull_, stream_, err)) return false;
-            if (!ops::gemv_fp8(lw.qsa_k, d_mixed_, d_qsa_k_, stream_, err)) return false;
-            if (!ops::gemv_fp8(lw.qsa_v, d_mixed_, d_qsa_v_, stream_, err)) return false;
-            if (!ops::gemv_fp8(lw.idx_qk, d_mixed_, d_idx_qk_, stream_, err)) return false;
+            if (!ops::gemv_q6(lw.qsa_q, d_mixed_, d_qsa_qfull_, stream_, err)) return false;
+            if (!ops::gemv_q6(lw.qsa_k, d_mixed_, d_qsa_k_, stream_, err)) return false;
+            if (!ops::gemv_q6(lw.qsa_v, d_mixed_, d_qsa_v_, stream_, err)) return false;
+            if (!ops::gemv_q6(lw.idx_qk, d_mixed_, d_idx_qk_, stream_, err)) return false;
 
             if (!kernels::qsa_prep_qkv_rope_i8(d_qsa_qfull_, d_qsa_k_, d_qsa_v_, lw.qsa_q_norm, lw.qsa_k_norm,
                                                d_qsa_q_, d_qsa_k_cache_[qsa_idx], d_qsa_k_scales_[qsa_idx],
@@ -971,7 +971,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                                                   S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err)) {
                 return false;
             }
-            if (!ops::gemv_fp8(lw.qsa_o, d_qsa_attn_, d_block_out_, stream_, err)) return false;
+            if (!ops::gemv_q6(lw.qsa_o, d_qsa_attn_, d_block_out_, stream_, err)) return false;
             prof_end(stats_.prof_qsa_ms);
             ++qsa_idx;
         }
@@ -1010,7 +1010,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
     if (compute_logits) {
         prof_start();
         if (!run_hyper_conn_read(w_->final_hc_mixer, /*has_inject=*/false, err)) return false;
-        if (!ops::gemv_fp8(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
+        if (!ops::gemv_q6(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
         prof_end(stats_.prof_lm_head_ms);
     }
 
@@ -1363,11 +1363,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // untouched and writes its post-V state to d_verify_gdn_snap_! This eliminates BOTH 60 MiB D2D copies
     // (pre-verify snap AND rollback restore) on the ~90% of rounds where accepted < V!
 
-    auto fp8_proj = [&](const ops::Fp8Matrix& m, const float* x, float* y) -> bool {
+    auto q6_proj = [&](const ops::Q6Matrix& m, const float* x, float* y) -> bool {
         if (batch <= 8u) {
-            return ops::gemv_fp8_batch(m, x, y, batch, stream_, err);
+            return ops::gemv_q6_batch(m, x, y, batch, stream_, err);
         }
-        return blas_.gemm_fp8_batch(m, x, y, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err);
+        return blas_.gemm_q6_batch(m, x, y, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err);
     };
     auto bf16_proj = [&](const uint16_t* m, const float* x, float* y, uint32_t rows, uint32_t cols) -> bool {
         if (batch <= 8u) {
@@ -1433,8 +1433,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             prof_start();
             if (!kernels::ple_dequant_fp8(d_b_ple_fp8_, w_->ple.weight_scale, d_b_tmp2048_, batch * S::kPleEmbedDim, stream_, err))
                 return false;
-            if (!fp8_proj(w_->ple_key_proj, d_b_tmp2048_, d_b_tmp8192_)) return false;
-            if (!fp8_proj(w_->ple_val_proj, d_b_tmp2048_, d_b_block_out_)) return false;
+            if (!q6_proj(w_->ple_key_proj, d_b_tmp2048_, d_b_tmp8192_)) return false;
+            if (!q6_proj(w_->ple_val_proj, d_b_tmp2048_, d_b_block_out_)) return false;
             for (uint32_t t = 0; t < batch; ++t) {
                 float* Rt = d_b_R_ + t * S::kHcStreamDim;
                 if (!kernels::rmsnorm_per_stream(d_b_tmp8192_ + t * S::kHcStreamDim, w_->ple_norm_key,
@@ -1476,8 +1476,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (!lw.is_qsa) {
             // Gated DeltaNet
             prof_start();
-            if (!fp8_proj(lw.gdn_qkv, d_b_mixed_, d_b_tmp8192_)) return false;
-            if (!fp8_proj(lw.gdn_z, d_b_mixed_, d_b_tmp4096_)) return false;
+            if (!q6_proj(lw.gdn_qkv, d_b_mixed_, d_b_tmp8192_)) return false;
+            if (!q6_proj(lw.gdn_z, d_b_mixed_, d_b_tmp4096_)) return false;
             if (!bf16_proj(lw.gdn_in_a, d_b_mixed_, d_b_small_a_, S::kGdnValHeads, S::kHiddenSize)) return false;
             if (!bf16_proj(lw.gdn_in_b, d_b_mixed_, d_b_small_b_, S::kGdnValHeads, S::kHiddenSize)) return false;
 
@@ -1514,16 +1514,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode)) {
                 return false;
             }
-            if (!fp8_proj(lw.gdn_out, d_b_tmp4096_, d_b_block_out_)) return false;
+            if (!q6_proj(lw.gdn_out, d_b_tmp4096_, d_b_block_out_)) return false;
             prof_end(stats_.prof_gdn_ms);
             ++gdn_idx;
         } else {
             // QSA (batched prep + batched indexer append + batched dense GQA window when <= budget!)
             prof_start();
-            if (!fp8_proj(lw.qsa_q, d_b_mixed_, d_b_tmp8192_)) return false;
-            if (!fp8_proj(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_)) return false;
-            if (!fp8_proj(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_)) return false;
-            if (!fp8_proj(lw.idx_qk, d_b_mixed_, d_b_tmp512_)) return false;
+            if (!q6_proj(lw.qsa_q, d_b_mixed_, d_b_tmp8192_)) return false;
+            if (!q6_proj(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_)) return false;
+            if (!q6_proj(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_)) return false;
+            if (!q6_proj(lw.idx_qk, d_b_mixed_, d_b_tmp512_)) return false;
 
             // Reuse d_b_hc_gate_ (32 x 8192 free during QSA!) to store batched q_out [batch, 4096]
             if (!kernels::qsa_prep_qkv_rope_i8_window(d_b_tmp8192_, d_b_tmp512_c_, d_b_tmp512_b_,
@@ -1583,7 +1583,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         return false;
                 }
             }
-            if (!fp8_proj(lw.qsa_o, d_b_tmp4096_, d_b_block_out_)) return false;
+            if (!q6_proj(lw.qsa_o, d_b_tmp4096_, d_b_block_out_)) return false;
             prof_end(stats_.prof_qsa_ms);
             ++qsa_idx;
         }
@@ -1641,7 +1641,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         (void) greedy_verify;
         prof_start();
         if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, err, attn_xn_ready)) return false;
-        if (!ops::gemv_fp8_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
+        if (!ops::gemv_q6_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
         prof_end(stats_.prof_lm_head_ms);
     } else {
         if (drafter_) {
@@ -1655,7 +1655,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return false;
             if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return false;
             if (!kernels::gr_pre_gated_mix(d_xn_, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
-            if (!ops::gemv_fp8(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
+            if (!ops::gemv_q6(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
         }
     }
 
@@ -1968,16 +1968,24 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
 }
 
 bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool compute_last_logits, std::string& err) {
-    // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 80K+special for English/code/math!
+    // Auto-select adaptive draft vocab: 32K+special for English/JSON/math (~0.15 ms Q6 head!),
+    // 64K+special if prompt uses mid-range tokens, full 248K for multilingual/CJK prompts.
     if (drafter_) {
+        uint32_t mid_toks = 0;
         uint32_t high_toks = 0;
         for (uint32_t i = 0; i < count; ++i) {
-            if (token_ids[i] >= 81920 && token_ids[i] < 248044) ++high_toks;
+            if (token_ids[i] >= 65536 && token_ids[i] < 248044) ++high_toks;
+            else if (token_ids[i] >= 32768 && token_ids[i] < 65536) ++mid_toks;
         }
-        if (high_toks >= 3u) {
+        if (const char* env_v = std::getenv("EXTENSA_DRAFT_VOCAB")) {
+            const int v = std::atoi(env_v);
+            if (v >= 0 && v <= 248320) drafter_->set_draft_vocab_limit(static_cast<uint32_t>(v));
+        } else if (high_toks >= 3u) {
             drafter_->set_draft_vocab_limit(0u);  // full 248K
+        } else if (mid_toks >= 4u) {
+            drafter_->set_draft_vocab_limit(65536u);
         } else if (pos_ == 0) {
-            drafter_->set_draft_vocab_limit(81920u);
+            drafter_->set_draft_vocab_limit(32768u);
         }
     }
     uint32_t off = 0;

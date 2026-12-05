@@ -136,6 +136,31 @@ struct StagingUploader {
         return ops::quantize_bf16_to_nvfp4_46(tmp_dev, out.data, out.group_scales, out.row_scales,
                                               expected_rows, expected_cols, err);
     }
+
+    bool load_q6_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
+                       ops::Q6Matrix& out, std::string& err) {
+        const TensorInfo* t = ar.find(name);
+        if (!t) { err = "missing tensor: " + name; return false; }
+        if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
+            static_cast<uint32_t>(t->shape[0]) != expected_rows ||
+            static_cast<uint32_t>(t->shape[1]) != expected_cols) {
+            err = "shape/dtype mismatch for " + name;
+            return false;
+        }
+        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        if (!ptr) return false;
+
+        staging.reset();
+        void* tmp_dev = staging.alloc(t->nbytes, 256);
+        if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+
+        out.rows = expected_rows;
+        out.cols = expected_cols;
+        out.blocks = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
+        out.row_scales = static_cast<float*>(vram.alloc(out.row_scale_bytes(), 256));
+        return ops::quantize_bf16_to_q6_32(tmp_dev, out.blocks, out.row_scales,
+                                          expected_rows, expected_cols, err);
+    }
 };
 
 }  // namespace
@@ -253,9 +278,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
             if (!lw.is_qsa) {
                 const std::string ap = lp + ".linear_attn";
-                if (!up.load_fp8_quant(ap + ".in_proj_qkv.weight", S::kGdnQkvDim, S::kHiddenSize, lw.gdn_qkv, err)) return false;
-                if (!up.load_fp8_quant(ap + ".in_proj_z.weight", S::kGdnValDim, S::kHiddenSize, lw.gdn_z, err)) return false;
-                if (!up.load_fp8_quant(ap + ".out_proj.weight", S::kHiddenSize, S::kGdnValDim, lw.gdn_out, err)) return false;
+                if (!up.load_q6_quant(ap + ".in_proj_qkv.weight", S::kGdnQkvDim, S::kHiddenSize, lw.gdn_qkv, err)) return false;
+                if (!up.load_q6_quant(ap + ".in_proj_z.weight", S::kGdnValDim, S::kHiddenSize, lw.gdn_z, err)) return false;
+                if (!up.load_q6_quant(ap + ".out_proj.weight", S::kHiddenSize, S::kGdnValDim, lw.gdn_out, err)) return false;
                 if (!up.load_bf16_raw(ap + ".in_proj_a.weight", lw.gdn_in_a, err)) return false;
                 if (!up.load_bf16_raw(ap + ".in_proj_b.weight", lw.gdn_in_b, err)) return false;
                 if (!up.load_f32_vec(ap + ".conv1d.weight", F32Transform::Identity, lw.gdn_conv1d, err)) return false;
@@ -264,11 +289,11 @@ bool Qwen4Weights::load(const std::string& model_dir,
                 if (!up.load_f32_vec(ap + ".norm.weight", F32Transform::Identity, lw.gdn_norm, err)) return false;
             } else {
                 const std::string ap = lp + ".self_attn";
-                if (!up.load_fp8_quant(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q, err)) return false;
-                if (!up.load_fp8_quant(ap + ".k_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_k, err)) return false;
-                if (!up.load_fp8_quant(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v, err)) return false;
-                if (!up.load_fp8_quant(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o, err)) return false;
-                if (!up.load_fp8_quant(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk, err)) return false;
+                if (!up.load_q6_quant(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q, err)) return false;
+                if (!up.load_q6_quant(ap + ".k_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_k, err)) return false;
+                if (!up.load_q6_quant(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v, err)) return false;
+                if (!up.load_q6_quant(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o, err)) return false;
+                if (!up.load_q6_quant(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk, err)) return false;
                 if (!up.load_f32_vec(ap + ".q_norm.weight", F32Transform::AddOne, lw.qsa_q_norm, err)) return false;
                 if (!up.load_f32_vec(ap + ".k_norm.weight", F32Transform::AddOne, lw.qsa_k_norm, err)) return false;
                 if (!up.load_f32_vec(ap + ".indexer.q_layernorm.weight", F32Transform::AddOne, lw.idx_q_ln, err)) return false;
@@ -284,8 +309,8 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
         // Layer 1 PLE projection weights
         const std::string pp = "model.language_model.layers.1.ple";
-        if (!up.load_fp8_quant(pp + ".key_proj.weight", S::kHcStreamDim, S::kHiddenSize, ple_key_proj, err)) return false;
-        if (!up.load_fp8_quant(pp + ".value_proj.weight", S::kHiddenSize, S::kHiddenSize, ple_val_proj, err)) return false;
+        if (!up.load_q6_quant(pp + ".key_proj.weight", S::kHcStreamDim, S::kHiddenSize, ple_key_proj, err)) return false;
+        if (!up.load_q6_quant(pp + ".value_proj.weight", S::kHiddenSize, S::kHiddenSize, ple_val_proj, err)) return false;
         if (!up.load_f32_vec(pp + ".conv1d.weight", F32Transform::Identity, ple_conv1d, err)) return false;
         if (!up.load_f32_vec(pp + ".norm_conv.weight", F32Transform::AddOne, ple_norm_conv, err)) return false;
         if (!up.load_f32_vec(pp + ".norm_key.weight", F32Transform::AddOne, ple_norm_key, err)) return false;
@@ -293,7 +318,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
         // Final hyper-connection mixer + lm_head
         if (!load_hc("model.language_model.hyper_connection_mixer", false, final_hc_mixer)) return false;
-        if (!up.load_fp8_quant("lm_head.weight", S::kVocabSize, S::kHiddenSize, lm_head, err)) return false;
+        if (!up.load_q6_quant("lm_head.weight", S::kVocabSize, S::kHiddenSize, lm_head, err)) return false;
         if (!cuda_sync(err)) return false;
     }  // staging VRAM (~972 MiB) released here!
     dense_load_sec = std::chrono::duration<double>(Clock::now() - t_dense0).count();
