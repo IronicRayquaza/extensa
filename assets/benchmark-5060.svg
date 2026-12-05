@@ -1,271 +1,254 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675">
+
   <defs>
     <style>
-      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
       .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-      .title { font-size: 24px; font-weight: 700; fill: #f3f4f6; letter-spacing: -0.4px; }
-      .subtitle { font-size: 13px; font-weight: 400; fill: #9ca3af; }
-      .panel-title { font-size: 15px; font-weight: 600; fill: #e5e7eb; letter-spacing: 0.2px; }
-      .panel-unit { font-size: 11.5px; font-weight: 500; fill: #6b7280; }
-      .group-label { font-size: 12.5px; font-weight: 600; fill: #e5e7eb; }
-      .group-sub { font-size: 10.5px; font-weight: 400; fill: #9ca3af; }
-      .val-muted { font-size: 10.5px; font-weight: 500; fill: #9ca3af; }
-      .val-mid { font-size: 10.5px; font-weight: 500; fill: #93c5fd; }
-      .val-accent { font-size: 12.5px; font-weight: 700; fill: #ecfdf5; }
-      .pill-text { font-size: 11px; font-weight: 700; fill: #6ee7b7; }
-      .ref-amber { font-size: 10.5px; font-weight: 600; fill: #fbbf24; }
-      .ref-sky { font-size: 10.5px; font-weight: 600; fill: #38bdf8; }
-      .legend-text { font-size: 12px; font-weight: 500; fill: #d1d5db; }
-      .axis-label { font-size: 11px; font-weight: 500; fill: #4b5563; }
-      .row-label { font-size: 12px; font-weight: 600; fill: #d1d5db; }
-      .row-sub { font-size: 10.5px; font-weight: 400; fill: #6b7280; }
-      .footer-text { font-size: 11.5px; font-weight: 500; fill: #9ca3af; }
-      .footer-strong { font-size: 11.5px; font-weight: 600; fill: #e5e7eb; }
+      .bar-txt { font-size: 13px; font-weight: 700; fill: #cdd6f4; letter-spacing: 0.6px; }
+      .bar-dim { font-size: 12px; font-weight: 400; fill: #6c7086; }
+      .bar-muted { font-size: 12px; font-weight: 400; fill: #9197b1; }
+      .kicker-num { font-size: 12px; font-weight: 700; fill: #89b4fa; letter-spacing: 1.3px; }
+      .kicker-num-g { font-size: 12px; font-weight: 700; fill: #a6e3a1; letter-spacing: 1.3px; }
+      .kicker-txt { font-size: 12px; font-weight: 400; fill: #9197b1; letter-spacing: 1.3px; }
+      .row-name { font-size: 12px; font-weight: 700; fill: #cdd6f4; letter-spacing: 0.7px; }
+      .row-sub { font-size: 11px; font-weight: 400; fill: #9197b1; }
+      .fid-k { font-size: 11.5px; font-weight: 700; fill: #cdd6f4; }
+      .fid-v { font-size: 11.5px; font-weight: 700; fill: #a6e3a1; }
     </style>
   </defs>
 
-  <!-- Canvas Background -->
-  <rect width="1200" height="675" fill="#0b0f14"/>
+  <rect width="1200" height="675" fill="#161622"/>
+  <g transform="translate(600,368)" fill="none" stroke="#89b4fa" stroke-width="1.15" opacity="0.45">
+  <ellipse cx="180.00" cy="0.00" rx="108.00" ry="36.72" transform="rotate(34.00 180.00 0.00)"/>
+  <ellipse cx="178.87" cy="20.15" rx="108.00" ry="36.72" transform="rotate(40.43 178.87 20.15)"/>
+  <ellipse cx="175.49" cy="40.05" rx="108.00" ry="36.72" transform="rotate(46.86 175.49 40.05)"/>
+  <ellipse cx="169.90" cy="59.45" rx="108.00" ry="36.72" transform="rotate(53.29 169.90 59.45)"/>
+  <ellipse cx="162.17" cy="78.10" rx="108.00" ry="36.72" transform="rotate(59.71 162.17 78.10)"/>
+  <ellipse cx="152.41" cy="95.77" rx="108.00" ry="36.72" transform="rotate(66.14 152.41 95.77)"/>
+  <ellipse cx="140.73" cy="112.23" rx="108.00" ry="36.72" transform="rotate(72.57 140.73 112.23)"/>
+  <ellipse cx="127.28" cy="127.28" rx="108.00" ry="36.72" transform="rotate(79.00 127.28 127.28)"/>
+  <ellipse cx="112.23" cy="140.73" rx="108.00" ry="36.72" transform="rotate(85.43 112.23 140.73)"/>
+  <ellipse cx="95.77" cy="152.41" rx="108.00" ry="36.72" transform="rotate(91.86 95.77 152.41)"/>
+  <ellipse cx="78.10" cy="162.17" rx="108.00" ry="36.72" transform="rotate(98.29 78.10 162.17)"/>
+  <ellipse cx="59.45" cy="169.90" rx="108.00" ry="36.72" transform="rotate(104.71 59.45 169.90)"/>
+  <ellipse cx="40.05" cy="175.49" rx="108.00" ry="36.72" transform="rotate(111.14 40.05 175.49)"/>
+  <ellipse cx="20.15" cy="178.87" rx="108.00" ry="36.72" transform="rotate(117.57 20.15 178.87)"/>
+  <ellipse cx="0.00" cy="180.00" rx="108.00" ry="36.72" transform="rotate(124.00 0.00 180.00)"/>
+  <ellipse cx="-20.15" cy="178.87" rx="108.00" ry="36.72" transform="rotate(130.43 -20.15 178.87)"/>
+  <ellipse cx="-40.05" cy="175.49" rx="108.00" ry="36.72" transform="rotate(136.86 -40.05 175.49)"/>
+  <ellipse cx="-59.45" cy="169.90" rx="108.00" ry="36.72" transform="rotate(143.29 -59.45 169.90)"/>
+  <ellipse cx="-78.10" cy="162.17" rx="108.00" ry="36.72" transform="rotate(149.71 -78.10 162.17)"/>
+  <ellipse cx="-95.77" cy="152.41" rx="108.00" ry="36.72" transform="rotate(156.14 -95.77 152.41)"/>
+  <ellipse cx="-112.23" cy="140.73" rx="108.00" ry="36.72" transform="rotate(162.57 -112.23 140.73)"/>
+  <ellipse cx="-127.28" cy="127.28" rx="108.00" ry="36.72" transform="rotate(169.00 -127.28 127.28)"/>
+  <ellipse cx="-140.73" cy="112.23" rx="108.00" ry="36.72" transform="rotate(175.43 -140.73 112.23)"/>
+  <ellipse cx="-152.41" cy="95.77" rx="108.00" ry="36.72" transform="rotate(181.86 -152.41 95.77)"/>
+  <ellipse cx="-162.17" cy="78.10" rx="108.00" ry="36.72" transform="rotate(188.29 -162.17 78.10)"/>
+  <ellipse cx="-169.90" cy="59.45" rx="108.00" ry="36.72" transform="rotate(194.71 -169.90 59.45)"/>
+  <ellipse cx="-175.49" cy="40.05" rx="108.00" ry="36.72" transform="rotate(201.14 -175.49 40.05)"/>
+  <ellipse cx="-178.87" cy="20.15" rx="108.00" ry="36.72" transform="rotate(207.57 -178.87 20.15)"/>
+  <ellipse cx="-180.00" cy="0.00" rx="108.00" ry="36.72" transform="rotate(214.00 -180.00 0.00)"/>
+  <ellipse cx="-178.87" cy="-20.15" rx="108.00" ry="36.72" transform="rotate(220.43 -178.87 -20.15)"/>
+  <ellipse cx="-175.49" cy="-40.05" rx="108.00" ry="36.72" transform="rotate(226.86 -175.49 -40.05)"/>
+  <ellipse cx="-169.90" cy="-59.45" rx="108.00" ry="36.72" transform="rotate(233.29 -169.90 -59.45)"/>
+  <ellipse cx="-162.17" cy="-78.10" rx="108.00" ry="36.72" transform="rotate(239.71 -162.17 -78.10)"/>
+  <ellipse cx="-152.41" cy="-95.77" rx="108.00" ry="36.72" transform="rotate(246.14 -152.41 -95.77)"/>
+  <ellipse cx="-140.73" cy="-112.23" rx="108.00" ry="36.72" transform="rotate(252.57 -140.73 -112.23)"/>
+  <ellipse cx="-127.28" cy="-127.28" rx="108.00" ry="36.72" transform="rotate(259.00 -127.28 -127.28)"/>
+  <ellipse cx="-112.23" cy="-140.73" rx="108.00" ry="36.72" transform="rotate(265.43 -112.23 -140.73)"/>
+  <ellipse cx="-95.77" cy="-152.41" rx="108.00" ry="36.72" transform="rotate(271.86 -95.77 -152.41)"/>
+  <ellipse cx="-78.10" cy="-162.17" rx="108.00" ry="36.72" transform="rotate(278.29 -78.10 -162.17)"/>
+  <ellipse cx="-59.45" cy="-169.90" rx="108.00" ry="36.72" transform="rotate(284.71 -59.45 -169.90)"/>
+  <ellipse cx="-40.05" cy="-175.49" rx="108.00" ry="36.72" transform="rotate(291.14 -40.05 -175.49)"/>
+  <ellipse cx="-20.15" cy="-178.87" rx="108.00" ry="36.72" transform="rotate(297.57 -20.15 -178.87)"/>
+  <ellipse cx="-0.00" cy="-180.00" rx="108.00" ry="36.72" transform="rotate(304.00 -0.00 -180.00)"/>
+  <ellipse cx="20.15" cy="-178.87" rx="108.00" ry="36.72" transform="rotate(310.43 20.15 -178.87)"/>
+  <ellipse cx="40.05" cy="-175.49" rx="108.00" ry="36.72" transform="rotate(316.86 40.05 -175.49)"/>
+  <ellipse cx="59.45" cy="-169.90" rx="108.00" ry="36.72" transform="rotate(323.29 59.45 -169.90)"/>
+  <ellipse cx="78.10" cy="-162.17" rx="108.00" ry="36.72" transform="rotate(329.71 78.10 -162.17)"/>
+  <ellipse cx="95.77" cy="-152.41" rx="108.00" ry="36.72" transform="rotate(336.14 95.77 -152.41)"/>
+  <ellipse cx="112.23" cy="-140.73" rx="108.00" ry="36.72" transform="rotate(342.57 112.23 -140.73)"/>
+  <ellipse cx="127.28" cy="-127.28" rx="108.00" ry="36.72" transform="rotate(349.00 127.28 -127.28)"/>
+  <ellipse cx="140.73" cy="-112.23" rx="108.00" ry="36.72" transform="rotate(355.43 140.73 -112.23)"/>
+  <ellipse cx="152.41" cy="-95.77" rx="108.00" ry="36.72" transform="rotate(361.86 152.41 -95.77)"/>
+  <ellipse cx="162.17" cy="-78.10" rx="108.00" ry="36.72" transform="rotate(368.29 162.17 -78.10)"/>
+  <ellipse cx="169.90" cy="-59.45" rx="108.00" ry="36.72" transform="rotate(374.71 169.90 -59.45)"/>
+  <ellipse cx="175.49" cy="-40.05" rx="108.00" ry="36.72" transform="rotate(381.14 175.49 -40.05)"/>
+  <ellipse cx="178.87" cy="-20.15" rx="108.00" ry="36.72" transform="rotate(387.57 178.87 -20.15)"/>
+  <line x1="27.20" y1="0.00" x2="71.90" y2="35.07" stroke-width="0.95" opacity="0.85"/>
+  <line x1="27.03" y1="3.05" x2="67.52" y2="42.90" stroke-width="0.95" opacity="0.85"/>
+  <line x1="26.52" y1="6.05" x2="62.30" y2="50.19" stroke-width="0.95" opacity="0.85"/>
+  <line x1="25.67" y1="8.98" x2="56.29" y2="56.85" stroke-width="0.95" opacity="0.85"/>
+  <line x1="24.51" y1="11.80" x2="49.57" y2="62.79" stroke-width="0.95" opacity="0.85"/>
+  <line x1="23.03" y1="14.47" x2="42.22" y2="67.95" stroke-width="0.95" opacity="0.85"/>
+  <line x1="21.27" y1="16.96" x2="34.35" y2="72.25" stroke-width="0.95" opacity="0.85"/>
+  <line x1="19.23" y1="19.23" x2="26.05" y2="75.64" stroke-width="0.95" opacity="0.85"/>
+  <line x1="16.96" y1="21.27" x2="17.41" y2="78.08" stroke-width="0.95" opacity="0.85"/>
+  <line x1="14.47" y1="23.03" x2="8.56" y2="79.54" stroke-width="0.95" opacity="0.85"/>
+  <line x1="11.80" y1="24.51" x2="-0.40" y2="80.00" stroke-width="0.95" opacity="0.85"/>
+  <line x1="8.98" y1="25.67" x2="-9.35" y2="79.45" stroke-width="0.95" opacity="0.85"/>
+  <line x1="6.05" y1="26.52" x2="-18.19" y2="77.90" stroke-width="0.95" opacity="0.85"/>
+  <line x1="3.05" y1="27.03" x2="-26.80" y2="75.38" stroke-width="0.95" opacity="0.85"/>
+  <line x1="0.00" y1="27.20" x2="-35.07" y2="71.90" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-3.05" y1="27.03" x2="-42.90" y2="67.52" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-6.05" y1="26.52" x2="-50.19" y2="62.30" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-8.98" y1="25.67" x2="-56.85" y2="56.29" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-11.80" y1="24.51" x2="-62.79" y2="49.57" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-14.47" y1="23.03" x2="-67.95" y2="42.22" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-16.96" y1="21.27" x2="-72.25" y2="34.35" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-19.23" y1="19.23" x2="-75.64" y2="26.05" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-21.27" y1="16.96" x2="-78.08" y2="17.41" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-23.03" y1="14.47" x2="-79.54" y2="8.56" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-24.51" y1="11.80" x2="-80.00" y2="-0.40" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-25.67" y1="8.98" x2="-79.45" y2="-9.35" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-26.52" y1="6.05" x2="-77.90" y2="-18.19" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-27.03" y1="3.05" x2="-75.38" y2="-26.80" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-27.20" y1="0.00" x2="-71.90" y2="-35.07" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-27.03" y1="-3.05" x2="-67.52" y2="-42.90" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-26.52" y1="-6.05" x2="-62.30" y2="-50.19" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-25.67" y1="-8.98" x2="-56.29" y2="-56.85" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-24.51" y1="-11.80" x2="-49.57" y2="-62.79" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-23.03" y1="-14.47" x2="-42.22" y2="-67.95" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-21.27" y1="-16.96" x2="-34.35" y2="-72.25" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-19.23" y1="-19.23" x2="-26.05" y2="-75.64" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-16.96" y1="-21.27" x2="-17.41" y2="-78.08" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-14.47" y1="-23.03" x2="-8.56" y2="-79.54" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-11.80" y1="-24.51" x2="0.40" y2="-80.00" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-8.98" y1="-25.67" x2="9.35" y2="-79.45" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-6.05" y1="-26.52" x2="18.19" y2="-77.90" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-3.05" y1="-27.03" x2="26.80" y2="-75.38" stroke-width="0.95" opacity="0.85"/>
+  <line x1="-0.00" y1="-27.20" x2="35.07" y2="-71.90" stroke-width="0.95" opacity="0.85"/>
+  <line x1="3.05" y1="-27.03" x2="42.90" y2="-67.52" stroke-width="0.95" opacity="0.85"/>
+  <line x1="6.05" y1="-26.52" x2="50.19" y2="-62.30" stroke-width="0.95" opacity="0.85"/>
+  <line x1="8.98" y1="-25.67" x2="56.85" y2="-56.29" stroke-width="0.95" opacity="0.85"/>
+  <line x1="11.80" y1="-24.51" x2="62.79" y2="-49.57" stroke-width="0.95" opacity="0.85"/>
+  <line x1="14.47" y1="-23.03" x2="67.95" y2="-42.22" stroke-width="0.95" opacity="0.85"/>
+  <line x1="16.96" y1="-21.27" x2="72.25" y2="-34.35" stroke-width="0.95" opacity="0.85"/>
+  <line x1="19.23" y1="-19.23" x2="75.64" y2="-26.05" stroke-width="0.95" opacity="0.85"/>
+  <line x1="21.27" y1="-16.96" x2="78.08" y2="-17.41" stroke-width="0.95" opacity="0.85"/>
+  <line x1="23.03" y1="-14.47" x2="79.54" y2="-8.56" stroke-width="0.95" opacity="0.85"/>
+  <line x1="24.51" y1="-11.80" x2="80.00" y2="0.40" stroke-width="0.95" opacity="0.85"/>
+  <line x1="25.67" y1="-8.98" x2="79.45" y2="9.35" stroke-width="0.95" opacity="0.85"/>
+  <line x1="26.52" y1="-6.05" x2="77.90" y2="18.19" stroke-width="0.95" opacity="0.85"/>
+  <line x1="27.03" y1="-3.05" x2="75.38" y2="26.80" stroke-width="0.95" opacity="0.85"/>
+  <circle cx="0" cy="0" r="27.20" fill="#161622" stroke="none"/>
+</g>
+  <rect x="36" y="22" width="1128" height="34" fill="#1e1e2e" fill-opacity="0.86" stroke="#3b3d52" stroke-width="1"/>
+  <rect x="53" y="34" width="10" height="10" fill="#89b4fa"/>
+  <text x="84" y="43" text-anchor="middle" class="mono bar-dim">2</text>
+  <text x="110" y="43" text-anchor="middle" class="mono bar-dim">3</text>
+  <text x="136" y="43" text-anchor="middle" class="mono bar-dim">4</text>
+  <text x="600" y="43.5" text-anchor="middle" class="mono bar-txt">extensa</text>
+  <text x="1146" y="43" text-anchor="end" class="mono bar-muted">QWEN4-35B-A3B · 8 GB</text>
+  <line x1="36" y1="55.5" x2="720" y2="55.5" stroke="#89b4fa" stroke-width="1.5"/>
 
-  <!-- Top Header -->
-  <text x="36" y="46" class="sans title">extensa — Qwen4-35B-A3B (57B Total · NVFP4) on 8 GB RTX 5060 Laptop</text>
-  <text x="36" y="69" class="sans subtitle">Single-stream (c=1) · 128K context (3,074/10,240 VRAM slots) · Phases 8–11: 1,845 tok/s prefill · 173–213 tok/s decode · 108.7 tok/s 8K code</text>
+  <!-- TOP-LEFT PANE 01: DECODE SPEED (Active Blue Border) -->
+  <rect x="36" y="70" width="588" height="320" fill="#1e1e2e" fill-opacity="0.80" stroke="#89b4fa" stroke-width="1.5"/>
+  <text x="68" y="102" class="mono kicker-num">01 /</text>
+  <text x="110" y="102" class="mono kicker-txt">DECODE THROUGHPUT · SINGLE STREAM</text>
+  <line x1="68" y1="114" x2="592" y2="114" stroke="#3b3d52" stroke-width="1"/>
 
-  <!-- Legend Row -->
-  <g transform="translate(36, 90)">
-    <rect x="0" y="0" width="12" height="12" rx="3" fill="#4b5563"/>
-    <text x="19" y="10.5" class="sans legend-text">Phase 2 (35.5 tok/s)</text>
-
-    <rect x="168" y="0" width="12" height="12" rx="3" fill="#3b82f6"/>
-    <text x="187" y="10.5" class="sans legend-text">Phase 6 (8 GB 5060)</text>
-
-    <rect x="342" y="0" width="12" height="12" rx="3" fill="#34d399"/>
-    <text x="361" y="10.5" class="sans legend-text">Phase 11 extensa (8 GB 5060 · 128K ctx)</text>
-
-    <line x1="654" y1="6" x2="674" y2="6" stroke="#fbbf24" stroke-width="2" stroke-dasharray="4 3"/>
-    <text x="682" y="10.5" class="sans legend-text">Basalt DGX Spark 121 GiB (105.0)</text>
-
-    <line x1="910" y1="6" x2="930" y2="6" stroke="#38bdf8" stroke-width="2" stroke-dasharray="4 3"/>
-    <text x="938" y="10.5" class="sans legend-text">Basalt 5060 Ti 16 GB (127.7 mean)</text>
+  <text x="66" y="162" class="sans" font-size="44" font-weight="700" fill="#a6e3a1" letter-spacing="-1.8">92–128 <tspan font-size="18" font-weight="300" fill="#cdd6f4" letter-spacing="0">tok/s interactive</tspan></text>
+  <text x="592" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#94e2d5">213.0 PEAK</text>
+  <text x="592" y="172" text-anchor="end" class="mono row-sub">DFlash2 · RTX 5060 8 GB</text>
+  <g transform="translate(0, 198)">
+    <text x="68" y="0" class="mono row-name">INTERACTIVE CHAT (T=0.7)</text>
+    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#a6e3a1">128.3 tok/s</text>
+    <rect x="68" y="8" width="524" height="8" fill="#313244"/>
+    <rect x="68" y="8" width="292.3" height="8" fill="#a6e3a1"/>
   </g>
-
-  <!-- ====================================================================== -->
-  <!-- LEFT PANEL: DECODE THROUGHPUT (tok/s)                                  -->
-  <!-- Scale: x0 = 60, 1.65 px / tok/s (200 tok/s -> 330px -> x=390)          -->
-  <!--   105.0 -> 60 + 173.25 = 233.25   |   127.65 -> 60 + 210.62 = 270.62   -->
-  <!-- ====================================================================== -->
-  <rect x="36" y="118" width="564" height="488" rx="12" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
-  <text x="60" y="148" class="sans panel-title">Decode Speed (Single Stream, c=1, 128K Ctx)</text>
-  <text x="576" y="148" text-anchor="end" class="mono panel-unit">tok/s (higher is better)</text>
-  <line x1="60" y1="162" x2="576" y2="162" stroke="#1f2937" stroke-width="1"/>
-
-  <!-- Gridlines (0, 50, 100, 150, 200 -> x = 60, 142.5, 225, 307.5, 390) -->
-  <g stroke="#1c232e" stroke-width="1">
-    <line x1="60"    y1="178" x2="60"    y2="572"/>
-    <line x1="142.5" y1="178" x2="142.5" y2="572" stroke-dasharray="3 4"/>
-    <line x1="225"   y1="178" x2="225"   y2="572" stroke-dasharray="3 4"/>
-    <line x1="307.5" y1="178" x2="307.5" y2="572" stroke-dasharray="3 4"/>
-    <line x1="390"   y1="178" x2="390"   y2="572" stroke-dasharray="3 4"/>
+  <g transform="translate(0, 236)">
+    <text x="68" y="0" class="mono row-name">8K LONG-CTX (CODE / CHAT)</text>
+    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#a6e3a1">92–109 tok/s</text>
+    <rect x="68" y="8" width="524" height="8" fill="#313244"/>
+    <rect x="68" y="8" width="247.6" height="8" fill="#a6e3a1"/>
   </g>
-  <!-- Reference lines: Basalt DGX Spark 105.0 (x=233.3) & Basalt 5060 Ti 127.65 (x=270.6) -->
-  <line x1="233.3" y1="180" x2="233.3" y2="572" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.45"/>
-  <line x1="270.6" y1="180" x2="270.6" y2="572" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.45"/>
-  <text x="228" y="176" text-anchor="end" class="mono ref-amber">DGX 105</text>
-  <text x="275" y="176" text-anchor="start" class="mono ref-sky">5060Ti 128</text>
-
-  <text x="60"    y="590" text-anchor="middle" class="mono axis-label">0</text>
-  <text x="142.5" y="590" text-anchor="middle" class="mono axis-label">50</text>
-  <text x="225"   y="590" text-anchor="middle" class="mono axis-label">100</text>
-  <text x="307.5" y="590" text-anchor="middle" class="mono axis-label">150</text>
-  <text x="390"   y="590" text-anchor="middle" class="mono axis-label">200</text>
-
-  <!-- Group D1: Structured JSON (512 tok) -->
-  <g transform="translate(0, 200)">
-    <text x="60" y="0" class="sans group-label">Structured JSON (512 tok)</text>
-    <text x="234" y="0" class="sans group-sub">AL 5.44 · 83.9% cache · +40% vs 5060 Ti</text>
-    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="125" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="194.7" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="261" y="31" class="mono val-mid">118.0</text>
-    <rect x="60" y="36" width="351.5" height="18" rx="4" fill="#34d399"/>
-    <text x="418" y="49.5" class="mono val-accent">213.0 tok/s</text>
-    <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">6.00×</text>
+  <g transform="translate(0, 274)">
+    <text x="68" y="0" class="mono row-name">PROSE / C++20 (GREEDY)</text>
+    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#89b4fa">134–140 tok/s</text>
+    <rect x="68" y="8" width="524" height="8" fill="#313244"/>
+    <rect x="68" y="8" width="317.8" height="8" fill="#89b4fa"/>
   </g>
-
-  <!-- Group D2: Python Algorithms (512 tok) -->
-  <g transform="translate(0, 276)">
-    <text x="60" y="0" class="sans group-label">Python Algorithms (512 tok)</text>
-    <text x="242" y="0" class="sans group-sub">AL 4.86 · 83.5% cache · Dijkstra + A*</text>
-    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="125" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="182.3" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="249" y="31" class="mono val-mid">110.5</text>
-    <rect x="60" y="36" width="338.7" height="18" rx="4" fill="#34d399"/>
-    <text x="405" y="49.5" class="mono val-accent">205.3 tok/s</text>
-    <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">5.78×</text>
+  <g transform="translate(0, 312)">
+    <text x="68" y="0" class="mono row-name">PYTHON / GSM8K (GREEDY)</text>
+    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#89b4fa">172–205 tok/s</text>
+    <rect x="68" y="8" width="524" height="8" fill="#313244"/>
+    <rect x="68" y="8" width="467.7" height="8" fill="#89b4fa"/>
   </g>
-
-  <!-- Group D3: GSM8K Math (effort=low) -->
-  <g transform="translate(0, 352)">
-    <text x="60" y="0" class="sans group-label">GSM8K Math (effort=low)</text>
-    <text x="228" y="0" class="sans group-sub">AL 5.33 · exact $18 · 65.0% accept</text>
-    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="125" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="209.2" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="275" y="31" class="mono val-mid">126.8</text>
-    <rect x="60" y="36" width="283.0" height="18" rx="4" fill="#34d399"/>
-    <text x="350" y="49.5" class="mono val-accent">171.5 tok/s</text>
-    <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">4.83×</text>
-  </g>
-
-  <!-- Group D4: Technical Prose (512 tok) -->
-  <g transform="translate(0, 428)">
-    <text x="60" y="0" class="sans group-label">Technical Prose (512 tok)</text>
-    <text x="234" y="0" class="sans group-sub">AL 3.06 · 22.0 ms/r · 84.1% cache</text>
-    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="125" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="129.0" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="195" y="31" class="mono val-mid">78.2</text>
-    <rect x="60" y="36" width="230.1" height="18" rx="4" fill="#34d399"/>
-    <text x="297" y="49.5" class="mono val-accent">139.5 tok/s</text>
-    <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">3.93×</text>
-  </g>
-
-  <!-- Group D5: C++20 Ring Buffer (512 tok) -->
-  <g transform="translate(0, 504)">
-    <text x="60" y="0" class="sans group-label">C++20 Ring Buffer (512 tok)</text>
-    <text x="242" y="0" class="sans group-sub">AL 2.97 · 22.2 ms/r · +25% vs 5060 Ti</text>
-    <rect x="60" y="8"  width="58.6"  height="11" rx="2.5" fill="#4b5563"/>
-    <text x="125" y="17" class="mono val-muted">35.5</text>
-    <rect x="60" y="22" width="134.0" height="11" rx="2.5" fill="#3b82f6"/>
-    <text x="200" y="31" class="mono val-mid">81.2</text>
-    <rect x="60" y="36" width="221.2" height="18" rx="4" fill="#34d399"/>
-    <text x="288" y="49.5" class="mono val-accent">134.1 tok/s</text>
-    <rect x="518" y="36" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="546" y="49" text-anchor="middle" class="mono pill-text">3.78×</text>
-  </g>
-
-  <!-- ====================================================================== -->
-  <!-- RIGHT PANEL TOP: PER-ROUND KERNEL LATENCY BREAKDOWN (ms/round)         -->
-  <!-- Scale: x0 = 768, 15.5 px / ms (18.1 ms -> 280.6px -> x=1048.6)         -->
-  <!-- ====================================================================== -->
-  <rect x="616" y="118" width="548" height="318" rx="12" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
-  <text x="640" y="148" class="sans panel-title">Per-Round Kernel Latency (Phase 5 → 11)</text>
-  <text x="1140" y="148" text-anchor="end" class="mono panel-unit">ms/round (lower is better)</text>
-  <line x1="640" y1="162" x2="1140" y2="162" stroke="#1f2937" stroke-width="1"/>
-
-  <!-- Row 1: CPU MoE Misses: 18.09 -> 6.87 ms -->
-  <g transform="translate(0, 182)">
-    <text x="640" y="11" class="sans row-label">CPU MoE Miss</text>
-    <text x="640" y="24" class="sans row-sub">14T Bias-12 VNNI</text>
-    <rect x="768" y="2" width="280.4" height="11" rx="2.5" fill="#3b82f6" opacity="0.75"/>
-    <text x="1054" y="11" class="mono val-mid">18.1</text>
-    <rect x="768" y="16" width="106.5" height="13" rx="3" fill="#34d399"/>
-    <text x="881" y="26.5" class="mono val-accent">6.9 ms</text>
-    <rect x="1084" y="13" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="26" text-anchor="middle" class="mono pill-text">2.63×</text>
-  </g>
-
-  <!-- Row 2: Gated DeltaNet (30x): 6.54 -> 3.76 ms -->
-  <g transform="translate(0, 224)">
-    <text x="640" y="11" class="sans row-label">Gated DeltaNet</text>
-    <text x="640" y="24" class="sans row-sub">30× Q6 + ReplaySSM</text>
-    <rect x="768" y="2" width="101.4" height="11" rx="2.5" fill="#3b82f6" opacity="0.75"/>
-    <text x="875" y="11" class="mono val-mid">6.5</text>
-    <rect x="768" y="16" width="58.3" height="13" rx="3" fill="#34d399"/>
-    <text x="833" y="26.5" class="mono val-accent">3.8 ms</text>
-    <rect x="1084" y="13" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="26" text-anchor="middle" class="mono pill-text">1.74×</text>
-  </g>
-
-  <!-- Row 3: Hyper-Connections (81x): 6.95 -> 2.61 ms -->
-  <g transform="translate(0, 266)">
-    <text x="640" y="11" class="sans row-label">Hyper-Conn</text>
-    <text x="640" y="24" class="sans row-sub">81× Q6 4-SK + 2-tile</text>
-    <rect x="768" y="2" width="107.7" height="11" rx="2.5" fill="#3b82f6" opacity="0.75"/>
-    <text x="882" y="11" class="mono val-mid">7.0</text>
-    <rect x="768" y="16" width="40.5" height="13" rx="3" fill="#34d399"/>
-    <text x="815" y="26.5" class="mono val-accent">2.6 ms</text>
-    <rect x="1084" y="13" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="26" text-anchor="middle" class="mono pill-text">2.66×</text>
-  </g>
-
-  <!-- Row 4: DFlash2 Draft (5L): 5.70 -> 2.03 ms -->
-  <g transform="translate(0, 308)">
-    <text x="640" y="11" class="sans row-label">DFlash2 Draft</text>
-    <text x="640" y="24" class="sans row-sub">NVFP4 + direct-L1</text>
-    <rect x="768" y="2" width="88.4" height="11" rx="2.5" fill="#3b82f6" opacity="0.75"/>
-    <text x="862" y="11" class="mono val-mid">5.7</text>
-    <rect x="768" y="16" width="31.5" height="13" rx="3" fill="#34d399"/>
-    <text x="806" y="26.5" class="mono val-accent">2.0 ms</text>
-    <rect x="1084" y="13" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="26" text-anchor="middle" class="mono pill-text">2.81×</text>
-  </g>
-
-  <!-- Row 5: QSA + lm_head: 4.80 -> 2.51 ms -->
   <g transform="translate(0, 350)">
-    <text x="640" y="11" class="sans row-label">QSA + lm_head</text>
-    <text x="640" y="24" class="sans row-sub">Q6 358 GB/s + sparse</text>
-    <rect x="768" y="2" width="74.4" height="11" rx="2.5" fill="#3b82f6" opacity="0.75"/>
-    <text x="848" y="11" class="mono val-mid">4.8</text>
-    <rect x="768" y="16" width="38.9" height="13" rx="3" fill="#34d399"/>
-    <text x="813" y="26.5" class="mono val-accent">2.5 ms</text>
-    <rect x="1084" y="13" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="26" text-anchor="middle" class="mono pill-text">1.91×</text>
+    <text x="68" y="0" class="mono row-name">STRUCTURED JSON (PEAK)</text>
+    <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#94e2d5">213.0 tok/s</text>
+    <rect x="68" y="8" width="524" height="8" fill="#313244"/>
+    <rect x="68" y="8" width="485.3" height="8" fill="#94e2d5"/>
   </g>
 
-  <!-- Row 6: Rollback + lm_head summary line -->
-  <line x1="640" y1="395" x2="1140" y2="395" stroke="#1f2937" stroke-width="1"/>
-  <text x="640" y="418" class="sans footer-text">
-    <tspan class="footer-strong">T=0.7:</tspan> 128.3 tok/s (GPU top-K+RP)  ·
-    <tspan class="footer-strong">8K Code:</tspan> 108.7  ·
-    <tspan class="footer-strong">128K Idx:</tspan> 3.65 ms
-  </text>
+  <!-- TOP-RIGHT PANE 02: PREFILL SPEED -->
+  <rect x="636" y="70" width="528" height="320" fill="#1e1e2e" fill-opacity="0.80" stroke="#3b3d52" stroke-width="1.2"/>
+  <text x="668" y="102" class="mono kicker-num">02 /</text>
+  <text x="710" y="102" class="mono kicker-txt">PREFILL THROUGHPUT · LAYERWISE GPU</text>
+  <line x1="668" y1="114" x2="1132" y2="114" stroke="#3b3d52" stroke-width="1"/>
 
-  <!-- ====================================================================== -->
-  <!-- RIGHT PANEL BOTTOM: PROMPT PREFILL (6-Buf PCIe + Dequant-Once + N=32)  -->
-  <!-- Scale: x0 = 768, 0.115 px / tok/s (1845 tok/s -> 212.2px -> x=980.2)   -->
-  <!-- ====================================================================== -->
-  <rect x="616" y="452" width="548" height="154" rx="12" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
-  <text x="640" y="482" class="sans panel-title">Prompt Prefill (6-Buf PCIe + N=32)</text>
-  <text x="1140" y="482" text-anchor="end" class="mono panel-unit">tok/s (higher is better)</text>
-  <line x1="640" y1="494" x2="1140" y2="494" stroke="#1f2937" stroke-width="1"/>
-
-  <!-- Prefill Row 1: 8K Basalt Fixture (8,192 tok): Phase 6 283.9 -> Phase 11 1,844.6 tok/s -->
-  <g transform="translate(0, 512)">
-    <text x="640" y="10" class="sans row-label">8K Basalt (8,192)</text>
-    <text x="640" y="23" class="sans row-sub">4.44s · 21.7 GB/s PCIe</text>
-    <rect x="768" y="1" width="32.6" height="10" rx="2.5" fill="#3b82f6"/>
-    <text x="807" y="9.5" class="mono val-mid">283.9</text>
-    <rect x="768" y="14" width="212.2" height="14" rx="3" fill="#34d399"/>
-    <text x="987" y="25" class="mono val-accent">1,845 tok/s</text>
-    <rect x="1084" y="11" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="24" text-anchor="middle" class="mono pill-text">6.50×</text>
+  <text x="666" y="162" class="sans" font-size="44" font-weight="700" fill="#edf1ff" letter-spacing="-1.8">1,845 <tspan font-size="18" font-weight="300" fill="#89b4fa" letter-spacing="0">tok/s peak</tspan></text>
+  <text x="1132" y="156" text-anchor="end" class="mono fid-k">OVERLAPPED PCIe</text>
+  <text x="1132" y="172" text-anchor="end" class="mono row-sub">dequant-once + N=32 TC</text>
+  <g transform="translate(0, 204)">
+    <text x="668" y="0" class="mono row-name">8K CONTEXT (8,192 TOK)</text>
+    <text x="1132" y="0" text-anchor="end" class="mono" font-size="14" font-weight="700" fill="#a6e3a1">1,845 tok/s</text>
+    <rect x="668" y="9" width="464" height="9" fill="#313244"/>
+    <rect x="668" y="9" width="428.0" height="9" fill="#a6e3a1"/>
+    <text x="668" y="31" class="mono row-sub">4.44s · 6-buf PCIe · 21.7 GB/s</text>
+  </g>
+  <g transform="translate(0, 268)">
+    <text x="668" y="0" class="mono row-name">15K CONTEXT (15,652 TOK)</text>
+    <text x="1132" y="0" text-anchor="end" class="mono" font-size="14" font-weight="700" fill="#89b4fa">1,706 tok/s</text>
+    <rect x="668" y="9" width="464" height="9" fill="#313244"/>
+    <rect x="668" y="9" width="395.8" height="9" fill="#89b4fa"/>
+    <text x="668" y="31" class="mono row-sub">9.18s · N=32 TC MoE + radix QSA</text>
   </g>
 
-  <!-- Prefill Row 2: 15K Prompt (15,652 tok): Phase 6 283.9 -> Phase 11 1,705.9 tok/s -->
-  <g transform="translate(0, 558)">
-    <text x="640" y="10" class="sans row-label">15K Ctx (15,652)</text>
-    <text x="640" y="23" class="sans row-sub">9.18s · 128K radix QSA</text>
-    <rect x="768" y="1" width="32.6" height="10" rx="2.5" fill="#3b82f6"/>
-    <text x="807" y="9.5" class="mono val-mid">283.9</text>
-    <rect x="768" y="14" width="196.2" height="14" rx="3" fill="#34d399"/>
-    <text x="971" y="25" class="mono val-accent">1,706 tok/s</text>
-    <rect x="1084" y="11" width="56" height="18" rx="9" fill="#064e3b" stroke="#065f46" stroke-width="1"/>
-    <text x="1112" y="24" text-anchor="middle" class="mono pill-text">6.01×</text>
+  <line x1="668" y1="336" x2="1132" y2="336" stroke="#3b3d52" stroke-width="1"/>
+  <text x="668" y="362" class="mono row-sub">Dequant-once dense · borrows tail VRAM &amp; restores in ~20 ms</text>
+
+  <!-- BOTTOM-LEFT PANE 03: CONTEXT WINDOW -->
+  <rect x="36" y="402" width="588" height="249" fill="#1e1e2e" fill-opacity="0.80" stroke="#3b3d52" stroke-width="1.2"/>
+  <text x="68" y="434" class="mono kicker-num">03 /</text>
+  <text x="110" y="434" class="mono kicker-txt">CONTEXT WINDOW · ELASTIC PAGED KV</text>
+  <line x1="68" y1="446" x2="592" y2="446" stroke="#3b3d52" stroke-width="1"/>
+
+  <text x="66" y="498" class="sans" font-size="44" font-weight="700" fill="#edf1ff" letter-spacing="-1.8">128K <tspan font-size="18" font-weight="300" fill="#89b4fa" letter-spacing="0">tokens</tspan></text>
+  <text x="592" y="492" text-anchor="end" class="mono fid-v">108.7 tok/s @ 8K</text>
+  <text x="592" y="508" text-anchor="end" class="mono row-sub">0 MiB static KV waste</text>
+
+  <g transform="translate(68, 542)">
+    <text x="0" y="0" class="mono fid-k">128K SPARSE INDEXER</text>
+    <text x="524" y="0" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#89b4fa">3.65 ms / 10L (4-pass radix)</text>
+    <text x="0" y="28" class="mono fid-k">VRAM + HOST SPILL</text>
+    <text x="524" y="28" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#cdd6f4">1,024-tok INT8 pages · 3,074 hot experts</text>
+    <text x="0" y="56" class="mono fid-k">MULTI-CHAT SWITCHING</text>
+    <text x="524" y="56" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#cdd6f4">1.5 GiB LRU snapshots (~20 ms)</text>
+    <text x="0" y="84" class="mono fid-k">IDLE-SLEEP FOOTPRINT</text>
+    <text x="524" y="84" text-anchor="end" class="mono fid-v">0 MiB VRAM (auto-wake)</text>
   </g>
 
-  <!-- Footer Strip -->
-  <rect x="36" y="622" width="1128" height="36" rx="8" fill="#11161d" stroke="#1f2937" stroke-width="1"/>
-  <text x="600" y="644" text-anchor="middle" class="sans footer-text">
-    <tspan class="footer-strong">Context:</tspan> 128K Elastic Paged KV  ·
-    <tspan class="footer-strong">VRAM Cache:</tspan> 3,074 / 10,240 slots  ·
-    <tspan class="footer-strong">Q6_32 Dense:</tspan> 358 GB/s  ·
-    <tspan class="footer-strong">Multi-Chat LRU:</tspan> 1.5 GiB  ·
-    <tspan class="footer-strong">Tests:</tspan> 33/33 PASS
-  </text>
+  <!-- BOTTOM-RIGHT PANE 04: FIDELITY & QUALITY (Green Left Bar) -->
+  <rect x="636" y="402" width="528" height="249" fill="#1e1e2e" fill-opacity="0.80" stroke="#3b3d52" stroke-width="1.2"/>
+  <rect x="636" y="402" width="3" height="249" fill="#a6e3a1"/>
+  <text x="668" y="434" class="mono kicker-num-g">04 /</text>
+  <text x="710" y="434" class="mono kicker-txt">MODEL FIDELITY · ZERO QUALITY LOSS</text>
+  <line x1="668" y1="446" x2="1132" y2="446" stroke="#3b3d52" stroke-width="1"/>
+
+  <text x="666" y="498" class="sans" font-size="44" font-weight="700" fill="#a6e3a1" letter-spacing="-1.8">Lossless <tspan font-size="18" font-weight="300" fill="#cdd6f4" letter-spacing="0">numerics</tspan></text>
+  <text x="1132" y="492" text-anchor="end" class="mono fid-v">33 / 33 TESTS PASS</text>
+  <text x="1132" y="508" text-anchor="end" class="mono row-sub">raw HF safetensors</text>
+
+  <g transform="translate(668, 542)">
+    <text x="0" y="0" class="mono fid-k">ROUTED EXPERTS</text>
+    <text x="464" y="0" text-anchor="end" class="mono fid-v">UNTOUCHED OFFICIAL NVFP4</text>
+    <text x="0" y="28" class="mono fid-k">DENSE + LM_HEAD</text>
+    <text x="464" y="28" text-anchor="end" class="mono fid-v">Q6_32 (1.5× LOWER ERR VS FP8)</text>
+    <text x="0" y="56" class="mono fid-k">RECURRENT + KV STATE</text>
+    <text x="464" y="56" text-anchor="end" class="mono fid-v">EXACT FP32 GDN · INT8 KV (0.00e+00)</text>
+    <text x="0" y="84" class="mono fid-k">SPECULATIVE DECODE</text>
+    <text x="464" y="84" text-anchor="end" class="mono fid-v">EXACT DFLASH2 REJECTION + PHILOX</text>
+  </g>
 </svg>

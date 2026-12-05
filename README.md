@@ -5,15 +5,15 @@
 [![Stack](https://img.shields.io/badge/C%2B%2B20%20%2B%20CUDA-Zero%20Python%20Runtime-f7a41d)](configure.py)
 [![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20NVFP4%20%2B%20DFlash2-8b5cf6)](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
 
-### A 35B frontier hybrid MoE model — running at 173–213 tokens/second on an 8 GB laptop GPU (up to 128K context).
+### A 35B frontier hybrid MoE model — running at 92–128 tok/s interactive (up to 213 tok/s peak) on an 8 GB laptop GPU, up to 128K context.
 
 [`Qwen4-35B-A3B`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) packs **10,240 MoE experts** (`16.9 GiB` even in NVFP4) plus a **19.1 GiB** per-layer n-gram embedding table — over **4× the VRAM** of an 8 GB RTX 5060 Laptop. Most engines either refuse to load it or crawl at ~10 tok/s waiting on CPU offloading.
 
 **Extensa** — named after Descartes' *res extensa*, turning extended silicon, memory hierarchies, and PCIe/NVMe buses into reasoning — is a modular, zero-Python-runtime **C++20 + Blackwell CUDA (`sm_120a`)** inference engine built from first principles for 8 GB+ consumer GPUs. It loads raw Hugging Face safetensors directly with zero offline repacking and turns VRAM, pinned host RAM, AVX-VNNI CPU cores, and NVMe `io_uring` storage into one tightly pipelined engine.
 
-| **172.7 tok/s mean** | **1,845 tok/s prefill** | **128K+ context** | **0 MiB idle** |
+| **92–128 tok/s interactive** | **1,845 tok/s prefill** | **128K+ context** | **0 MiB idle** |
 | :---: | :---: | :---: | :---: |
-| `213` JSON · `205` Python · `172–206` GSM8K · `140` Prose · `134–139` C++20 · `128` sampled (`T=0.7`) | 6-buffer PCIe streaming + `N=32` TC MoE + dequant-once (`1,706–1,845 tok/s` @ 8K–15K, `6.5×`) | Elastic demand-paged INT8 KV + pinned RAM spill + 128K radix indexer (`3.65 ms/10L`) | `--idle-sleep` frees 100% of VRAM & RAM, wakes transparently |
+| Everyday `T=0.7` chat & 8K long-ctx (`92–128`), up to `213` JSON / `205` Python / `172–206` GSM8K greedy | 6-buffer PCIe streaming + `N=32` TC MoE + dequant-once (`1,706–1,845 tok/s` @ 8K–15K, `6.5×`) | Elastic demand-paged INT8 KV + pinned RAM spill + 128K radix indexer (`3.65 ms/10L`) | `--idle-sleep` frees 100% of VRAM & RAM, wakes transparently |
 
 ![extensa Qwen4-35B-A3B RTX 5060 Laptop 8 GB Benchmarks](assets/benchmark-5060.png)
 

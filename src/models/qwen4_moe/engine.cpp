@@ -3327,7 +3327,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool c
         const int v = std::atoi(env_m);
         gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
     }
-    if (count >= gpu_prefill_min && w_->pinned_experts.is_pinned() && active_expert_slots_ >= 320u) {
+    if (count >= gpu_prefill_min && w_->pinned_experts.host_base() != nullptr && active_expert_slots_ >= 320u) {
         constexpr uint32_t kMaxMega = 4096u;
         uint32_t off = 0;
         while (off < count) {
