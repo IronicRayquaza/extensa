@@ -135,13 +135,13 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 | Flag | Default | Description |
 |---|---|---|
 | `--dflash <dir>` | none | Path to `RadixArk/Qwen4-35B-A3B-Dflash2` drafter checkpoint |
-| `--spec-window <N>` | `6` | Maximum speculative verification window (`W ∈ [3..8]` adaptive) |
+| `--spec-window <N>` | `8` | Maximum speculative verification window (`W ∈ [3..8]` adaptive) |
 | `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged INT8 KV + host spill up to `128K+`) |
 | `--effort <level>` | `low` | Qwen4 reasoning effort: `off` \| `low` \| `high` \| `xhigh` |
-| `--temp <F>` / `--top-p <F>` / `--top-k <N>` | `0.0` / `0.95` / `20` | Sampling parameters (`0.0` = exact greedy) |
-| `--max-tokens <N>` | `512` | Maximum generated tokens (`generate`) |
+| `--temp <F>` / `--top-p <F>` / `--top-k <N>` | `0.0` (`0.7` in `serve`) / `0.95` / `40` | Sampling parameters (`0.0` = exact greedy) |
+| `--max-tokens <N>` | `128` | Maximum generated tokens (`generate`) |
 | `--host` / `--port` | `127.0.0.1` / `8087` | Bind address and TCP port (`serve`) |
-| `--model-name <ID>` | `extensa-qwen4` | Model ID advertised by `/v1/models` |
+| `--model-name <ID>` | `qwen4-35b-a3b` | Model ID advertised by `/v1/models` |
 | `--api-key-file <PATH>` | none | Constant-time `Authorization: Bearer <key>` auth on `/v1/*` (`/health` stays open) |
 | `--idle-sleep <SEC>` | `0` (off) | Release 100% of VRAM & host experts after `SEC` idle seconds; auto-wake on next request |
 | `--expert-profile <PATH>` | `<model_dir>/.extensa-warm-cache.bin` | Pre-warmed `40×256` hot-expert profile path |
