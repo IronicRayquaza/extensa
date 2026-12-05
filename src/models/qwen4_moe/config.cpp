@@ -102,12 +102,13 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t qsa_mat = (static_cast<uint64_t>(S::kNumQsaLayers) *
                              (S::kQsaQProjOut + 2 * S::kQsaKvDim + S::kQsaQDim + S::kIdxProjOut) * S::kHiddenSize * q6_num) / q6_den;
     const uint64_t hc_mat = static_cast<uint64_t>(S::kNumLayers * 2 + 1) *
-                            (2 * S::kHcLowRank * S::kHcStreamDim) * q_mult;
+                            ((S::kHcLowRank * S::kHcStreamDim * q6_num) / q6_den +
+                             (S::kHcLowRank * S::kHcStreamDim * q_mult));
     const uint64_t shared_mat = static_cast<uint64_t>(S::kNumLayers) *
                                 (3 * S::kSharedInter * S::kHiddenSize) * q_mult;
     const uint64_t lm_head_mat = (static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * q6_num) / q6_den;
-    // Tightened small BF16/F32 tensors (routers 40 MiB, block_inject 5 MiB, PLE Q6 16 MiB, norms/conv/scales ~25 MiB -> 100 MiB!)
-    const uint64_t small_bf16_and_scales = 100ull << 20;
+    // Tightened small BF16/F32 tensors (routers 40, block_inject 5, gdn_ab 7.5, PLE Q6 15.6, norms/scales/align ~15 -> 88 MiB!)
+    const uint64_t small_bf16_and_scales = 88ull << 20;
     p.dense_vram_bytes = gdn_mat + qsa_mat + hc_mat + shared_mat + lm_head_mat + small_bf16_and_scales;
 
     // GDN recurrent state: FP32 (60 MiB across 30 layers) + conv ring (3 MiB)

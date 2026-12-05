@@ -48,7 +48,7 @@ struct PleTableStore {
 };
 
 struct HyperConnWeights {
-    ops::Fp8Matrix down;            // [256, 8192]
+    ops::Q6Matrix down;             // [256, 8192] Q6_32 (sector-aligned, -35.5 MiB VRAM & -22% BW!)
     ops::Fp8Matrix up;              // [8192, 256]
     uint16_t* block_inject{nullptr};// BF16 [4, 8192] (null on final mixer)
     float* hc_norm{nullptr};        // F32 [8192] (pre-added +1.0f on load)

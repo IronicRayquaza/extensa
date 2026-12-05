@@ -70,6 +70,20 @@ bool lm_head_screen_topk_logprobs_batch(const Screen2BitMatrix& screen,
                                         void* stream,
                                         std::string& err);
 
+// Fused 4-way Split-K Q6_32 down + 2-tile 64-block FP8 up Hyper-Connection Read (batch <= 8):
+//   1. hc_down_splitk_q6_tc_kernel: 4-way Split-K Q6_32 down[256, 8192] + fused block_inject (64+4=68 blocks, 2.6 waves on 26 SMs!).
+//   2. hc_up_silu_mix_4sk_fp8_tc_kernel: 64 blocks (2 tiles of 16 hidden dims/block) -> 4x less partial reduction + expf overhead!
+bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
+                                const Fp8Matrix& up,
+                                const float* xn_dev,
+                                float* partial_dev,
+                                float* mixed_dev,
+                                uint32_t batch,
+                                void* stream,
+                                std::string& err,
+                                const uint16_t* block_inject_bf16 = nullptr,
+                                float* inject_out_dev = nullptr);
+
 // Fused Split-K Hyper-Connection Read (2 kernels total instead of 5: eliminates gr_down_silu, gr_pre_gated_mix,
 // and fixes hc.down's 16-block SM under-utilization -> 128 blocks!):
 //   1. hc_down_splitk_fp8_batch: computes 8-way Split-K partial of down[256, 8192] @ xn[B, 8192] into `partial_dev` (size >= 8*B*256 floats).

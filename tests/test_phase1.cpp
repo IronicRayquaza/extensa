@@ -775,6 +775,29 @@ void test_phase6_kernels() {
         for (size_t i = 0; i < h_ref.size(); ++i) max_diff = std::max(max_diff, std::fabs(h_ref[i] - h_fus[i]));
         std::printf("[PASS] hc_read_fused_fp8_batch Split-K TC (B=%u, max_diff=%.2e)\n", B, max_diff);
         EXTENSA_ASSERT(max_diff < 5e-3f);
+
+        // Also test Q6_32 4-way Split-K hc.down + 2-tile 64-block hc.up fused kernel!
+        ops::Q6Matrix m_down_q6;
+        m_down_q6.rows = LR;
+        m_down_q6.cols = SD;
+        m_down_q6.blocks = static_cast<uint8_t*>(arena.alloc(m_down_q6.row_bytes() * LR));
+        m_down_q6.row_scales = static_cast<float*>(arena.alloc(LR * 4));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp_bf16, h_down_bf16.data(), LR * SD * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_tmp_bf16, m_down_q6.blocks, m_down_q6.row_scales, LR, SD, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(ops::gemv_q6_batch(m_down_q6, d_xn, d_lo, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::gr_down_silu(d_lo, B * LR, HC, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(m_up, d_lo, d_gate, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::gr_pre_gated_mix(d_xn, d_gate, d_mix_ref, H, HC, nullptr, err, B), err.c_str());
+
+        EXTENSA_ASSERT_MSG(ops::hc_read_fused_q6_fp8_batch(m_down_q6, m_up, d_xn, d_splitk, d_mix_fused, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_ref.data(), d_mix_ref, B * H * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fus.data(), d_mix_fused, B * H * 4, err), err.c_str());
+        float q6_hc_diff = 0.0f;
+        for (size_t i = 0; i < h_ref.size(); ++i) q6_hc_diff = std::max(q6_hc_diff, std::fabs(h_ref[i] - h_fus[i]));
+        std::printf("[PASS] hc_read_fused_q6_fp8_batch 4-SK Q6 + 2-tile up (B=%u, max_diff=%.2e)\n", B, q6_hc_diff);
+        EXTENSA_ASSERT(q6_hc_diff < 5e-3f);
     }
 
     // 3. Fused Shared Expert FP8 TC (shared_expert_fused_fp8_batch vs 5-kernel reference)

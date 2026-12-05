@@ -607,7 +607,7 @@ bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_injec
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
     if (!kernels::rmsnorm_per_stream(d_R_, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
-    if (!ops::gemv_fp8(hc.down, d_xn_, d_hc_lo_, stream_, err)) return false;
+    if (!ops::gemv_q6(hc.down, d_xn_, d_hc_lo_, stream_, err)) return false;
     if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return false;
     if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return false;
     if (!kernels::gr_pre_gated_mix(d_xn_, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
@@ -1033,16 +1033,16 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
         }
     }
     if (batch <= 8u) {
-        // Fused Split-K hc.down + block_inject (132 blocks) + hc.up + silu + pre_gated_mix (128 blocks) -> 2 kernels total!
-        // Uses d_b_hc_gate_ (1 MB, completely free here!) for the 64 KB split-K partial.
-        if (!ops::hc_read_fused_fp8_batch(hc.down, hc.up, d_b_xn_, d_b_hc_gate_, d_b_mixed_, batch, stream_, err,
-                                          has_inject ? hc.block_inject : nullptr,
-                                          has_inject ? d_b_hc_inject_ : nullptr)) {
+        // Fused 4-way Split-K Q6 hc.down + block_inject (68 blocks) + 2-tile 64-block hc.up + silu + pre_gated_mix -> 2 kernels!
+        // Uses d_b_hc_gate_ (1 MB, completely free here!) for the 32 KB split-K partial.
+        if (!ops::hc_read_fused_q6_fp8_batch(hc.down, hc.up, d_b_xn_, d_b_hc_gate_, d_b_mixed_, batch, stream_, err,
+                                             has_inject ? hc.block_inject : nullptr,
+                                             has_inject ? d_b_hc_inject_ : nullptr)) {
             return false;
         }
         return true;
     } else {
-        if (!blas_.gemm_fp8_batch(hc.down, d_b_xn_, d_b_hc_lo_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
+        if (!blas_.gemm_q6_batch(hc.down, d_b_xn_, d_b_hc_lo_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
             return false;
         if (!kernels::gr_down_silu(d_b_hc_lo_, batch * S::kHcLowRank, S::kHcCount, stream_, err)) return false;
         if (!blas_.gemm_fp8_batch(hc.up, d_b_hc_lo_, d_b_hc_gate_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
@@ -1673,7 +1673,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             const float* last_R = d_b_R_ + (batch - 1u) * S::kHcStreamDim;
             const auto& hc = w_->final_hc_mixer;
             if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
-            if (!ops::gemv_fp8(hc.down, d_xn_, d_hc_lo_, stream_, err)) return false;
+            if (!ops::gemv_q6(hc.down, d_xn_, d_hc_lo_, stream_, err)) return false;
             if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return false;
             if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return false;
             if (!kernels::gr_pre_gated_mix(d_xn_, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
@@ -2227,7 +2227,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 if (!kernels::rmsnorm_per_stream(R_tile, hc.hc_norm, d_t_xn, S::kHiddenSize, S::kHcCount, eps, stream_, err, tc))
                     return false;
             }
-            if (!blas_.gemm_fp8_batch(hc.down, d_t_xn, d_t_hc_lo, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return false;
+            if (!blas_.gemm_q6_batch(hc.down, d_t_xn, d_t_hc_lo, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return false;
             if (!kernels::gr_down_silu(d_t_hc_lo, tc * S::kHcLowRank, S::kHcCount, stream_, err)) return false;
             if (!blas_.gemm_fp8_batch(hc.up, d_t_hc_lo, d_t_hc_gate, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return false;
             if (!kernels::gr_pre_gated_mix(d_t_xn, d_t_hc_gate, d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
@@ -2677,7 +2677,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         const float* last_R = d_m_R + static_cast<size_t>(batch - 1u) * S::kHcStreamDim;
         const auto& hc = w_->final_hc_mixer;
         if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return fail();
-        if (!ops::gemv_fp8(hc.down, d_xn_, d_hc_lo_, stream_, err)) return fail();
+        if (!ops::gemv_q6(hc.down, d_xn_, d_hc_lo_, stream_, err)) return fail();
         if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return fail();
         if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return fail();
         if (!kernels::gr_pre_gated_mix(d_xn_, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return fail();

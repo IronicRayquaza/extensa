@@ -257,7 +257,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
         StagingUploader up{ar, dense_vram, staging};
 
         auto load_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
-            if (!up.load_fp8_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
+            if (!up.load_q6_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
                 return false;
             if (!up.load_fp8_quant(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
                 return false;

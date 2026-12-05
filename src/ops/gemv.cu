@@ -3720,4 +3720,290 @@ bool lm_head_screen_topk_logprobs_batch(const Screen2BitMatrix& screen,
     return true;
 }
 
+// =============================================================================
+// Fused 4-way Split-K Q6_32 hc.down + 2-tile 64-block FP8 hc.up (68 + 64 blocks!)
+// =============================================================================
+__global__ void __launch_bounds__(128)
+hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
+                            const float* __restrict__ r_scales,
+                            const float* __restrict__ xn,
+                            float* __restrict__ partial,
+                            uint32_t batch,
+                            const uint16_t* __restrict__ block_inject_bf16,
+                            float* __restrict__ inject_out) {
+    constexpr uint32_t kRows = 256u;
+    constexpr uint32_t kCols = 8192u;
+    constexpr uint32_t kNblk = 8u;  // 8192 / 1024
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    // Fused tail blocks 64..67 compute block_inject [4, 8192] BF16 dot xn [B, 8192]
+    if (blockIdx.x >= 64u) {
+        const uint32_t r = blockIdx.x - 64u;
+        const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (uint32_t k = tid * 4u; k < kCols; k += 128u * 4u) {
+            const uint2 wb = *reinterpret_cast<const uint2*>(wr + k);
+            const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.x));
+            const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb.y));
+#pragma unroll
+            for (uint32_t b = 0; b < 8u; ++b) {
+                if (b < batch) {
+                    const float4 xv = *reinterpret_cast<const float4*>(xn + static_cast<size_t>(b) * kCols + k);
+                    acc[b] = fmaf(w01.x, xv.x, fmaf(w01.y, xv.y, fmaf(w23.x, xv.z, fmaf(w23.y, xv.w, acc[b]))));
+                }
+            }
+        }
+        __shared__ float s_inj[8][4];
+#pragma unroll
+        for (uint32_t b = 0; b < 8u; ++b) {
+            if (b < batch) {
+                const float ws = warp_sum(acc[b]);
+                if (lane == 0) s_inj[b][warp] = ws;
+            }
+        }
+        __syncthreads();
+        if (tid < batch) {
+            inject_out[static_cast<size_t>(tid) * 4u + r] =
+                s_inj[tid][0] + s_inj[tid][1] + s_inj[tid][2] + s_inj[tid][3];
+        }
+        return;
+    }
+
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t row0 = (blockIdx.x & 15u) * 16u;
+    const uint32_t sk = blockIdx.x >> 4;  // 0..3 (each slice = 2 Q6Block1024 blocks = 2048 cols!)
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+
+    const auto* blk_r0 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r0) * kNblk * 800ull);
+    const auto* blk_r1 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r1) * kNblk * 800ull);
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t blk0 = sk * 2u;
+#pragma unroll
+    for (uint32_t bi = 0; bi < 2u; ++bi) {
+        const uint32_t blk = blk0 + bi;
+        const Q6Block1024Pod* bp0 = blk_r0 + blk;
+        const Q6Block1024Pod* bp1 = blk_r1 + blk;
+        const uint2 gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+        const uint2 gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
+
+        for (uint32_t p = warp; p < 8u; p += 4u) {
+            const uint32_t src_lane = (g << 2) | (p >> 1);
+            const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+            const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+            const uint2 hi0_ab = bp0->hi_pair[p * 4u + c];
+            const uint2 hi1_ab = bp1->hi_pair[p * 4u + c];
+            const uint2 lo0_a = bp0->lo[p * 8u + c];
+            const uint2 lo1_a = bp1->lo[p * 8u + c];
+            const uint2 lo0_b = bp0->lo[p * 8u + 4u + c];
+            const uint2 lo1_b = bp1->lo[p * 8u + 4u + c];
+
+            // Even K=64 sub-tile: zero-smem direct L1 float4 -> clamped half2 -> TC MMA
+            {
+                const uint32_t k0 = blk * 1024u + p * 128u;
+                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                if (g < batch) load_x_f16_16_clamped(xn + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
+                const uint32_t sh = (c >> 1) * 8u;
+                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, xv0, xv1);
+            }
+            // Odd K=64 sub-tile
+            {
+                const uint32_t k0 = blk * 1024u + p * 128u + 64u;
+                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                if (g < batch) load_x_f16_16_clamped(xn + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
+                const uint32_t sh = (2u + (c >> 1)) * 8u;
+                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
+            }
+        }
+    }
+
+    __shared__ float s_red[4][16][8];
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    s_red[warp][g][col0] = d[0];
+    s_red[warp][g][col1] = d[1];
+    s_red[warp][g + 8u][col0] = d[2];
+    s_red[warp][g + 8u][col1] = d[3];
+    __syncthreads();
+
+    if (warp == 0) {
+        const float sc0 = r_scales[r0];
+        const float sc1 = r_scales[r1];
+        const size_t sk_base = static_cast<size_t>(sk) * batch * kRows;
+        if (col0 < batch) {
+            partial[sk_base + static_cast<size_t>(col0) * kRows + r0] =
+                (s_red[0][g][col0] + s_red[1][g][col0] + s_red[2][g][col0] + s_red[3][g][col0]) * sc0;
+            partial[sk_base + static_cast<size_t>(col0) * kRows + r1] =
+                (s_red[0][g + 8u][col0] + s_red[1][g + 8u][col0] + s_red[2][g + 8u][col0] + s_red[3][g + 8u][col0]) * sc1;
+        }
+        if (col1 < batch) {
+            partial[sk_base + static_cast<size_t>(col1) * kRows + r0] =
+                (s_red[0][g][col1] + s_red[1][g][col1] + s_red[2][g][col1] + s_red[3][g][col1]) * sc0;
+            partial[sk_base + static_cast<size_t>(col1) * kRows + r1] =
+                (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
+        }
+    }
+}
+
+// 2-tile 64-block hc.up + silu(x/4) + pre_gated_mix (4-way Split-K -> 4x less partial reduction + expf overhead!)
+__global__ void __launch_bounds__(128)
+hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
+                                 const float* __restrict__ up_scales,
+                                 const float* __restrict__ partial,
+                                 const float* __restrict__ xn,
+                                 float* __restrict__ mixed,
+                                 uint32_t batch) {
+    constexpr uint32_t kLo = 256u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kHc = 4u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;   // 0..3 = HC stream c
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+
+    // 1. Reduce 4 Split-K slices + silu(x/4) -> FP16 in shared memory ONCE for 2 tiles (32 hidden dims)!
+    __shared__ uint16_t s_lo[8][264];
+    for (uint32_t idx = tid; idx < 8u * kLo; idx += 128u) {
+        const uint32_t b = idx >> 8;
+        const uint32_t k = idx & 255u;
+        if (b < batch) {
+            const float sum = partial[(static_cast<size_t>(0) * batch + b) * kLo + k]
+                            + partial[(static_cast<size_t>(1) * batch + b) * kLo + k]
+                            + partial[(static_cast<size_t>(2) * batch + b) * kLo + k]
+                            + partial[(static_cast<size_t>(3) * batch + b) * kLo + k];
+            const float v = sum * 0.25f;
+            s_lo[b][k] = f32_to_f16_clamped(v / (1.0f + expf(-v)));
+        } else {
+            s_lo[b][k] = 0u;
+        }
+    }
+    __syncthreads();
+
+    __shared__ float s_mix[4][16][8];
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    auto sig = [](float x) -> float { return 1.0f / (1.0f + expf(-x)); };
+
+    // 2. Process 2 consecutive 16-row tiles (32 hidden dims per block -> 64 blocks = 2.46 waves on 26 SMs!)
+    for (uint32_t tile = 0; tile < 2u; ++tile) {
+        const uint32_t d_tile = (blockIdx.x * 2u + tile) * 16u;
+        const uint32_t d0 = d_tile + g;
+        const uint32_t d1 = d_tile + g + 8u;
+        const uint32_t r0 = warp * kHidden + d0;
+        const uint32_t r1 = warp * kHidden + d1;
+
+        const uint8_t* w_r0 = up_data + static_cast<size_t>(r0) * kLo;
+        const uint8_t* w_r1 = up_data + static_cast<size_t>(r1) * kLo;
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t k0 = 0; k0 < kLo; k0 += 64u) {
+            const uint4 w0 = *reinterpret_cast<const uint4*>(w_r0 + k0 + c * 16u);
+            const uint4 w1 = *reinterpret_cast<const uint4*>(w_r1 + k0 + c * 16u);
+            const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_lo[g][k0 + c * 16u]);
+            const uint4 xv0 = sx_ptr[0];
+            const uint4 xv1 = sx_ptr[1];
+
+            mma_m16n8k16_f16(d,
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x & 0xFFFFu)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x & 0xFFFFu)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.x >> 16)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.x >> 16)),
+                xv0.x, xv0.y);
+            mma_m16n8k16_f16(d,
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y & 0xFFFFu)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y & 0xFFFFu)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.y >> 16)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.y >> 16)),
+                xv0.z, xv0.w);
+            mma_m16n8k16_f16(d,
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.z & 0xFFFFu)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.z & 0xFFFFu)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.z >> 16)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.z >> 16)),
+                xv1.x, xv1.y);
+            mma_m16n8k16_f16(d,
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.w & 0xFFFFu)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.w & 0xFFFFu)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w0.w >> 16)),
+                fp8x2_to_f16x2_u32(static_cast<uint16_t>(w1.w >> 16)),
+                xv1.z, xv1.w);
+        }
+
+        const float sc0 = up_scales[r0];
+        const float sc1 = up_scales[r1];
+        if (col0 < batch) {
+            const size_t xbase = (static_cast<size_t>(col0) * kHc + warp) * kHidden;
+            s_mix[warp][g][col0] = xn[xbase + d0] * sig(d[0] * sc0);
+            s_mix[warp][g + 8u][col0] = xn[xbase + d1] * sig(d[2] * sc1);
+        }
+        if (col1 < batch) {
+            const size_t xbase = (static_cast<size_t>(col1) * kHc + warp) * kHidden;
+            s_mix[warp][g][col1] = xn[xbase + d0] * sig(d[1] * sc0);
+            s_mix[warp][g + 8u][col1] = xn[xbase + d1] * sig(d[3] * sc1);
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            if (col0 < batch) {
+                mixed[static_cast<size_t>(col0) * kHidden + d0] =
+                    0.25f * (s_mix[0][g][col0] + s_mix[1][g][col0] + s_mix[2][g][col0] + s_mix[3][g][col0]);
+                mixed[static_cast<size_t>(col0) * kHidden + d1] =
+                    0.25f * (s_mix[0][g + 8u][col0] + s_mix[1][g + 8u][col0] + s_mix[2][g + 8u][col0] + s_mix[3][g + 8u][col0]);
+            }
+            if (col1 < batch) {
+                mixed[static_cast<size_t>(col1) * kHidden + d0] =
+                    0.25f * (s_mix[0][g][col1] + s_mix[1][g][col1] + s_mix[2][g][col1] + s_mix[3][g][col1]);
+                mixed[static_cast<size_t>(col1) * kHidden + d1] =
+                    0.25f * (s_mix[0][g + 8u][col1] + s_mix[1][g + 8u][col1] + s_mix[2][g + 8u][col1] + s_mix[3][g + 8u][col1]);
+            }
+        }
+        if (tile == 0) __syncthreads();
+    }
+}
+
+bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
+                                const Fp8Matrix& up,
+                                const float* xn_dev,
+                                float* partial_dev,
+                                float* mixed_dev,
+                                uint32_t batch,
+                                void* stream,
+                                std::string& err,
+                                const uint16_t* block_inject_bf16,
+                                float* inject_out_dev) {
+    if (batch == 0 || batch > 8u || down.rows != 256u || down.cols != 8192u || up.rows != 8192u || up.cols != 256u) {
+        err = "hc_read_fused_q6_fp8_batch: invalid dimensions or batch";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 68u : 64u;
+    hc_down_splitk_q6_tc_kernel<<<grid_down, 128u, 0, cs>>>(
+        down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("hc_down_splitk_q6 launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    hc_up_silu_mix_4sk_fp8_tc_kernel<<<64u, 128u, 0, cs>>>(
+        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("hc_up_silu_mix_4sk launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace extensa::ops
