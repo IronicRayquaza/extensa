@@ -41,6 +41,18 @@ __global__ void tap_mean_4stream_kernel(const float* __restrict__ R,
     taps[(static_cast<size_t>(b) * num_slots + slot) * hidden + d] = avg;
 }
 
+__global__ void tap_copy_mixed_kernel(const float* __restrict__ mixed,
+                                      float* __restrict__ taps,
+                                      uint32_t batch,
+                                      uint32_t num_slots,
+                                      uint32_t slot,
+                                      uint32_t hidden) {
+    const uint32_t b = blockIdx.y;
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= batch || d >= hidden) return;
+    taps[(static_cast<size_t>(b) * num_slots + slot) * hidden + d] = mixed[static_cast<size_t>(b) * hidden + d];
+}
+
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, uint32_t n) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = bf16_to_f32_dev(in[i]);
@@ -474,6 +486,20 @@ bool tap_mean_4stream(const float* R_dev,
     tap_mean_4stream_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         R_dev, taps_dev, batch, num_slots, slot, hidden);
     return check_launch("tap_mean_4stream", err);
+}
+
+bool tap_copy_mixed(const float* mixed_dev,
+                    float* taps_dev,
+                    uint32_t batch,
+                    uint32_t num_slots,
+                    uint32_t slot,
+                    uint32_t hidden,
+                    void* stream,
+                    std::string& err) {
+    const dim3 grid((hidden + 255u) / 256u, batch);
+    tap_copy_mixed_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        mixed_dev, taps_dev, batch, num_slots, slot, hidden);
+    return check_launch("tap_copy_mixed", err);
 }
 
 bool bf16_to_f32(const uint16_t* in_bf16, float* out_f32, uint32_t count, void* stream, std::string& err) {

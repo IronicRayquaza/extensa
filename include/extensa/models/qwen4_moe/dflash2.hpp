@@ -75,6 +75,8 @@ public:
 
     // Record target taps from HC streams R_dev [batch, 4, hidden] into internal d_taps_ at `slot`.
     bool record_tap(const float* R_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err);
+    // Record target taps from pre-mixed HC attention input mixed_dev [batch, hidden] into internal d_taps_ at `slot`.
+    bool record_tap_mixed(const float* mixed_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err);
 
     // Commit `count` recorded tap rows [0..count-1] at sequence positions [pos0 .. pos0+count-1] into KV ring.
     bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err);
@@ -189,6 +191,15 @@ bool tap_mean_4stream(const float* R_dev,
                       uint32_t hidden,
                       void* stream,
                       std::string& err);
+
+bool tap_copy_mixed(const float* mixed_dev,
+                    float* taps_dev,
+                    uint32_t batch,
+                    uint32_t num_slots,
+                    uint32_t slot,
+                    uint32_t hidden,
+                    void* stream,
+                    std::string& err);
 
 // Convert BF16 [count] -> FP32 [count].
 bool bf16_to_f32(const uint16_t* in_bf16, float* out_f32, uint32_t count, void* stream, std::string& err);

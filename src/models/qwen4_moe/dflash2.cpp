@@ -363,6 +363,12 @@ bool DFlash2Drafter::record_tap(const float* R_dev, uint32_t batch, uint32_t slo
         R_dev, d_taps_, batch, static_cast<uint32_t>(cfg_.target_layer_ids.size()), slot, cfg_.hidden_size, stream, err);
 }
 
+bool DFlash2Drafter::record_tap_mixed(const float* mixed_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err) {
+    if (!loaded_ || batch == 0) return true;
+    return dflash2_kernels::tap_copy_mixed(
+        mixed_dev, d_taps_, batch, static_cast<uint32_t>(cfg_.target_layer_ids.size()), slot, cfg_.hidden_size, stream, err);
+}
+
 bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::string& err) {
     if (!loaded_ || count == 0) return true;
     const uint32_t H = cfg_.hidden_size;

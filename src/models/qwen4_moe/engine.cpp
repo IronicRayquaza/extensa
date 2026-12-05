@@ -889,6 +889,13 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         prof_start();
         if (!run_hyper_conn_read(lw.attn_hc, /*has_inject=*/true, err)) return false;
         prof_end(stats_.prof_hc_ms);
+        // Qwen4-DFlash2 expects the learned HC mixed attention input entering layer l (for target_layer_id = l-1)!
+        if (drafter_ && l > 0) {
+            const int slot = drafter_->tap_slot(l - 1u);
+            if (slot >= 0) {
+                if (!drafter_->record_tap_mixed(d_mixed_, 1, static_cast<uint32_t>(slot), stream_, err)) return false;
+            }
+        }
 
         if (!lw.is_qsa) {
             // Gated DeltaNet
@@ -983,7 +990,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         if (!kernels::gr_post_residual(d_R_, d_block_out_, d_hc_inject_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
         prof_end(stats_.prof_hc_ms);
 
-        if (drafter_) {
+        if (drafter_ && l + 1u == S::kNumLayers) {
             const int slot = drafter_->tap_slot(l);
             if (slot >= 0) {
                 if (!drafter_->record_tap(d_R_, 1, static_cast<uint32_t>(slot), stream_, err)) return false;
@@ -1455,6 +1462,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (!run_hyper_conn_read_batch(lw.attn_hc, batch, /*has_inject=*/true, err, attn_xn_ready)) return false;
         attn_xn_ready = false;
         prof_end(stats_.prof_hc_ms);
+        // Qwen4-DFlash2 expects the learned HC mixed attention input entering layer l (for target_layer_id = l-1)!
+        if (drafter_ && l > 0) {
+            const int slot = drafter_->tap_slot(l - 1u);
+            if (slot >= 0) {
+                if (!drafter_->record_tap_mixed(d_b_mixed_, batch, static_cast<uint32_t>(slot), stream_, err)) return false;
+            }
+        }
 
         if (!lw.is_qsa) {
             // Gated DeltaNet
@@ -1615,8 +1629,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
         prof_end(stats_.prof_hc_ms);
 
-        // Record DFlash2 target taps at tapped layers (e.g. [19, 23, 27, 31, 35])
-        if (drafter_) {
+        // Fallback tap if target_layer_ids includes the final layer
+        if (drafter_ && l + 1u == S::kNumLayers) {
             const int slot = drafter_->tap_slot(l);
             if (slot >= 0) {
                 if (!drafter_->record_tap(d_b_R_, batch, static_cast<uint32_t>(slot), stream_, err)) return false;
