@@ -257,6 +257,7 @@ int cmd_generate(const std::string& model_dir,
 
     // Batched prefill prompt tokens (cuBLAS Tensor Cores + DFlash2 tap commit)
     eng.reset_stats();
+    eng.set_profile(profile);
     const auto t_pf0 = std::chrono::steady_clock::now();
     if (!eng.forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err)) {
         std::fprintf(stderr, "prefill error: %s\n", err.c_str());

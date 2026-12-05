@@ -449,7 +449,27 @@ void test_phase2_kernels_parity() {
         for (int i = 0; i < 14; ++i) {
             EXTENSA_ASSERT_MSG(got[i] == expected[i], "qsa_indexer_select mismatch");
         }
-        std::printf("[PASS] qsa_indexer_select (exact top-K blocks + tail cells)\n");
+        // Verify batched qsa_indexer_select_window matches single-token bit-for-bit across B=4 tokens!
+        constexpr uint32_t kWinB = 4;
+        std::vector<float> h_q_win(kWinB * 512, 0.0f);
+        for (uint32_t t = 0; t < kWinB; ++t) {
+            std::memcpy(h_q_win.data() + t * 512, h_q.data(), 4 * 128 * sizeof(float));
+        }
+        auto* d_q_win = static_cast<float*>(vram.alloc(h_q_win.size() * 4, 256));
+        auto* d_sc_win = static_cast<float*>(vram.alloc(kWinB * 32 * 4, 256));
+        auto* d_c_win = static_cast<int32_t*>(vram.alloc(kWinB * kBudget * 4, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_q_win, h_q_win.data(), h_q_win.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(d_q_win, 512, d_qln, d_pooled, d_sc_win, 32, d_c_win,
+                                                              kSeqLen - static_cast<int32_t>(kWinB), kWinB, kBudget,
+                                                              4, 128, 64, 1e-6f, 1e7, nullptr, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<int32_t> h_c_win(kWinB * kBudget, -1);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_c_win.data(), d_c_win, h_c_win.size() * 4, err), err.c_str());
+        for (int i = 0; i < 14; ++i) {
+            EXTENSA_ASSERT_MSG(h_c_win[(kWinB - 1) * kBudget + i] == expected[i], "qsa_indexer_select_window mismatch");
+        }
+        std::printf("[PASS] qsa_indexer_select + select_window (exact top-K blocks + tail cells)\n");
     }
 }
 

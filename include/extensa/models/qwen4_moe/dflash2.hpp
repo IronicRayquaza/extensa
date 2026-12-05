@@ -77,9 +77,13 @@ public:
     bool record_tap(const float* R_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err);
     // Record target taps from pre-mixed HC attention input mixed_dev [batch, hidden] into internal d_taps_ at `slot`.
     bool record_tap_mixed(const float* mixed_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err);
+    // Record target taps from mixed_dev [batch, hidden] into an external buffer `dst_taps_dev [batch, NT, H]` at `slot`.
+    bool record_tap_mixed_to(const float* mixed_dev, float* dst_taps_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err);
 
     // Commit `count` recorded tap rows [0..count-1] at sequence positions [pos0 .. pos0+count-1] into KV ring.
     bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err);
+    // Commit `count` (<= 32) tap rows from an external device buffer `[count, NT, H]` into KV ring.
+    bool commit_from_taps(const float* taps_dev, uint32_t count, int32_t pos0, void* stream, std::string& err);
 
     // Run 8-token parallel draft starting from `anchor_tok` at position `pos`,
     // writing `block_size - 1` (7) speculative draft token IDs to `out_draft`

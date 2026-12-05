@@ -337,8 +337,29 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev,
                                  void* stream,
                                  std::string& err);
 
-// Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens
-// (used when base_pos + batch <= budget; launches dim3(h_q, batch) = 96 blocks, sharing prefix KV in L2!).
+// Batched QSA MQA Indexer score & select top-K blocks across `batch` tokens in ONE launch!
+// For each token t in [0..batch-1] with cur_pos = base_pos + t: if cur_pos + 1 > budget,
+// writes exact selected cell indices into out_cells_batch[t * budget ..].
+bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
+                               uint32_t idx_qk_stride,
+                               const float* idx_q_ln_dev,
+                               const float* idx_pooled_k_dev,
+                               float* block_scores_batch_dev,
+                               uint32_t scores_stride,
+                               int32_t* out_cells_batch_dev,
+                               int32_t base_pos,
+                               uint32_t batch,
+                               int32_t budget,
+                               uint32_t idx_heads,
+                               uint32_t idx_dim,
+                               uint32_t n_rot,
+                               float eps,
+                               double rope_theta,
+                               void* stream,
+                               std::string& err);
+
+// Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens.
+// Supports both dense (selected_cells_batch == nullptr or seq_len <= budget) and sparse (seq_len > budget)!
 bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     const int8_t* k_cache_i8_dev,
                                     const uint16_t* k_scales_f16_dev,
@@ -352,7 +373,9 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     uint32_t h_kv,
                                     uint32_t head_dim,
                                     void* stream,
-                                    std::string& err);
+                                    std::string& err,
+                                    const int32_t* selected_cells_batch = nullptr,
+                                    int32_t budget = 0);
 
 // MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,

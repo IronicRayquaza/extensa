@@ -364,16 +364,24 @@ bool DFlash2Drafter::record_tap(const float* R_dev, uint32_t batch, uint32_t slo
 }
 
 bool DFlash2Drafter::record_tap_mixed(const float* mixed_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err) {
-    if (!loaded_ || batch == 0) return true;
-    return dflash2_kernels::tap_copy_mixed(
-        mixed_dev, d_taps_, batch, static_cast<uint32_t>(cfg_.target_layer_ids.size()), slot, cfg_.hidden_size, stream, err);
+    return record_tap_mixed_to(mixed_dev, d_taps_, batch, slot, stream, err);
 }
 
-bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::string& err) {
+bool DFlash2Drafter::record_tap_mixed_to(const float* mixed_dev, float* dst_taps_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err) {
+    if (!loaded_ || batch == 0) return true;
+    return dflash2_kernels::tap_copy_mixed(
+        mixed_dev, dst_taps_dev, batch, static_cast<uint32_t>(cfg_.target_layer_ids.size()), slot, cfg_.hidden_size, stream, err);
+}
+
+bool DFlash2Drafter::commit_from_taps(const float* taps_dev, uint32_t count, int32_t pos0, void* stream, std::string& err) {
     if (!loaded_ || count == 0) return true;
+    if (count > kMaxTapBatch) {
+        err = "dflash2::commit_from_taps count exceeds kMaxTapBatch";
+        return false;
+    }
     const uint32_t H = cfg_.hidden_size;
 
-    if (!ops::gemv_fp8_batch(fc_, d_taps_, d_ctx_raw_, count, stream, err)) return false;
+    if (!ops::gemv_fp8_batch(fc_, taps_dev, d_ctx_raw_, count, stream, err)) return false;
     if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, count, H, cfg_.rms_norm_eps, stream, err))
         return false;
 
@@ -389,6 +397,10 @@ bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::str
         }
     }
     return true;
+}
+
+bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::string& err) {
+    return commit_from_taps(d_taps_, count, pos0, stream, err);
 }
 
 bool DFlash2Drafter::draft(int32_t anchor_tok,

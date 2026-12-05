@@ -148,6 +148,10 @@ private:
                        std::string& err,
                        bool verify_mode = false,
                        bool greedy_verify = false);
+    bool forward_prefill_gpu(const int32_t* token_ids,
+                             uint32_t batch,
+                             bool compute_last_logits,
+                             std::string& err);
     bool rollback_verify_state(uint32_t accepted,
                                int32_t base_pos,
                                int32_t base_prev1,
@@ -327,6 +331,7 @@ private:
 
     // Small pinned host buffers for fast async transfers
     void* h_pinned_block_{nullptr};
+    void* h_mega_pinned_{nullptr};  // Lazy 2 MiB pinned host block for layerwise GPU prefill
     int32_t* h_router_ids_{nullptr};
     float* h_router_weights_{nullptr};
     int32_t* h_argmax_id_{nullptr};
