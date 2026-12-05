@@ -79,6 +79,13 @@ private:
     bool pinned_{false};
 };
 
+struct HostMemInfo {
+    uint64_t total_bytes{0};
+    uint64_t available_bytes{0};
+    uint64_t swap_free_bytes{0};
+};
+
+HostMemInfo query_host_mem_info();
 uint64_t query_host_mem_available();
 
 // Simple synchronous & stream-async CUDA helpers for loader, runtime & tests.

@@ -85,15 +85,22 @@ void* VramArena::alloc(uint64_t bytes, uint64_t alignment) {
     return base_ + off;
 }
 
-uint64_t query_host_mem_available() {
+HostMemInfo query_host_mem_info() {
+    HostMemInfo info{};
     std::ifstream f("/proc/meminfo");
     std::string key;
     uint64_t kb = 0;
     std::string unit;
     while (f >> key >> kb >> unit) {
-        if (key == "MemAvailable:") return kb * 1024ull;
+        if (key == "MemTotal:") info.total_bytes = kb * 1024ull;
+        else if (key == "MemAvailable:") info.available_bytes = kb * 1024ull;
+        else if (key == "SwapFree:") info.swap_free_bytes = kb * 1024ull;
     }
-    return 0;
+    return info;
+}
+
+uint64_t query_host_mem_available() {
+    return query_host_mem_info().available_bytes;
 }
 
 PinnedArena::~PinnedArena() { release(); }

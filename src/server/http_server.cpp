@@ -1,4 +1,5 @@
 #include "extensa/server/http_server.hpp"
+#include "extensa/server/stop_filter.hpp"
 
 #include "extensa/core/json.hpp"
 #include "extensa/models/qwen4_moe/shape.hpp"
@@ -26,6 +27,7 @@ namespace extensa::server {
 namespace {
 
 std::atomic<bool> g_stop{false};
+std::atomic<uint64_t> g_req_seq{0};
 
 void handle_signal(int) {
     g_stop.store(true, std::memory_order_relaxed);
@@ -296,6 +298,16 @@ void handle_chat_completions(int fd,
     if (const auto* rp = root.get("repetition_penalty"); rp && rp->is_number()) {
         sp.repetition_penalty = static_cast<float>(rp->as_f64(1.0));
     }
+    if (const auto* sd = root.get("seed"); sd && sd->is_number()) {
+        sp.seed = static_cast<uint64_t>(sd->as_i64(0));
+    }
+
+    bool include_stream_usage = true;
+    if (const auto* so = root.get("stream_options"); so && so->is_object()) {
+        if (const auto* iu = so->get("include_usage")) {
+            include_stream_usage = iu->as_bool(true);
+        }
+    }
 
     std::vector<std::string> stop_seqs;
     if (const auto* st = root.get("stop")) {
@@ -327,12 +339,28 @@ void handle_chat_completions(int fd,
     }
     max_tokens = std::min<uint32_t>(max_tokens, engine.max_ctx() - static_cast<uint32_t>(prompt_ids.size()));
 
+    // Compute exact token boundary after all leading system/developer turns so cross-chat
+    // checkpointing caches the full user/agent system prompt (not only the default effort header).
+    uint32_t sys_prefix_hint = 0;
+    size_t leading_sys = 0;
+    while (leading_sys < msgs.size() && msgs[leading_sys].role == "system") ++leading_sys;
+    if (leading_sys > 0 && leading_sys < msgs.size()) {
+        tokenizer::ChatOptions sys_opts = chat_opts;
+        sys_opts.add_generation_prompt = false;
+        std::vector<tokenizer::ChatMessage> sys_msgs(msgs.begin(), msgs.begin() + static_cast<ptrdiff_t>(leading_sys));
+        const auto sys_ids = tok.encode_chat(sys_msgs, sys_opts);
+        if (sys_ids.size() < prompt_ids.size() &&
+            std::equal(sys_ids.begin(), sys_ids.end(), prompt_ids.begin())) {
+            sys_prefix_hint = static_cast<uint32_t>(sys_ids.size());
+        }
+    }
+
     std::string err;
     uint32_t cached_tokens = 0;
 
     // Batched + prefix-cached prefill!
     const auto t_pf0 = std::chrono::steady_clock::now();
-    if (!engine.prefill_cached(prompt_ids, cached_tokens, err)) {
+    if (!engine.prefill_cached(prompt_ids, cached_tokens, err, sys_prefix_hint)) {
         send_json_response(fd, 500, "Internal Server Error",
                            "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
         return;
@@ -341,7 +369,8 @@ void handle_chat_completions(int fd,
     const uint32_t new_pf_tokens = static_cast<uint32_t>(prompt_ids.size()) - cached_tokens;
 
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
-    const std::string req_id = "chatcmpl-extensa-" + std::to_string(created);
+    const uint64_t seq_no = g_req_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string req_id = "chatcmpl-extensa-" + std::to_string(created) + "-" + std::to_string(seq_no);
 
     // Determine whether generation starts inside <think> (when reasoning_effort != "off")
     const int32_t think_start_id = tok.special_id("<think>");
@@ -369,6 +398,7 @@ void handle_chat_completions(int fd,
     std::string full_reasoning;
     std::string full_content;
     std::string utf8_pending;
+    StopSequenceFilter stop_filter(std::move(stop_seqs));
     std::vector<int32_t> generated;
     generated.reserve(max_tokens);
     std::string finish_reason = "length";
@@ -377,6 +407,25 @@ void handle_chat_completions(int fd,
     const uint64_t spec_rounds_before = engine.stats().spec_rounds;
     const uint64_t spec_acc_before = engine.stats().spec_accepted;
     bool client_alive = true;
+
+    auto send_delta_text = [&](bool reasoning, std::string_view text) -> bool {
+        if (text.empty()) return true;
+        if (reasoning) full_reasoning.append(text.data(), text.size());
+        else full_content.append(text.data(), text.size());
+        if (stream) {
+            const char* field = reasoning ? "reasoning_content" : "content";
+            const std::string chunk =
+                "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                "\",\"choices\":[{\"index\":0,\"delta\":{\"" + std::string(field) + "\":\"" +
+                json_escape(text) + "\"},\"finish_reason\":null}]}";
+            if (!send_sse_chunk(fd, chunk)) {
+                client_alive = false;
+                return false;
+            }
+        }
+        return true;
+    };
 
     auto emit_generated_tok = [&](int32_t next_tok) -> bool {
         generated.push_back(next_tok);
@@ -391,31 +440,17 @@ void handle_chat_completions(int fd,
         utf8_pending += tok.decode_token(next_tok);
         const std::string ready = drain_valid_utf8(utf8_pending);
         if (!ready.empty()) {
-            if (in_think) full_reasoning += ready;
-            else full_content += ready;
-
-            if (!in_think && !stop_seqs.empty()) {
-                for (const auto& ss : stop_seqs) {
-                    if (full_content.size() >= ss.size() &&
-                        full_content.compare(full_content.size() - ss.size(), ss.size(), ss) == 0) {
-                        full_content.resize(full_content.size() - ss.size());
-                        finish_reason = "stop";
-                        return false;
-                    }
-                }
+            if (in_think) {
+                return send_delta_text(/*reasoning=*/true, ready);
             }
-
-            if (stream) {
-                const char* field = in_think ? "reasoning_content" : "content";
-                const std::string chunk =
-                    "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                    std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-                    "\",\"choices\":[{\"index\":0,\"delta\":{\"" + std::string(field) + "\":\"" +
-                    json_escape(ready) + "\"},\"finish_reason\":null}]}";
-                if (!send_sse_chunk(fd, chunk)) {
-                    client_alive = false;
-                    return false;
-                }
+            std::string safe_out;
+            const bool matched_stop = stop_filter.push(ready, safe_out);
+            if (!safe_out.empty() && !send_delta_text(/*reasoning=*/false, safe_out)) {
+                return false;
+            }
+            if (matched_stop) {
+                finish_reason = "stop";
+                return false;
             }
         }
         return true;
@@ -443,7 +478,10 @@ void handle_chat_completions(int fd,
                             hit_eos = true;
                             break;
                         }
-                        if (!emit_generated_tok(t)) break;
+                        if (!emit_generated_tok(t)) {
+                            hit_eos = true;
+                            break;
+                        }
                         cur_tok = t;
                         if (generated.size() >= max_tokens) break;
                     }
@@ -467,6 +505,15 @@ void handle_chat_completions(int fd,
         }
     }
 
+    // Flush any held-back stop-filter suffix when generation ended without matching a stop sequence.
+    if (client_alive) {
+        std::string tail;
+        stop_filter.flush(tail);
+        if (!tail.empty()) {
+            send_delta_text(/*reasoning=*/false, tail);
+        }
+    }
+
     const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
     const uint64_t sr = engine.stats().spec_rounds - spec_rounds_before;
     const uint64_t sa = engine.stats().spec_accepted - spec_acc_before;
@@ -478,15 +525,22 @@ void handle_chat_completions(int fd,
                  sr > 0 ? (", dflash2=" + std::to_string(1.0 + static_cast<double>(sa) / sr).substr(0, 4) + "/r").c_str() : "",
                  finish_reason.c_str());
 
+    const std::string usage_json =
+        "{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
+        ",\"completion_tokens\":" + std::to_string(generated.size()) +
+        ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated.size()) +
+        ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}";
+
     if (stream) {
         if (client_alive) {
-            const std::string final_chunk =
+            std::string final_chunk =
                 "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                 std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
-                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason +
-                "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
-                ",\"completion_tokens\":" + std::to_string(generated.size()) +
-                ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated.size()) + "}}";
+                "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]";
+            if (include_stream_usage) {
+                final_chunk += ",\"usage\":" + usage_json;
+            }
+            final_chunk += "}";
             send_sse_chunk(fd, final_chunk);
             send_sse_done(fd);
         }
@@ -502,9 +556,7 @@ void handle_chat_completions(int fd,
             std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
             "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
             ",\"finish_reason\":\"" + finish_reason +
-            "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
-            ",\"completion_tokens\":" + std::to_string(generated.size()) +
-            ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated.size()) + "}}";
+            "\"}],\"usage\":" + usage_json + "}";
         send_json_response(fd, 200, "OK", resp);
     }
 }
@@ -649,7 +701,8 @@ int run_openai_server(const ServerHooks& hooks,
                     } else if (req.method == "GET" && req.path == "/v1/models") {
                         send_json_response(cfd, 200, "OK",
                                            "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
-                                               "\",\"object\":\"model\",\"owned_by\":\"extensa\"}]}");
+                                               "\",\"object\":\"model\",\"owned_by\":\"extensa\",\"max_model_len\":" +
+                                               std::to_string(cfg.max_ctx) + "}]}");
                     } else {
                         send_json_response(cfd, 404, "Not Found", R"({"error":{"message":"not found"}})");
                     }
@@ -711,7 +764,8 @@ int run_openai_server(const ServerHooks& hooks,
             } else if (req.method == "GET" && req.path == "/v1/models") {
                 send_json_response(cfd, 200, "OK",
                                    "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
-                                       "\",\"object\":\"model\",\"owned_by\":\"extensa\"}]}");
+                                       "\",\"object\":\"model\",\"owned_by\":\"extensa\",\"max_model_len\":" +
+                                       std::to_string(cfg.max_ctx) + "}]}");
             } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
                 last_activity = Clock::now();
                 std::string wake_err;

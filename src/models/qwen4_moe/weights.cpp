@@ -200,6 +200,42 @@ bool Qwen4Weights::load(const std::string& model_dir,
         (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
     const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/false);
 
+    // Upfront VRAM & host RAM checks so tight laptops get an actionable error instead of raw OOM/SIGKILL.
+    {
+        auto gib_str = [](uint64_t b) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.2f GiB", static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0));
+            return std::string(buf);
+        };
+        const uint64_t staging_bytes =
+            dense_bf16 ? 0ull : (static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096);
+        const uint64_t min_vram_load = plan.dense_vram_bytes + staging_bytes;
+        const uint64_t min_vram_run = plan.dense_vram_bytes + plan.gdn_state_vram_bytes +
+                                      plan.qsa_kv_vram_bytes + plan.workspace_vram_bytes + extra_vram_reserve_bytes;
+        const uint64_t min_vram = std::max(min_vram_load, min_vram_run);
+        if (dev.vram_free_bytes > 0 && dev.vram_free_bytes < min_vram) {
+            err = "insufficient free GPU VRAM: " + gib_str(dev.vram_free_bytes) + " free on " + dev.name +
+                  ", need at least " + gib_str(min_vram) + " (close GPU-heavy apps or stop other models)";
+            return false;
+        }
+
+        const HostMemInfo hmem = query_host_mem_info();
+        const uint64_t needed_host = plan.host_embed_ram_bytes + plan.pinned_experts_ram_bytes;
+        if (hmem.total_bytes > 0 && hmem.total_bytes + hmem.swap_free_bytes < needed_host + (1ull << 30)) {
+            err = "insufficient host memory for offloaded NVFP4 experts: need ~" + gib_str(needed_host) +
+                  " (32 GB RAM recommended for 8 GB GPUs; detected " + gib_str(hmem.total_bytes) +
+                  " RAM + " + gib_str(hmem.swap_free_bytes) + " free swap)";
+            return false;
+        }
+        if (hmem.available_bytes > 0 && hmem.available_bytes < plan.pinned_experts_ram_bytes + (2ull << 30)) {
+            std::fprintf(stderr,
+                         "[extensa] note: %s host RAM available (< %.1f GiB for pinned experts) — "
+                         "using laptop-safe pageable expert arena.\n",
+                         gib_str(hmem.available_bytes).c_str(),
+                         static_cast<double>(plan.pinned_experts_ram_bytes + (2ull << 30)) / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+
     // 1. Setup PLE io_uring store (Shards 1..5, ZERO RAM copy!)
     {
         std::vector<std::string> ple_paths;

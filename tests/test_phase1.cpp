@@ -2,6 +2,7 @@
 #include "extensa/core/io_uring_store.hpp"
 #include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
+#include "extensa/server/stop_filter.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
@@ -1812,10 +1813,72 @@ void test_phase11_gpu_rep_penalty_philox_and_verify_ple() {
     EXTENSA_ASSERT(snap_diff == 0.0f);
 }
 
+void test_stop_sequence_filter_and_host_mem() {
+    using extensa::server::StopSequenceFilter;
+    std::string out;
+
+    // 1. Empty stop list: zero-holdback passthrough
+    {
+        StopSequenceFilter f({});
+        EXTENSA_ASSERT(!f.push("hello world", out));
+        EXTENSA_ASSERT(out == "hello world");
+        f.flush(out);
+        EXTENSA_ASSERT(out.empty());
+    }
+
+    // 2. Multi-token split stop sequence: never leaks prefix over SSE
+    {
+        StopSequenceFilter f({"\nUser:"});
+        std::string streamed;
+        EXTENSA_ASSERT(!f.push("Hello", out));
+        streamed += out;
+        EXTENSA_ASSERT(streamed == "Hello");
+        EXTENSA_ASSERT(!f.push("\nUs", out));
+        EXTENSA_ASSERT(out.empty());  // held back!
+        EXTENSA_ASSERT(f.push("er: ignored", out));
+        streamed += out;
+        EXTENSA_ASSERT(streamed == "Hello");
+    }
+
+    // 3. False prefix recovery + inline stop preserves prefix before match
+    {
+        StopSequenceFilter f({"END", "STOP"});
+        std::string streamed;
+        EXTENSA_ASSERT(!f.push("EN", out));
+        EXTENSA_ASSERT(out.empty());
+        EXTENSA_ASSERT(!f.push("GINE ", out));
+        streamed += out;
+        EXTENSA_ASSERT(streamed == "ENGINE ");
+        EXTENSA_ASSERT(f.push("done.STOP trailing", out));
+        streamed += out;
+        EXTENSA_ASSERT(streamed == "ENGINE done.");
+    }
+
+    // 4. Flush emits held non-matching tail at EOF
+    {
+        StopSequenceFilter f({"<|end|>"});
+        std::string streamed;
+        EXTENSA_ASSERT(!f.push("value <|", out));
+        streamed += out;
+        EXTENSA_ASSERT(streamed == "value ");
+        f.flush(out);
+        streamed += out;
+        EXTENSA_ASSERT(streamed == "value <|");
+    }
+
+    const auto hmem = extensa::query_host_mem_info();
+    EXTENSA_ASSERT(hmem.total_bytes > 0);
+    EXTENSA_ASSERT(hmem.available_bytes > 0);
+    std::printf("[PASS] stop_sequence_filter_and_host_mem (MemTotal=%.1f GiB, MemAvail=%.1f GiB)\n",
+                static_cast<double>(hmem.total_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(hmem.available_bytes) / (1024.0 * 1024.0 * 1024.0));
+}
+
 }  // namespace
 
 int main() {
     test_json();
+    test_stop_sequence_filter_and_host_mem();
     test_fp8_quant_gpu();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();

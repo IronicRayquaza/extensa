@@ -88,11 +88,13 @@ public:
     bool forward_batch(const int32_t* token_ids, uint32_t count, bool compute_last_logits, std::string& err);
 
     // Smart prefix-cached prefill for multi-turn chat servers:
-    // Reuses live engine state on exact continuation or restores system-prompt RAM checkpoint,
+    // Reuses live engine state on exact continuation or restores system-prompt / turn RAM checkpoints,
     // returning how many prefix tokens were skipped (`out_cached_tokens`).
+    // Optional `sys_prefix_hint` marks the end of all leading system turns for system-prompt checkpointing.
     bool prefill_cached(const std::vector<int32_t>& prompt_ids,
                         uint32_t& out_cached_tokens,
-                        std::string& err);
+                        std::string& err,
+                        uint32_t sys_prefix_hint = 0);
 
     // Snapshot / restore recurrent state (~63 MiB) to host RAM for instant system-prompt reuse.
     bool save_checkpoint(std::string& err);

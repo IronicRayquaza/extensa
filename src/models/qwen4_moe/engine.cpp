@@ -567,6 +567,13 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
     const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
     if (n_pages > allocated_kv_pages_) return true;
 
+    const uint64_t est_bytes = state_zero_bytes_ + static_cast<uint64_t>(n_pages) * KV::kPageBytes;
+    const HostMemInfo hmem = query_host_mem_info();
+    // Scale checkpoint pool dynamically on busy 32 GB desktops (384 MiB when tight, 1.5 GiB when RAM is plentiful).
+    const uint64_t ram_cap =
+        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
+    if (est_bytes > ram_cap) return true;
+
     PrefixCheckpoint* dst = nullptr;
     for (auto& c : ckpts_) {
         if (c.tokens == history_tokens_) {
@@ -575,6 +582,27 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
         }
     }
     if (!dst) {
+        // Evict LRU checkpoints upfront so peak host RAM stays bounded on 32 GB laptops.
+        auto total_ckpt_ram = [&]() {
+            uint64_t tot = 0;
+            for (const auto& c : ckpts_) tot += c.total_bytes();
+            return tot;
+        };
+        while (!ckpts_.empty() &&
+               (ckpts_.size() >= kMaxCheckpoints || total_ckpt_ram() + est_bytes > ram_cap)) {
+            size_t victim = 0;
+            uint64_t oldest = UINT64_MAX;
+            for (size_t i = 0; i < ckpts_.size(); ++i) {
+                if (ckpts_[i].last_used_seq < oldest) {
+                    oldest = ckpts_[i].last_used_seq;
+                    victim = i;
+                }
+            }
+            ckpts_.erase(ckpts_.begin() + static_cast<ptrdiff_t>(victim));
+        }
+        if (hmem.total_bytes > 0 && hmem.available_bytes + hmem.swap_free_bytes < est_bytes + (512ull << 20)) {
+            return true;  // Avoid OOM when both RAM and swap are nearly exhausted
+        }
         ckpts_.emplace_back();
         dst = &ckpts_.back();
     }
@@ -3420,20 +3448,40 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool c
 
 bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                                  uint32_t& out_cached_tokens,
-                                 std::string& err) {
+                                 std::string& err,
+                                 uint32_t sys_prefix_hint) {
     out_cached_tokens = 0;
     if (prompt_ids.empty()) {
         err = "empty prompt";
         return false;
     }
 
-    // 1. Check exact live continuation (e.g. multi-turn follow-up!)
+    auto prefill_tail_with_checkpoints = [&](size_t start_off) -> bool {
+        // Optional mid-prefill checkpoint at the full leading system-prompt boundary (for cross-chat reuse).
+        if (sys_prefix_hint >= 8 && sys_prefix_hint > start_off && sys_prefix_hint < prompt_ids.size()) {
+            if (!forward_batch(prompt_ids.data() + start_off,
+                               static_cast<uint32_t>(sys_prefix_hint - start_off),
+                               /*compute_last_logits=*/false, err)) {
+                return false;
+            }
+            if (!save_checkpoint_entry(err)) return false;
+            start_off = sys_prefix_hint;
+        }
+        const uint32_t rem = static_cast<uint32_t>(prompt_ids.size() - start_off);
+        if (!forward_batch(prompt_ids.data() + start_off, rem, /*compute_last_logits=*/true, err)) return false;
+        // Snapshot the completed prompt BEFORE thinking/generation tokens diverge, so Turn N+1
+        // (where previous <think> blocks are stripped by the chat template) hits the full Turn N prefix!
+        if (rem >= 32u) {
+            if (!save_checkpoint_entry(err)) return false;
+        }
+        return true;
+    };
+
+    // 1. Check exact live continuation (e.g. non-thinking multi-turn follow-up!)
     if (!history_tokens_.empty() && prompt_ids.size() > history_tokens_.size() &&
         std::equal(history_tokens_.begin(), history_tokens_.end(), prompt_ids.begin())) {
         out_cached_tokens = static_cast<uint32_t>(history_tokens_.size());
-        return forward_batch(prompt_ids.data() + out_cached_tokens,
-                             static_cast<uint32_t>(prompt_ids.size()) - out_cached_tokens,
-                             /*compute_last_logits=*/true, err);
+        return prefill_tail_with_checkpoints(out_cached_tokens);
     }
 
     // 2. Auto-park the current live chat before switching away (enables ~15-25 ms A -> B -> A switching!)
@@ -3455,29 +3503,20 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     if (best_idx >= 0) {
         if (!restore_checkpoint_entry(ckpts_[static_cast<size_t>(best_idx)], err)) return false;
         out_cached_tokens = static_cast<uint32_t>(best_len);
-        return forward_batch(prompt_ids.data() + out_cached_tokens,
-                             static_cast<uint32_t>(prompt_ids.size()) - out_cached_tokens,
-                             /*compute_last_logits=*/true, err);
+        return prefill_tail_with_checkpoints(out_cached_tokens);
     }
 
-    // 4. Cold start: reset, prefill system prompt & snapshot checkpoint at first <|im_end|> boundary!
+    // 4. Cold start: reset, prefill system prompt & snapshot checkpoint at full system boundary!
     if (!reset(err)) return false;
-    size_t sys_end = 0;
-    for (size_t i = 0; i + 1 < prompt_ids.size(); ++i) {
-        if (prompt_ids[i] == Qwen4A3BShape::kEosTokenId) {
-            sys_end = i + 1;
-            break;
+    if (sys_prefix_hint == 0) {
+        for (size_t i = 0; i + 1 < prompt_ids.size(); ++i) {
+            if (prompt_ids[i] == Qwen4A3BShape::kEosTokenId) {
+                sys_prefix_hint = static_cast<uint32_t>(i + 1);
+                break;
+            }
         }
     }
-    if (sys_end >= 8 && sys_end < prompt_ids.size()) {
-        if (!forward_batch(prompt_ids.data(), static_cast<uint32_t>(sys_end), /*compute_last_logits=*/false, err))
-            return false;
-        if (!save_checkpoint_entry(err)) return false;
-        return forward_batch(prompt_ids.data() + sys_end,
-                             static_cast<uint32_t>(prompt_ids.size() - sys_end),
-                             /*compute_last_logits=*/true, err);
-    }
-    return forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err);
+    return prefill_tail_with_checkpoints(0);
 }
 
 bool Qwen4Engine::copy_logits_to_host(std::vector<float>& out_logits, std::string& err) {
