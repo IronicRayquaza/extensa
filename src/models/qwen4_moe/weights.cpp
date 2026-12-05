@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -391,97 +392,104 @@ bool Qwen4Weights::load(const std::string& model_dir,
         if (!up.load_q6_quant("lm_head.weight", S::kVocabSize, S::kHiddenSize, lm_head, err)) return false;
         if (!cuda_sync(err)) return false;
     }  // staging VRAM (~972 MiB) released here!
+    // Drop dense-weight shard mmaps & page cache BEFORE allocating the 16.9 GiB host expert arena.
+    for (uint32_t s = 0; s < ar.shards().size(); ++s) {
+        ar.unmap_shard(s);
+    }
     dense_load_sec = std::chrono::duration<double>(Clock::now() - t_dense0).count();
 
-    // 4. Pack all 10,240 NVFP4 routed experts into GPU-mapped pinned host RAM (multi-threaded)
+    // 4. Pack all 10,240 NVFP4 routed experts into host RAM ONE shard at a time:
+    //    - Keeps peak OS page-cache usage at ~1 shard (~3-4 GiB) instead of ~18 GiB at once,
+    //      eliminating swap thrash when waking on a busy 32 GB laptop.
+    //    - Sorts copies by file_offset so NVMe reads are strictly sequential within each shard.
     const auto t_exp0 = Clock::now();
     if (!pinned_experts.init(plan.pinned_experts_ram_bytes, /*gpu_mapped=*/true, err)) return false;
 
-    // Pre-map only the expert shards (never map PLE shards 1-5!)
+    struct ExpertCopyOp {
+        uint64_t file_off;
+        uint64_t dst_off;
+        uint32_t nbytes;
+    };
+    std::vector<std::vector<ExpertCopyOp>> ops_by_shard(ar.shards().size());
+    for (auto& v : ops_by_shard) v.reserve(24576);
+
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
-        const std::string probe = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.0.gate_proj.weight";
-        const TensorInfo* t = ar.find(probe);
-        if (!t) { err = "missing expert tensor: " + probe; return false; }
-        if (!ar.map_shard(t->shard_index, err)) return false;
-        const std::string probe_last = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.255.up_proj.weight_scale";
-        if (const TensorInfo* t2 = ar.find(probe_last)) {
-            if (!ar.map_shard(t2->shard_index, err)) return false;
+        const std::string lprefix = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
+        for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+            const uint64_t slot_off = (static_cast<uint64_t>(l) * S::kNumExperts + e) * S::kExpertSlotBytes;
+            const std::string ep = lprefix + std::to_string(e);
+            auto enqueue = [&](const std::string& suf, uint64_t rel_dst, uint64_t expected_b) -> bool {
+                const TensorInfo* info = ar.find(ep + suf);
+                if (!info || info->nbytes != expected_b) {
+                    err = "missing/bad expert tensor " + ep + suf;
+                    return false;
+                }
+                ops_by_shard[info->shard_index].push_back(
+                    ExpertCopyOp{info->file_offset, slot_off + rel_dst, static_cast<uint32_t>(expected_b)});
+                return true;
+            };
+            if (!enqueue(".gate_proj.weight", S::kGateDataOff, S::kGateDataBytes)) return false;
+            if (!enqueue(".gate_proj.weight_scale", S::kGateScaleOff, S::kGateScaleBytes)) return false;
+            if (!enqueue(".up_proj.weight", S::kUpDataOff, S::kUpDataBytes)) return false;
+            if (!enqueue(".up_proj.weight_scale", S::kUpScaleOff, S::kUpScaleBytes)) return false;
+            if (!enqueue(".down_proj.weight", S::kDownDataOff, S::kDownDataBytes)) return false;
+            if (!enqueue(".down_proj.weight_scale", S::kDownScaleOff, S::kDownScaleBytes)) return false;
+            if (!enqueue(".gate_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, gate_input_scale), sizeof(float))) return false;
+            if (!enqueue(".gate_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, gate_weight_scale2), sizeof(float))) return false;
+            if (!enqueue(".up_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, up_input_scale), sizeof(float))) return false;
+            if (!enqueue(".up_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, up_weight_scale2), sizeof(float))) return false;
+            if (!enqueue(".down_proj.input_scale", S::kMetaOff + offsetof(ExpertMeta, down_input_scale), sizeof(float))) return false;
+            if (!enqueue(".down_proj.weight_scale_2", S::kMetaOff + offsetof(ExpertMeta, down_weight_scale2), sizeof(float))) return false;
         }
     }
 
-    std::atomic<uint32_t> next_layer{0};
-    std::atomic<bool> failed{false};
-    std::string thread_err;
     const uint32_t num_threads = std::min<uint32_t>(12, std::max<uint32_t>(1, std::thread::hardware_concurrency()));
-    std::vector<std::thread> workers;
-    workers.reserve(num_threads);
+    uint8_t* const exp_base = pinned_experts.host_base();
 
-    for (uint32_t ti = 0; ti < num_threads; ++ti) {
-        workers.emplace_back([&]() {
-            while (!failed.load(std::memory_order_relaxed)) {
-                const uint32_t l = next_layer.fetch_add(1, std::memory_order_relaxed);
-                if (l >= S::kNumLayers) break;
-                const std::string lprefix = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
-                for (uint32_t e = 0; e < S::kNumExperts; ++e) {
-                    const uint64_t slot_idx = static_cast<uint64_t>(l) * S::kNumExperts + e;
-                    uint8_t* dst = pinned_experts.host_base() + slot_idx * S::kExpertSlotBytes;
-                    const std::string ep = lprefix + std::to_string(e);
-
-                    auto copy_t = [&](const std::string& suf, uint64_t off, uint64_t expected_b) -> bool {
-                        const TensorInfo* info = ar.find(ep + suf);
-                        if (!info || info->nbytes != expected_b) {
-                            if (!failed.exchange(true)) thread_err = "missing/bad expert tensor " + ep + suf;
-                            return false;
-                        }
-                        const uint8_t* base = ar.shards()[info->shard_index].mapped;
-                        if (!base) {
-                            if (!failed.exchange(true)) thread_err = "unmapped shard for " + ep + suf;
-                            return false;
-                        }
-                        std::memcpy(dst + off, base + info->file_offset, expected_b);
-                        return true;
-                    };
-                    auto read_f32 = [&](const std::string& suf, float& out_f) -> bool {
-                        const TensorInfo* info = ar.find(ep + suf);
-                        if (!info || info->nbytes != sizeof(float)) {
-                            if (!failed.exchange(true)) thread_err = "missing/bad scale tensor " + ep + suf;
-                            return false;
-                        }
-                        const uint8_t* base = ar.shards()[info->shard_index].mapped;
-                        if (!base) {
-                            if (!failed.exchange(true)) thread_err = "unmapped shard for " + ep + suf;
-                            return false;
-                        }
-                        std::memcpy(&out_f, base + info->file_offset, sizeof(float));
-                        return true;
-                    };
-
-                    if (!copy_t(".gate_proj.weight", S::kGateDataOff, S::kGateDataBytes)) return;
-                    if (!copy_t(".gate_proj.weight_scale", S::kGateScaleOff, S::kGateScaleBytes)) return;
-                    if (!copy_t(".up_proj.weight", S::kUpDataOff, S::kUpDataBytes)) return;
-                    if (!copy_t(".up_proj.weight_scale", S::kUpScaleOff, S::kUpScaleBytes)) return;
-                    if (!copy_t(".down_proj.weight", S::kDownDataOff, S::kDownDataBytes)) return;
-                    if (!copy_t(".down_proj.weight_scale", S::kDownScaleOff, S::kDownScaleBytes)) return;
-
-                    ExpertMeta meta{};
-                    if (!read_f32(".gate_proj.input_scale", meta.gate_input_scale)) return;
-                    if (!read_f32(".gate_proj.weight_scale_2", meta.gate_weight_scale2)) return;
-                    if (!read_f32(".up_proj.input_scale", meta.up_input_scale)) return;
-                    if (!read_f32(".up_proj.weight_scale_2", meta.up_weight_scale2)) return;
-                    if (!read_f32(".down_proj.input_scale", meta.down_input_scale)) return;
-                    if (!read_f32(".down_proj.weight_scale_2", meta.down_weight_scale2)) return;
-                    std::memcpy(dst + S::kMetaOff, &meta, sizeof(meta));
-                }
-            }
+    for (uint32_t s = 0; s < ops_by_shard.size(); ++s) {
+        auto& ops = ops_by_shard[s];
+        if (ops.empty()) continue;
+        std::sort(ops.begin(), ops.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
+            return a.file_off < b.file_off;
         });
-    }
-    for (auto& w : workers) w.join();
-    if (failed.load()) {
-        err = thread_err;
-        return false;
+
+        if (!ar.map_shard(s, err)) return false;
+        const uint8_t* const shard_base = ar.shards()[s].mapped;
+        if (!shard_base) {
+            err = "unmapped shard " + std::to_string(s);
+            return false;
+        }
+
+        constexpr size_t kChunkOps = 64;
+        std::atomic<size_t> next_op{0};
+        std::vector<std::thread> workers;
+        workers.reserve(num_threads);
+        for (uint32_t ti = 0; ti < num_threads; ++ti) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    const size_t begin = next_op.fetch_add(kChunkOps, std::memory_order_relaxed);
+                    if (begin >= ops.size()) break;
+                    const size_t end = std::min(begin + kChunkOps, ops.size());
+                    for (size_t i = begin; i < end; ++i) {
+                        const auto& op = ops[i];
+                        std::memcpy(exp_base + op.dst_off, shard_base + op.file_off, op.nbytes);
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+
+        // Immediately evict this shard from OS page cache before mapping the next shard!
+        ar.unmap_shard(s);
     }
 
-    // Release all shard mmaps so OS page cache stays free for other apps.
+    // Zero the 232-byte metadata padding tail of each expert slot.
+    for (uint64_t slot_idx = 0; slot_idx < S::kTotalExperts; ++slot_idx) {
+        std::memset(exp_base + slot_idx * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad),
+                    0, sizeof(ExpertMeta::pad));
+    }
+
+    // Release file descriptors.
     ar.close();
     experts_load_sec = std::chrono::duration<double>(Clock::now() - t_exp0).count();
 
