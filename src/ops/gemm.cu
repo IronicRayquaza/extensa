@@ -323,4 +323,78 @@ bool BlasContext::gemm_q6_batch(const Q6Matrix& w,
     return gemm_bf16_batch(w_bf16_scratch, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
 }
 
+bool BlasContext::dequant_q6_to_bf16(const Q6Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err) {
+    if ((w.cols & 1023u) != 0) {
+        err = "dequant_q6_to_bf16 requires cols % 1024 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const size_t total_16 = static_cast<size_t>(w.rows) * (w.cols >> 4);
+    const uint32_t grid = static_cast<uint32_t>((total_16 + 255u) / 256u);
+    dequant_q6_to_bf16_kernel<<<grid, 256u, 0, cs>>>(w.blocks, w.row_scales, dst_bf16, w.rows, w.cols);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_q6_to_bf16_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::dequant_fp8_to_bf16(const Fp8Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err) {
+    if ((w.cols & 15u) != 0) {
+        err = "dequant_fp8_to_bf16 requires cols % 16 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const size_t total_vecs = static_cast<size_t>(w.rows) * (w.cols >> 4);
+    dequant_fp8_to_bf16_kernel<<<static_cast<uint32_t>((total_vecs + 255u) / 256u), 256u, 0, cs>>>(
+        w.data, w.row_scales, dst_bf16, w.rows, w.cols);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_fp8_to_bf16_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::convert_f32_to_bf16(const float* src_f32, uint16_t* dst_bf16, uint32_t numel, void* stream, std::string& err) {
+    if (numel == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    f32_to_bf16_kernel<<<(numel + 1023u) / 1024u, 256u, 0, cs>>>(src_f32, dst_bf16, numel);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("f32_to_bf16_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+bool BlasContext::gemm_bf16_raw(const uint16_t* w_bf16_dev,
+                                const uint16_t* x_bf16_dev,
+                                float* y_f32_dev,
+                                uint32_t batch,
+                                uint32_t rows,
+                                uint32_t cols,
+                                void* stream,
+                                std::string& err) {
+    (void) stream;  // handle_ is bound to stream_ in init()
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(
+        static_cast<cublasHandle_t>(handle_),
+        CUBLAS_OP_T, CUBLAS_OP_N,
+        static_cast<int>(rows), static_cast<int>(batch), static_cast<int>(cols),
+        &alpha,
+        w_bf16_dev, CUDA_R_16BF, static_cast<int>(cols),
+        x_bf16_dev, CUDA_R_16BF, static_cast<int>(cols),
+        &beta,
+        y_f32_dev, CUDA_R_32F, static_cast<int>(rows),
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        err = "cublasGemmEx(bf16_raw) failed: status " + std::to_string(static_cast<int>(st));
+        return false;
+    }
+    return true;
+}
+
 }  // namespace extensa::ops

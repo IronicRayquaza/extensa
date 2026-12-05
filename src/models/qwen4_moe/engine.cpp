@@ -828,24 +828,41 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
     }
 
     if (!miss_rows.empty()) {
-        std::vector<uint8_t> tmp(miss_rows.size() * S::kPleRowDim);
+        // Deduplicate miss_rows by global row ID so repeated tokens/words only trigger ONE 4 KiB NVMe O_DIRECT read!
+        std::vector<std::pair<uint64_t, uint32_t>> sorted_misses(miss_rows.size());
+        for (size_t i = 0; i < miss_rows.size(); ++i) {
+            sorted_misses[i] = {miss_rows[i], miss_pos[i]};
+        }
+        std::sort(sorted_misses.begin(), sorted_misses.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<uint64_t> uniq_rows;
+        uniq_rows.reserve(sorted_misses.size());
+        for (const auto& kv : sorted_misses) {
+            if (uniq_rows.empty() || uniq_rows.back() != kv.first) uniq_rows.push_back(kv.first);
+        }
+
+        std::vector<uint8_t> tmp(uniq_rows.size() * S::kPleRowDim);
         const auto t0 = std::chrono::steady_clock::now();
-        // Submit in batches of up to 128 rows (matches IoUringStore queue_depth=128)
-        for (size_t off = 0; off < miss_rows.size(); off += 128u) {
-            const size_t cnt = std::min<size_t>(128u, miss_rows.size() - off);
-            if (!w_->ple.fetch_rows(miss_rows.data() + off, cnt, tmp.data() + off * S::kPleRowDim, err)) return false;
+        // Submit in batches of up to 128 unique rows (matches IoUringStore queue_depth=128)
+        for (size_t off = 0; off < uniq_rows.size(); off += 128u) {
+            const size_t cnt = std::min<size_t>(128u, uniq_rows.size() - off);
+            if (!w_->ple.fetch_rows(uniq_rows.data() + off, cnt, tmp.data() + off * S::kPleRowDim, err)) return false;
         }
         stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        stats_.ple_ssd_reads += miss_rows.size();
+        stats_.ple_ssd_reads += uniq_rows.size();
 
-        for (size_t i = 0; i < miss_rows.size(); ++i) {
-            const uint64_t gid = miss_rows[i];
-            const uint32_t dst_idx = miss_pos[i];
-            const uint8_t* src = tmp.data() + i * S::kPleRowDim;
+        size_t u_idx = 0;
+        for (size_t i = 0; i < sorted_misses.size(); ++i) {
+            const uint64_t gid = sorted_misses[i].first;
+            while (uniq_rows[u_idx] != gid) ++u_idx;
+            const uint32_t dst_idx = sorted_misses[i].second;
+            const uint8_t* src = tmp.data() + u_idx * S::kPleRowDim;
             std::memcpy(dst_fp8 + static_cast<size_t>(dst_idx) * S::kPleRowDim, src, S::kPleRowDim);
-            const uint32_t idx = static_cast<uint32_t>((gid * 0x9E3779B97F4A7C15ull) >> 48) & (kPleCacheEntries - 1u);
-            ple_cache_tags_[idx] = gid;
-            std::memcpy(ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, src, S::kPleRowDim);
+            if (i == 0 || sorted_misses[i - 1].first != gid) {
+                const uint32_t idx = static_cast<uint32_t>((gid * 0x9E3779B97F4A7C15ull) >> 48) & (kPleCacheEntries - 1u);
+                ple_cache_tags_[idx] = gid;
+                std::memcpy(ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, src, S::kPleRowDim);
+            }
         }
     }
     return true;
@@ -2408,8 +2425,17 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         return r;
     };
 
-    const uint64_t off_stage0 = bump(static_cast<uint64_t>(kStageHalf) * S::kExpertSlotBytes);
-    const uint64_t off_stage1 = bump(static_cast<uint64_t>(kStageHalf) * S::kExpertSlotBytes);
+    // Use 6 staging buffers (192 experts = 340 MB prefetched during dense compute!) on large batches when VRAM allows,
+    // gracefully scaling down to 4 or 2 buffers on smaller prompts or tighter VRAM!
+    constexpr uint32_t kMaxStageBufs = 6u;
+    const uint32_t n_stage_bufs = (batch >= 2048u && active_expert_slots_ >= 1024u)
+                                      ? 6u
+                                      : ((batch >= 1024u && active_expert_slots_ >= 768u) ? 4u : 2u);
+
+    uint64_t off_stage[kMaxStageBufs]{};
+    for (uint32_t s = 0u; s < n_stage_bufs; ++s) {
+        off_stage[s] = bump(static_cast<uint64_t>(kStageHalf) * S::kExpertSlotBytes);
+    }
     const uint64_t off_R = bump(static_cast<uint64_t>(batch) * S::kHcStreamDim * sizeof(float));
     const uint64_t off_mixed = bump(static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(float));
     const uint64_t off_mixed_f16 = bump(static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(uint16_t));
@@ -2445,6 +2471,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const uint64_t off_t_small_a = bump(static_cast<uint64_t>(T) * S::kNumExperts * sizeof(float));
     const uint64_t off_t_small_b = bump(static_cast<uint64_t>(T) * S::kGdnValHeads * sizeof(float));
     const uint64_t off_t_x_bf16 = bump(static_cast<uint64_t>(T) * S::kHcStreamDim * sizeof(uint16_t));
+    // Phase 10 dequant-once extra BF16 weight scratch (32 MiB) + full-batch BF16 mixed activations (up to 16 MiB)
+    const uint64_t off_w_extra = bump(32ull << 20);
+    const uint64_t off_m_mixed_bf16 = bump(static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(uint16_t));
     const int32_t budget_cfg = static_cast<int32_t>(w_->config.indexer_budget);
     const bool need_sparse_qsa = (pos_ + static_cast<int32_t>(batch) > budget_cfg);
     const uint32_t sparse_scores_stride = need_sparse_qsa
@@ -2491,7 +2520,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const uint8_t* host_base = w_->pinned_experts.host_base();
     uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * S::kExpertSlotBytes;
 
-    uint8_t* d_stage[2] = {borrow_base + off_stage0, borrow_base + off_stage1};
+    uint8_t* d_stage[kMaxStageBufs]{};
+    for (uint32_t s = 0u; s < n_stage_bufs; ++s) d_stage[s] = borrow_base + off_stage[s];
     auto* d_m_R = reinterpret_cast<float*>(borrow_base + off_R);
     auto* d_m_mixed = reinterpret_cast<float*>(borrow_base + off_mixed);
     auto* d_m_mixed_f16 = reinterpret_cast<uint16_t*>(borrow_base + off_mixed_f16);
@@ -2524,6 +2554,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     auto* d_t_small_a = reinterpret_cast<float*>(borrow_base + off_t_small_a);
     auto* d_t_small_b = reinterpret_cast<float*>(borrow_base + off_t_small_b);
     auto* d_t_x_bf16 = reinterpret_cast<uint16_t*>(borrow_base + off_t_x_bf16);
+    auto* d_w_bf16_extra = reinterpret_cast<uint16_t*>(borrow_base + off_w_extra);
+    auto* d_m_mixed_bf16 = reinterpret_cast<uint16_t*>(borrow_base + off_m_mixed_bf16);
     auto* d_t_idx_scores = need_sparse_qsa ? reinterpret_cast<float*>(borrow_base + off_t_idx_scores) : nullptr;
     auto* d_t_idx_cells = need_sparse_qsa ? reinterpret_cast<int32_t*>(borrow_base + off_t_idx_cells) : nullptr;
 
@@ -2589,6 +2621,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     };
 
     auto run_hc_tiled = [&](const HyperConnWeights& hc, bool has_inject, bool post_res_from_block_out) -> bool {
+        // Phase 10 P1: Dequant hc.down (4 MiB) + hc.up (4 MiB) ONCE per HC call into d_w_bf16_scratch_ (32 MiB)!
+        uint16_t* w_down = d_w_bf16_scratch_;
+        uint16_t* w_up = d_w_bf16_scratch_ + static_cast<size_t>(S::kHcLowRank) * S::kHcStreamDim;
+        if (!blas_.dequant_q6_to_bf16(hc.down, w_down, stream_, err)) return false;
+        if (!blas_.dequant_fp8_to_bf16(hc.up, w_up, stream_, err)) return false;
+
         for (uint32_t off = 0; off < batch; off += T) {
             const uint32_t tc = std::min<uint32_t>(T, batch - off);
             float* R_tile = d_m_R + static_cast<size_t>(off) * S::kHcStreamDim;
@@ -2602,17 +2640,20 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 if (!kernels::rmsnorm_per_stream(R_tile, hc.hc_norm, d_t_xn, S::kHiddenSize, S::kHcCount, eps, stream_, err, tc))
                     return false;
             }
-            if (!blas_.gemm_q6_batch(hc.down, d_t_xn, d_t_hc_lo, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return false;
+            // Convert d_t_xn to BF16 ONCE and share across BOTH hc.down and block_inject!
+            if (!blas_.convert_f32_to_bf16(d_t_xn, d_t_x_bf16, tc * S::kHcStreamDim, stream_, err)) return false;
+            if (!blas_.gemm_bf16_raw(w_down, d_t_x_bf16, d_t_hc_lo, tc, S::kHcLowRank, S::kHcStreamDim, stream_, err)) return false;
+            if (has_inject) {
+                if (!blas_.gemm_bf16_raw(hc.block_inject, d_t_x_bf16, d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount,
+                                         tc, S::kHcCount, S::kHcStreamDim, stream_, err))
+                    return false;
+            }
             if (!kernels::gr_down_silu(d_t_hc_lo, tc * S::kHcLowRank, S::kHcCount, stream_, err)) return false;
-            if (!blas_.gemm_fp8_batch(hc.up, d_t_hc_lo, d_t_hc_gate, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return false;
+            if (!blas_.convert_f32_to_bf16(d_t_hc_lo, d_t_x_bf16, tc * S::kHcLowRank, stream_, err)) return false;
+            if (!blas_.gemm_bf16_raw(w_up, d_t_x_bf16, d_t_hc_gate, tc, S::kHcStreamDim, S::kHcLowRank, stream_, err)) return false;
             if (!kernels::gr_pre_gated_mix(d_t_xn, d_t_hc_gate, d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
                                            S::kHiddenSize, S::kHcCount, stream_, err, tc))
                 return false;
-            if (has_inject) {
-                if (!blas_.gemm_bf16_batch(hc.block_inject, d_t_xn, d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount,
-                                           tc, S::kHcCount, S::kHcStreamDim, d_t_x_bf16, stream_, err))
-                    return false;
-            }
         }
         return true;
     };
@@ -2631,6 +2672,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         uint32_t p0{0};
         uint32_t np{0};
         uint32_t stage_buf{0};
+        bool prefetched{false};
+        bool first_for_buf{true};
+        bool last_for_buf{true};
+        bool h2d_enqueued{false};
         std::array<uint32_t, kStageHalf> gids{};
     };
     std::vector<MoeWave> res_waves;
@@ -2638,8 +2683,28 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     res_waves.reserve(8);
     miss_waves.reserve(16);
 
-    void* ev_h2d[2] = {promo_ring_[0].ev_done, promo_ring_[1].ev_done};
-    void* ev_comp[2] = {promo_ring_[0].ev_wait, promo_ring_[1].ev_wait};
+    void* ev_h2d[kMaxStageBufs] = {promo_ring_[0].ev_done, promo_ring_[1].ev_done, promo_ring_[2].ev_done,
+                                   promo_ring_[3].ev_done, promo_ring_[4].ev_done, promo_ring_[5].ev_done};
+    void* ev_comp[kMaxStageBufs] = {promo_ring_[0].ev_wait, promo_ring_[1].ev_wait, promo_ring_[2].ev_wait,
+                                    promo_ring_[3].ev_wait, promo_ring_[4].ev_wait, promo_ring_[5].ev_wait};
+    uint64_t total_streamed_bytes = 0;
+
+    auto enqueue_gids_h2d = [&](const uint32_t* gids, uint32_t count, uint32_t stage_buf) -> bool {
+        uint8_t* dst_base = d_stage[stage_buf];
+        uint32_t i = 0;
+        while (i < count) {
+            uint32_t run_end = i + 1u;
+            while (run_end < count && gids[run_end] == gids[run_end - 1u] + 1u) ++run_end;
+            const uint32_t run_len = run_end - i;
+            const uint64_t bytes = static_cast<uint64_t>(run_len) * S::kExpertSlotBytes;
+            const uint8_t* src = host_base + static_cast<uint64_t>(gids[i]) * S::kExpertSlotBytes;
+            uint8_t* dst = dst_base + static_cast<uint64_t>(i) * S::kExpertSlotBytes;
+            if (!cuda_copy_h2d_async(dst, src, bytes, copy_stream_, err)) return false;
+            total_streamed_bytes += bytes;
+            i = run_end;
+        }
+        return cuda_event_record(ev_h2d[stage_buf], copy_stream_, err);
+    };
 
     uint32_t gdn_idx = 0;
     uint32_t qsa_idx = 0;
@@ -2654,13 +2719,45 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
     };
 
+    const bool enable_expert_prefetch = (batch >= 512u);
+
     // 2. Layer-major pass across all 40 layers (stream each missed expert ONCE per layer over PCIe!)
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
         const auto& lw = w_->layers[l];
 
-        // Layer 1 PLE block (tiled over T)
+        // Phase 10 P6: Start streaming up to n_stage_bufs*32 (64 or 128!) non-resident experts of layer `l`
+        // into d_stage[0..n_stage_bufs-1] on copy_stream_ RIGHT NOW to overlap PCIe DMA with dense compute!
+        uint32_t pref_gids[kMaxStageBufs][kStageHalf]{};
+        uint32_t pref_n[kMaxStageBufs]{};
+        int8_t pref_buf_of_e[S::kNumExperts];
+        std::memset(pref_buf_of_e, -1, sizeof(pref_buf_of_e));
+        if (enable_expert_prefetch) {
+            uint32_t cur_b = 0u;
+            for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                const uint32_t gid = l * S::kNumExperts + e;
+                const int32_t slot = expert_to_slot_[gid];
+                if (slot >= 0 && static_cast<uint32_t>(slot) < active_slots) continue;
+                while (cur_b < n_stage_bufs && pref_n[cur_b] >= kStageHalf) ++cur_b;
+                if (cur_b >= n_stage_bufs) break;
+                const uint32_t p_idx = pref_n[cur_b]++;
+                pref_gids[cur_b][p_idx] = gid;
+                pref_buf_of_e[e] = static_cast<int8_t>(cur_b);
+            }
+            for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
+                if (pref_n[b_idx] > 0u) {
+                    if (!enqueue_gids_h2d(pref_gids[b_idx], pref_n[b_idx], b_idx)) return fail();
+                }
+            }
+        }
+
+        // Layer 1 PLE block (Phase 10 P1+P2: dequant-once + deduped NVMe + 4 batched launches/tile instead of 1,280!)
         if (l == S::kPleLayerIndex) {
             const auto tp0 = pf_t0();
+            uint16_t* w_ple_k = d_w_bf16_scratch_;  // 32 MiB
+            uint16_t* w_ple_v = d_w_bf16_extra;     // 8 MiB
+            if (!blas_.dequant_q6_to_bf16(w_->ple_key_proj, w_ple_k, stream_, err)) return fail();
+            if (!blas_.dequant_q6_to_bf16(w_->ple_val_proj, w_ple_v, stream_, err)) return fail();
+
             for (uint32_t off = 0; off < batch; off += T) {
                 const uint32_t tc = std::min<uint32_t>(T, batch - off);
                 if (!fetch_ple_batch_with_cache(ple_rows.data() + static_cast<size_t>(off) * S::kPleNumHeads, tc, h_ple, err))
@@ -2668,29 +2765,29 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 if (!cuda_copy_h2d_async(d_t_ple, h_ple, static_cast<size_t>(tc) * S::kPleEmbedDim, stream_, err)) return fail();
                 if (!kernels::ple_dequant_fp8(d_t_ple, w_->ple.weight_scale, d_t_tmp2048, tc * S::kPleEmbedDim, stream_, err))
                     return fail();
-                if (!blas_.gemm_q6_batch(w_->ple_key_proj, d_t_tmp2048, d_t_tmp8192, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err))
+                if (!blas_.convert_f32_to_bf16(d_t_tmp2048, d_t_x_bf16, tc * S::kPleEmbedDim, stream_, err)) return fail();
+                if (!blas_.gemm_bf16_raw(w_ple_k, d_t_x_bf16, d_t_tmp8192, tc, S::kHcStreamDim, S::kPleEmbedDim, stream_, err))
                     return fail();
-                if (!blas_.gemm_q6_batch(w_->ple_val_proj, d_t_tmp2048, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                         tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err))
+                if (!blas_.gemm_bf16_raw(w_ple_v, d_t_x_bf16, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                         tc, S::kHiddenSize, S::kPleEmbedDim, stream_, err))
                     return fail();
-                for (uint32_t t = 0; t < tc; ++t) {
-                    float* Rt = d_m_R + static_cast<size_t>(off + t) * S::kHcStreamDim;
-                    if (!kernels::rmsnorm_per_stream(d_t_tmp8192 + static_cast<size_t>(t) * S::kHcStreamDim, w_->ple_norm_key,
-                                                     d_ple_key_, S::kHiddenSize, S::kHcCount, eps, stream_, err))
-                        return fail();
-                    if (!kernels::rmsnorm_per_stream(Rt, w_->ple_norm_query, d_ple_query_, S::kHiddenSize, S::kHcCount, eps, stream_, err))
-                        return fail();
-                    if (!kernels::ple_gate_broadcast(d_ple_key_, d_ple_query_,
-                                                     d_m_block_out + static_cast<size_t>(off + t) * S::kHiddenSize,
-                                                     d_ple_gated_, S::kHiddenSize, S::kHcCount, stream_, err))
-                        return fail();
-                    if (!kernels::rmsnorm_per_stream(d_ple_gated_, w_->ple_norm_conv, d_ple_norm_,
-                                                     S::kHiddenSize, S::kHcCount, eps, stream_, err))
-                        return fail();
-                    if (!kernels::ple_dilated_conv_residual(d_ple_hist_, d_ple_norm_, w_->ple_conv1d, d_ple_gated_, Rt,
-                                                            S::kHcStreamDim, stream_, err))
-                        return fail();
-                }
+                float* R_tile = d_m_R + static_cast<size_t>(off) * S::kHcStreamDim;
+                if (!kernels::rmsnorm_per_stream(d_t_tmp8192, w_->ple_norm_key, d_t_xn,
+                                                 S::kHiddenSize, S::kHcCount, eps, stream_, err, tc))
+                    return fail();
+                if (!kernels::rmsnorm_per_stream(R_tile, w_->ple_norm_query, d_t_hc_gate,
+                                                 S::kHiddenSize, S::kHcCount, eps, stream_, err, tc))
+                    return fail();
+                if (!kernels::ple_gate_broadcast(d_t_xn, d_t_hc_gate,
+                                                 d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                                 d_t_tmp8192, S::kHiddenSize, S::kHcCount, stream_, err, tc))
+                    return fail();
+                if (!kernels::rmsnorm_per_stream(d_t_tmp8192, w_->ple_norm_conv, d_t_xn,
+                                                 S::kHiddenSize, S::kHcCount, eps, stream_, err, tc))
+                    return fail();
+                if (!kernels::ple_dilated_conv_residual_window(d_ple_hist_, d_t_xn, w_->ple_conv1d, d_t_tmp8192,
+                                                               R_tile, S::kHcStreamDim, tc, stream_, err))
+                    return fail();
                 if (off + tc < batch) {
                     if (!cuda_stream_sync(stream_, err)) return fail();
                 }
@@ -2713,17 +2810,27 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             }
         }
 
-        // Attention (GDN or QSA), tiled over T
+        // Convert d_m_mixed [batch, 2048] to BF16 ONCE for all attention projections in this layer!
+        if (!blas_.convert_f32_to_bf16(d_m_mixed, d_m_mixed_bf16, batch * S::kHiddenSize, stream_, err)) return fail();
+
+        // Attention (GDN or QSA), tiled over T with Phase 10 P1 dequant-once per layer!
         if (!lw.is_qsa) {
             const auto tg0 = pf_t0();
+            uint16_t* w_qkv = d_w_bf16_scratch_;                                            // 32 MiB (8192 x 2048)
+            uint16_t* w_z = d_w_bf16_extra;                                                 // 16 MiB (4096 x 2048)
+            uint16_t* w_out = d_w_bf16_extra + static_cast<size_t>(S::kGdnValDim) * S::kHiddenSize;  // 16 MiB (2048 x 4096)
+            if (!blas_.dequant_q6_to_bf16(lw.gdn_qkv, w_qkv, stream_, err)) return fail();
+            if (!blas_.dequant_q6_to_bf16(lw.gdn_z, w_z, stream_, err)) return fail();
+            if (!blas_.dequant_q6_to_bf16(lw.gdn_out, w_out, stream_, err)) return fail();
+
             for (uint32_t off = 0; off < batch; off += T) {
                 const uint32_t tc = std::min<uint32_t>(T, batch - off);
-                const float* mx = d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize;
-                if (!blas_.gemm_q6_batch(lw.gdn_qkv, mx, d_t_tmp8192, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
-                if (!blas_.gemm_q6_batch(lw.gdn_z, mx, d_t_tmp4096, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
-                if (!blas_.gemm_bf16_batch(lw.gdn_in_a, mx, d_t_small_a, tc, S::kGdnValHeads, S::kHiddenSize, d_t_x_bf16, stream_, err))
+                const uint16_t* mx_bf16 = d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
+                if (!blas_.gemm_bf16_raw(w_qkv, mx_bf16, d_t_tmp8192, tc, S::kGdnQkvDim, S::kHiddenSize, stream_, err)) return fail();
+                if (!blas_.gemm_bf16_raw(w_z, mx_bf16, d_t_tmp4096, tc, S::kGdnValDim, S::kHiddenSize, stream_, err)) return fail();
+                if (!blas_.gemm_bf16_raw(lw.gdn_in_a, mx_bf16, d_t_small_a, tc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
                     return fail();
-                if (!blas_.gemm_bf16_batch(lw.gdn_in_b, mx, d_t_small_b, tc, S::kGdnValHeads, S::kHiddenSize, d_t_x_bf16, stream_, err))
+                if (!blas_.gemm_bf16_raw(lw.gdn_in_b, mx_bf16, d_t_small_b, tc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
                     return fail();
                 if (!kernels::gdn_conv_silu_window(d_gdn_conv_hist_[gdn_idx], d_t_tmp8192, lw.gdn_conv1d, d_t_xn,
                                                    tc, S::kGdnQkvDim, nullptr, 0, 0, stream_, err))
@@ -2736,22 +2843,34 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                    tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
                                                    stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
                     return fail();
-                if (!blas_.gemm_q6_batch(lw.gdn_out, d_t_tmp4096, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                         tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err))
+                if (!blas_.convert_f32_to_bf16(d_t_tmp4096, d_t_x_bf16, tc * S::kGdnValDim, stream_, err)) return fail();
+                if (!blas_.gemm_bf16_raw(w_out, d_t_x_bf16, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                         tc, S::kHiddenSize, S::kGdnValDim, stream_, err))
                     return fail();
             }
             pf_add(tg0, pf_gdn_ms);
             ++gdn_idx;
         } else {
             const auto tq0 = pf_t0();
+            uint16_t* w_q = d_w_bf16_scratch_;  // 32 MiB (8192 x 2048)
+            uint16_t* w_o = d_w_bf16_extra;     // 16 MiB (2048 x 4096)
+            uint16_t* w_k = w_o + static_cast<size_t>(S::kHiddenSize) * (S::kQsaQHeads * S::kQsaHeadDim);  // 2 MiB
+            uint16_t* w_v = w_k + static_cast<size_t>(S::kQsaKvDim) * S::kHiddenSize;                      // 2 MiB
+            uint16_t* w_idx = w_v + static_cast<size_t>(S::kQsaKvDim) * S::kHiddenSize;                    // 2.5 MiB (total 22.5 MiB <= 32 MiB!)
+            if (!blas_.dequant_q6_to_bf16(lw.qsa_q, w_q, stream_, err)) return fail();
+            if (!blas_.dequant_q6_to_bf16(lw.qsa_o, w_o, stream_, err)) return fail();
+            if (!blas_.dequant_q6_to_bf16(lw.qsa_k, w_k, stream_, err)) return fail();
+            if (!blas_.dequant_q6_to_bf16(lw.qsa_v, w_v, stream_, err)) return fail();
+            if (!blas_.dequant_q6_to_bf16(lw.idx_qk, w_idx, stream_, err)) return fail();
+
             for (uint32_t off = 0; off < batch; off += T) {
                 const uint32_t tc = std::min<uint32_t>(T, batch - off);
                 const int32_t cur_base = base_pos + static_cast<int32_t>(off);
-                const float* mx = d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize;
-                if (!blas_.gemm_q6_batch(lw.qsa_q, mx, d_t_tmp8192, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
-                if (!blas_.gemm_q6_batch(lw.qsa_k, mx, d_t_tmp512_c, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
-                if (!blas_.gemm_q6_batch(lw.qsa_v, mx, d_t_tmp512_b, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
-                if (!blas_.gemm_q6_batch(lw.idx_qk, mx, d_t_tmp512, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
+                const uint16_t* mx_bf16 = d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
+                if (!blas_.gemm_bf16_raw(w_q, mx_bf16, d_t_tmp8192, tc, lw.qsa_q.rows, S::kHiddenSize, stream_, err)) return fail();
+                if (!blas_.gemm_bf16_raw(w_k, mx_bf16, d_t_tmp512_c, tc, S::kQsaKvDim, S::kHiddenSize, stream_, err)) return fail();
+                if (!blas_.gemm_bf16_raw(w_v, mx_bf16, d_t_tmp512_b, tc, S::kQsaKvDim, S::kHiddenSize, stream_, err)) return fail();
+                if (!blas_.gemm_bf16_raw(w_idx, mx_bf16, d_t_tmp512, tc, S::kIdxProjOut, S::kHiddenSize, stream_, err)) return fail();
                 const auto kv = kv_view(qsa_idx);
                 if (!kernels::qsa_prep_qkv_rope_i8_window(d_t_tmp8192, d_t_tmp512_c, d_t_tmp512_b,
                                                           lw.qsa_q_norm, lw.qsa_k_norm, d_t_hc_gate,
@@ -2772,7 +2891,6 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                  S::kQsaHeadDim, stream_, err, nullptr, 0, kv))
                         return fail();
                 } else {
-                    // Batched sparse QSA (> 2048 context): 2 launches for the ENTIRE tile instead of 4*256 launches!
                     if (!kernels::qsa_indexer_select_window(d_t_tmp512, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                             d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
                                                             cur_base, tc, budget,
@@ -2786,8 +2904,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                  d_t_idx_cells, budget, kv))
                         return fail();
                 }
-                if (!blas_.gemm_q6_batch(lw.qsa_o, d_t_tmp4096, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                         tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err))
+                if (!blas_.convert_f32_to_bf16(d_t_tmp4096, d_t_x_bf16, tc * (S::kQsaQHeads * S::kQsaHeadDim), stream_, err))
+                    return fail();
+                if (!blas_.gemm_bf16_raw(w_o, d_t_x_bf16, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                         tc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, stream_, err))
                     return fail();
             }
             pf_add(tq0, pf_qsa_ms);
@@ -2801,12 +2921,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
         // Mega-Batch Layerwise Streaming GPU MoE!
         const auto tm0 = pf_t0();
+        // Convert MLP d_m_mixed to BF16 ONCE for Router + Shared Expert!
+        if (!blas_.convert_f32_to_bf16(d_m_mixed, d_m_mixed_bf16, batch * S::kHiddenSize, stream_, err)) return fail();
+
         // 1. Router + top-8 tiled over T -> single D2H of all [batch, 8] ids & weights
         for (uint32_t off = 0; off < batch; off += T) {
             const uint32_t tc = std::min<uint32_t>(T, batch - off);
-            const float* mx = d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize;
-            if (!blas_.gemm_bf16_batch(lw.router_gate, mx, d_t_small_a, tc, S::kNumExperts, S::kHiddenSize,
-                                       d_t_x_bf16, stream_, err))
+            const uint16_t* mx_bf16 = d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
+            if (!blas_.gemm_bf16_raw(lw.router_gate, mx_bf16, d_t_small_a, tc, S::kNumExperts, S::kHiddenSize, stream_, err))
                 return fail();
             if (!kernels::moe_router_top8(d_t_small_a,
                                           d_m_router_ids + static_cast<size_t>(off) * S::kTopK,
@@ -2820,19 +2942,25 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             return fail();
         if (!cuda_event_record(ev_router_, stream_, err)) return fail();
 
-        // 2. Shared Expert tiled over T (overlaps with router D2H & host grouping!)
+        // 2. Shared Expert (dequant-once + pre-converted BF16 activations, overlapping router D2H & host grouping!)
+        uint16_t* w_sg = d_w_bf16_scratch_;                                                      // 2 MiB
+        uint16_t* w_su = w_sg + static_cast<size_t>(S::kSharedInter) * S::kHiddenSize;           // 2 MiB
+        uint16_t* w_sd = w_su + static_cast<size_t>(S::kSharedInter) * S::kHiddenSize;           // 2 MiB
+        if (!blas_.dequant_fp8_to_bf16(lw.shared_gate, w_sg, stream_, err)) return fail();
+        if (!blas_.dequant_fp8_to_bf16(lw.shared_up, w_su, stream_, err)) return fail();
+        if (!blas_.dequant_fp8_to_bf16(lw.shared_down, w_sd, stream_, err)) return fail();
+        // Full-batch shared_expert_gate in ONE call!
+        if (!blas_.gemm_bf16_raw(lw.shared_expert_gate, d_m_mixed_bf16, d_m_shared_gate, batch, 1u, S::kHiddenSize, stream_, err))
+            return fail();
         for (uint32_t off = 0; off < batch; off += T) {
             const uint32_t tc = std::min<uint32_t>(T, batch - off);
-            const float* mx = d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize;
-            if (!blas_.gemm_fp8_batch(lw.shared_gate, mx, d_t_tmp512, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
-            if (!blas_.gemm_fp8_batch(lw.shared_up, mx, d_t_tmp512_b, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
+            const uint16_t* mx_bf16 = d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
+            if (!blas_.gemm_bf16_raw(w_sg, mx_bf16, d_t_tmp512, tc, S::kSharedInter, S::kHiddenSize, stream_, err)) return fail();
+            if (!blas_.gemm_bf16_raw(w_su, mx_bf16, d_t_tmp512_b, tc, S::kSharedInter, S::kHiddenSize, stream_, err)) return fail();
             if (!kernels::swiglu(d_t_tmp512, d_t_tmp512_b, d_t_tmp512_c, tc * S::kSharedInter, stream_, err)) return fail();
-            if (!blas_.gemm_fp8_batch(lw.shared_down, d_t_tmp512_c,
-                                      d_m_shared_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                      tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err))
-                return fail();
-            if (!blas_.gemm_bf16_batch(lw.shared_expert_gate, mx, d_m_shared_gate + off,
-                                       tc, 1u, S::kHiddenSize, d_t_x_bf16, stream_, err))
+            if (!blas_.convert_f32_to_bf16(d_t_tmp512_c, d_t_x_bf16, tc * S::kSharedInter, stream_, err)) return fail();
+            if (!blas_.gemm_bf16_raw(w_sd, d_t_x_bf16, d_m_shared_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                     tc, S::kHiddenSize, S::kSharedInter, stream_, err))
                 return fail();
         }
 
@@ -2892,13 +3020,63 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (cur.nu > 0) res_waves.push_back(cur);
         }
 
-        // Pack missed expert waves (up to kStageHalf=32 experts and <= kMaxWavePairs per ping-pong wave!)
-        {
+        // Pack prefetched miss waves (already streamed into d_stage[0..n_stage_bufs-1] during dense compute!)
+        for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
+            if (pref_n[b_idx] == 0u) continue;
+            const size_t first_wave_idx = miss_waves.size();
             MoeWave cur{};
             cur.u0 = u_cur;
             cur.p0 = p_cur;
-            cur.stage_buf = 0;
+            cur.stage_buf = b_idx;
+            cur.prefetched = true;
+            cur.h2d_enqueued = true;
+            for (uint32_t pi = 0u; pi < pref_n[b_idx]; ++pi) {
+                const uint32_t gid = pref_gids[b_idx][pi];
+                const uint32_t e = gid - l * S::kNumExperts;
+                const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
+                if (cnt == 0u) continue;
+                expert_lrfu_[gid] += static_cast<float>(cnt);
+                expert_session_hits_[gid] += static_cast<double>(cnt);
+                stats_.expert_cache_misses += cnt;
+
+                if (cur.nu > 0u && cur.np + cnt > kMaxWavePairs) {
+                    cur.last_for_buf = false;
+                    miss_waves.push_back(cur);
+                    cur = MoeWave{};
+                    cur.u0 = u_cur;
+                    cur.p0 = p_cur;
+                    cur.stage_buf = b_idx;
+                    cur.prefetched = true;
+                    cur.first_for_buf = false;
+                    cur.h2d_enqueued = true;
+                }
+                h_all_slots[u_cur] = d_stage[b_idx] + static_cast<uint64_t>(pi) * S::kExpertSlotBytes;
+                h_all_uoff[u_cur] = cur.np;
+                h_all_ucnt[u_cur] = cnt;
+                std::memcpy(h_all_ptok + p_cur, exp_toks[e].data(), cnt * sizeof(uint32_t));
+                std::memcpy(h_all_pw + p_cur, exp_ws[e].data(), cnt * sizeof(float));
+                ++u_cur;
+                p_cur += cnt;
+                ++cur.nu;
+                cur.np += cnt;
+            }
+            if (cur.nu > 0u) {
+                cur.last_for_buf = true;
+                miss_waves.push_back(cur);
+            } else if (miss_waves.size() > first_wave_idx) {
+                miss_waves.back().last_for_buf = true;
+            }
+        }
+
+        // Pack remaining non-prefetched missed expert waves alternating stage_buf 0, 1, 0, 1...
+        {
+            uint32_t rem_wave_seq = 0u;
+            MoeWave cur{};
+            cur.u0 = u_cur;
+            cur.p0 = p_cur;
+            cur.stage_buf = 0u;
             for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                if (pref_buf_of_e[e] >= 0) continue;
                 const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
                 if (cnt == 0) continue;
                 const uint32_t gid = l * S::kNumExperts + e;
@@ -2910,11 +3088,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
                 if (cur.nu > 0 && (cur.nu >= kStageHalf || cur.np + cnt > kMaxWavePairs)) {
                     miss_waves.push_back(cur);
-                    const uint32_t next_buf = static_cast<uint32_t>(miss_waves.size()) & 1u;
+                    ++rem_wave_seq;
                     cur = MoeWave{};
                     cur.u0 = u_cur;
                     cur.p0 = p_cur;
-                    cur.stage_buf = next_buf;
+                    cur.stage_buf = rem_wave_seq % n_stage_bufs;
                 }
                 h_all_slots[u_cur] = d_stage[cur.stage_buf] + static_cast<uint64_t>(cur.nu) * S::kExpertSlotBytes;
                 h_all_uoff[u_cur] = cur.np;
@@ -2930,37 +3108,24 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (cur.nu > 0) miss_waves.push_back(cur);
         }
 
-        // Helper: enqueue coalesced contiguous PCIe H2D runs for miss wave `w` onto copy_stream_!
-        auto enqueue_miss_wave_h2d = [&](size_t w_idx) -> bool {
-            const auto& mw = miss_waves[w_idx];
-            uint8_t* dst_base = d_stage[mw.stage_buf];
-            uint32_t i = 0;
-            while (i < mw.nu) {
-                uint32_t run_end = i + 1u;
-                while (run_end < mw.nu && mw.gids[run_end] == mw.gids[run_end - 1u] + 1u) {
-                    ++run_end;
-                }
-                const uint32_t run_len = run_end - i;
-                const uint8_t* src = host_base + static_cast<uint64_t>(mw.gids[i]) * S::kExpertSlotBytes;
-                uint8_t* dst = dst_base + static_cast<uint64_t>(i) * S::kExpertSlotBytes;
-                if (!cuda_copy_h2d_async(dst, src, static_cast<uint64_t>(run_len) * S::kExpertSlotBytes, copy_stream_, err))
-                    return false;
-                i = run_end;
-            }
-            return cuda_event_record(ev_h2d[mw.stage_buf], copy_stream_, err);
-        };
-
-        // 4. Upload ALL metadata for this layer in ONE H2D copy on stream_, AND immediately kick off Miss Wave 0 on copy_stream_!
+        // 4. Upload ALL metadata for this layer in ONE H2D copy on stream_, AND kick off any free stage_bufs on copy_stream_!
         if (!cuda_copy_h2d_async(d_m_g_meta, h_meta, meta_total_bytes, stream_, err)) return fail();
-        if (!miss_waves.empty()) {
-            // Note: copy_stream_ must wait until previous layer's compute on stage_buf 0 finished (if l > 0)
-            if (!enqueue_miss_wave_h2d(0)) return fail();
+        // If a stage_buf was NOT prefetched at layer start, kick off its first non-prefetched wave immediately!
+        for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
+            if (pref_n[b_idx] > 0u) continue;
+            for (auto& mw : miss_waves) {
+                if (!mw.h2d_enqueued && mw.stage_buf == b_idx) {
+                    if (!enqueue_gids_h2d(mw.gids.data(), mw.nu, b_idx)) return fail();
+                    mw.h2d_enqueued = true;
+                    break;
+                }
+            }
         }
 
         bool out_zeroed = false;
         bool x_f16_ready = false;
 
-        // 5. Run ALL resident hit waves on stream_ (overlapped with Miss Wave 0 PCIe DMA!)
+        // 5. Run ALL resident hit waves on stream_ (overlapped with PCIe DMA!)
         for (const auto& rw : res_waves) {
             if (!ops::nvfp4_experts_batch_grouped(d_all_slots + rw.u0, d_all_uoff + rw.u0, d_all_ucnt + rw.u0, rw.nu,
                                                   d_all_ptok + rw.p0, d_all_pw + rw.p0,
@@ -2979,16 +3144,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             x_f16_ready = true;
         }
 
-        // 6. Double-buffered ping-pong miss waves: H2D wave w+1 on copy_stream_ overlaps GPU MoE wave w on stream_!
+        // 6. Multi-buffered ping-pong miss waves: as soon as stage_buf finishes compute, immediately stream next wave for that buf!
+        bool buf_comp_recorded[kMaxStageBufs]{};
         for (size_t wi = 0; wi < miss_waves.size(); ++wi) {
-            const auto& mw = miss_waves[wi];
-            if (!cuda_stream_wait_event(stream_, ev_h2d[mw.stage_buf], err)) return fail();
-            if (wi + 1u < miss_waves.size()) {
-                const uint32_t next_buf = miss_waves[wi + 1u].stage_buf;
-                if (wi + 1u >= 2u) {
-                    if (!cuda_stream_wait_event(copy_stream_, ev_comp[next_buf], err)) return fail();
-                }
-                if (!enqueue_miss_wave_h2d(wi + 1u)) return fail();
+            auto& mw = miss_waves[wi];
+            if (mw.first_for_buf) {
+                if (!cuda_stream_wait_event(stream_, ev_h2d[mw.stage_buf], err)) return fail();
             }
             if (!ops::nvfp4_experts_batch_grouped(d_all_slots + mw.u0, d_all_uoff + mw.u0, d_all_ucnt + mw.u0, mw.nu,
                                                   d_all_ptok + mw.p0, d_all_pw + mw.p0,
@@ -3003,15 +3164,26 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                   /*x_f16_ready=*/x_f16_ready)) {
                 return fail();
             }
-            if (!cuda_event_record(ev_comp[mw.stage_buf], stream_, err)) return fail();
+            if (mw.last_for_buf) {
+                if (!cuda_event_record(ev_comp[mw.stage_buf], stream_, err)) return fail();
+                buf_comp_recorded[mw.stage_buf] = true;
+                // Immediately enqueue the next unqueued wave targeting this freed stage_buf!
+                for (size_t nj = wi + 1u; nj < miss_waves.size(); ++nj) {
+                    if (!miss_waves[nj].h2d_enqueued && miss_waves[nj].stage_buf == mw.stage_buf) {
+                        if (!cuda_stream_wait_event(copy_stream_, ev_comp[mw.stage_buf], err)) return fail();
+                        if (!enqueue_gids_h2d(miss_waves[nj].gids.data(), miss_waves[nj].nu, mw.stage_buf)) return fail();
+                        miss_waves[nj].h2d_enqueued = true;
+                        break;
+                    }
+                }
+            }
             out_zeroed = true;
             x_f16_ready = true;
         }
-        // Make copy_stream_ wait for this layer's last compute on stage_buf 0 & 1 before next layer reuses them!
-        if (!miss_waves.empty()) {
-            if (!cuda_stream_wait_event(copy_stream_, ev_comp[0], err)) return fail();
-            if (miss_waves.size() >= 2u) {
-                if (!cuda_stream_wait_event(copy_stream_, ev_comp[1], err)) return fail();
+        // Make copy_stream_ wait for this layer's last compute on every used stage_buf before next layer prefetches!
+        for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
+            if (buf_comp_recorded[b_idx]) {
+                if (!cuda_stream_wait_event(copy_stream_, ev_comp[b_idx], err)) return fail();
             }
         }
 
@@ -3063,8 +3235,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     pf_add(tr0, pf_rest_ms);
     if (profile_) {
         std::fprintf(stderr,
-                     "[prefill-gpu B=%u borrow=%u] ple=%.1fms hc=%.1fms gdn=%.1fms qsa=%.1fms moe=%.1fms restore=%.1fms\n",
-                     batch, n_borrow, pf_ple_ms, pf_hc_ms, pf_gdn_ms, pf_qsa_ms, pf_moe_ms, pf_rest_ms);
+                     "[prefill-gpu B=%u borrow=%u streamed=%.2fGB] ple=%.1fms hc=%.1fms gdn=%.1fms qsa=%.1fms moe=%.1fms restore=%.1fms\n",
+                     batch, n_borrow, static_cast<double>(total_streamed_bytes) / 1e9,
+                     pf_ple_ms, pf_hc_ms, pf_gdn_ms, pf_qsa_ms, pf_moe_ms, pf_rest_ms);
     }
 
     pos_ += static_cast<int32_t>(batch);
@@ -3084,8 +3257,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool c
         if (const char* env_v = std::getenv("EXTENSA_DRAFT_VOCAB")) {
             const int v = std::atoi(env_v);
             if (v >= 0 && v <= 248320) drafter_->set_draft_vocab_limit(static_cast<uint32_t>(v));
-        } else if (high_toks >= 8u) {
-            drafter_->set_draft_vocab_limit(0u);  // full 248K for non-ASCII / multilingual
+        } else if (high_toks >= 48u && high_toks * 10u >= count) {
+            drafter_->set_draft_vocab_limit(0u);  // full 248K for genuinely non-ASCII / multilingual prompts
         } else if (pos_ == 0) {
             drafter_->set_draft_vocab_limit(81920u);
         }

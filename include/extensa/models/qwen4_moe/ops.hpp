@@ -81,7 +81,8 @@ bool ple_gate_broadcast(const float* key_dev,
                         uint32_t hidden,
                         uint32_t hc,
                         void* stream,
-                        std::string& err);
+                        std::string& err,
+                        uint32_t batch = 1);
 
 // PLE dilated conv1d (kernel=4, dilation=3, 9-row history) + SiLU + in-place R residual + history shift.
 // hist_dev layout: [hc_dim, 9] (channel-major, 9 oldest-to-newest normalized history slots).
@@ -93,6 +94,17 @@ bool ple_dilated_conv_residual(float* hist_dev,
                                uint32_t hc_dim,
                                void* stream,
                                std::string& err);
+
+// Batched PLE dilated conv1d + residual across `batch` tokens in ONE launch (9-slot history held in registers!).
+bool ple_dilated_conv_residual_window(float* hist_dev,
+                                      const float* norm_dev,
+                                      const float* conv_w_dev,
+                                      const float* gated_dev,
+                                      float* R_dev,
+                                      uint32_t hc_dim,
+                                      uint32_t batch,
+                                      void* stream,
+                                      std::string& err);
 
 // GDN 4-tap causal conv1d + SiLU + 3-step history update.
 // hist_dev layout: [channels, 3] (channel-major, oldest to newest).
