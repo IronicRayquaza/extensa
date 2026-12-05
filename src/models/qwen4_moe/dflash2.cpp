@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -82,7 +83,8 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
                                        uint32_t n_pos,
                                        uint32_t top_k,
                                        uint32_t rank,
-                                       int32_t* out_tokens) {
+                                       int32_t* out_tokens,
+                                       float* out_probs) {
     std::vector<float> ph(rank);
     int32_t prev = anchor_tok;
     for (uint32_t p = 0; p < n_pos; ++p) {
@@ -93,6 +95,7 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
         }
 
         float best_score = -FLT_MAX;
+        float best_lp = -10.0f;
         int32_t best_id = cand_ids[static_cast<size_t>(p) * top_k];
         for (uint32_t c = 0; c < top_k; ++c) {
             const int32_t cid = cand_ids[static_cast<size_t>(p) * top_k + c];
@@ -101,13 +104,16 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
             for (uint32_t r = 0; r < rank; ++r) {
                 dot += ph[r] * bf16_to_f32_host(succ_row[r]);
             }
-            const float score = cand_lp[static_cast<size_t>(p) * top_k + c] + dot;
+            const float lp = cand_lp[static_cast<size_t>(p) * top_k + c];
+            const float score = lp + dot;
             if (score > best_score) {
                 best_score = score;
+                best_lp = lp;
                 best_id = cid;
             }
         }
         out_tokens[p] = best_id;
+        if (out_probs) out_probs[p] = std::exp(std::min(0.0f, best_lp));
         prev = best_id;
     }
 }
@@ -115,6 +121,16 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
 void DFlash2Drafter::release() {
+    if (draft_graph_exec_) {
+        cuda_graph_exec_destroy(draft_graph_exec_);
+        draft_graph_exec_ = nullptr;
+    }
+    graph_lm_head_key_ = nullptr;
+    graph_vocab_limit_key_ = 0;
+    graph_logits_key_ = nullptr;
+    graph_stream_key_ = nullptr;
+    mask_init_emb_key_ = nullptr;
+    d_sp_logits_ = nullptr;
     if (h_pinned_) {
         cuda_free_pinned_small(h_pinned_);
         h_pinned_ = nullptr;
@@ -123,6 +139,8 @@ void DFlash2Drafter::release() {
     h_cand_ids_ = nullptr;
     h_cand_lp_ = nullptr;
     h_sel_h_ = nullptr;
+    h_pos_ = nullptr;
+    d_pos_ = nullptr;
     runtime_vram_.release();
     weights_vram_.release();
     host_pred_cb_.clear();
@@ -165,12 +183,13 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     if (!load_host_cb("candidate_selector.predecessor_codebook", host_pred_cb_)) return false;
     if (!load_host_cb("candidate_selector.successor_codebook", host_succ_cb_)) return false;
 
-    // 2. Allocate compact FP8 weight VRAM arena (~262 MiB) + small temporary BF16 staging (~42 MiB).
+    // 2. Allocate compact NVFP4 (4/6) + FP8 weight VRAM arena (~165 MiB, saves ~96 MiB = +56 target expert slots!)
     const uint64_t fc_bytes = static_cast<uint64_t>(H) * (H * NT);
-    const uint64_t per_layer_fp8 = static_cast<uint64_t>(AQ) * H + 2ull * KV * H + static_cast<uint64_t>(H) * AQ +
-                                   3ull * FF * H + 2ull * conv_out * H;
+    const uint64_t per_layer_nvfp4_params = static_cast<uint64_t>(AQ) * H + static_cast<uint64_t>(H) * AQ + 3ull * FF * H;
+    const uint64_t per_layer_nvfp4_bytes = (per_layer_nvfp4_params >> 1) + (per_layer_nvfp4_params >> 4);
+    const uint64_t per_layer_fp8 = 2ull * KV * H + 2ull * conv_out * H;
     const uint64_t weights_cap = fc_bytes + static_cast<uint64_t>(cfg_.selector_rank) * H +
-                                 cfg_.num_hidden_layers * per_layer_fp8 + (12ull << 20);
+                                 cfg_.num_hidden_layers * (per_layer_nvfp4_bytes + per_layer_fp8) + (12ull << 20);
     if (!weights_vram_.init(weights_cap, err)) return false;
 
     {
@@ -195,6 +214,26 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
             out.data = static_cast<uint8_t*>(weights_vram_.alloc(out.data_bytes(), 256));
             out.row_scales = static_cast<float*>(weights_vram_.alloc(out.scale_bytes(), 256));
             return ops::quantize_bf16_to_fp8_rowwise(tmp, out.data, out.row_scales, rows, cols, err);
+        };
+
+        auto load_nvfp4 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Nvfp4Matrix& out) -> bool {
+            const TensorInfo* t = ar.find(name);
+            if (!t || t->dtype != DType::BF16 || t->shape.size() != 2 ||
+                static_cast<uint32_t>(t->shape[0]) != rows || static_cast<uint32_t>(t->shape[1]) != cols) {
+                err = "dflash2: missing/mismatch NVFP4 tensor " + name;
+                return false;
+            }
+            const uint8_t* ptr = ar.tensor_ptr(*t, err);
+            if (!ptr) return false;
+            staging.reset();
+            void* tmp = staging.alloc(t->nbytes, 256);
+            if (!cuda_copy_h2d(tmp, ptr, t->nbytes, err)) return false;
+            out.rows = rows;
+            out.cols = cols;
+            out.data = static_cast<uint8_t*>(weights_vram_.alloc(out.data_bytes(), 256));
+            out.group_scales = static_cast<uint8_t*>(weights_vram_.alloc(out.group_scale_bytes(), 256));
+            out.row_scales = static_cast<float*>(weights_vram_.alloc(out.row_scale_bytes(), 256));
+            return ops::quantize_bf16_to_nvfp4_46(tmp, out.data, out.group_scales, out.row_scales, rows, cols, err);
         };
 
         auto load_f32 = [&](const std::string& name, uint64_t expected_elems, float*& out_dev) -> bool {
@@ -226,13 +265,13 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
         for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             auto& L = layers_[l];
-            if (!load_fp8(p + "self_attn.q_proj.weight", AQ, H, L.q)) return false;
+            if (!load_nvfp4(p + "self_attn.q_proj.weight", AQ, H, L.q)) return false;
             if (!load_fp8(p + "self_attn.k_proj.weight", KV, H, L.k)) return false;
             if (!load_fp8(p + "self_attn.v_proj.weight", KV, H, L.v)) return false;
-            if (!load_fp8(p + "self_attn.o_proj.weight", H, AQ, L.o)) return false;
-            if (!load_fp8(p + "mlp.gate_proj.weight", FF, H, L.gate)) return false;
-            if (!load_fp8(p + "mlp.up_proj.weight", FF, H, L.up)) return false;
-            if (!load_fp8(p + "mlp.down_proj.weight", H, FF, L.down)) return false;
+            if (!load_nvfp4(p + "self_attn.o_proj.weight", H, AQ, L.o)) return false;
+            if (!load_nvfp4(p + "mlp.gate_proj.weight", FF, H, L.gate)) return false;
+            if (!load_nvfp4(p + "mlp.up_proj.weight", FF, H, L.up)) return false;
+            if (!load_nvfp4(p + "mlp.down_proj.weight", H, FF, L.down)) return false;
             if (!load_fp8(p + "attention_conv.kernel_projection.weight", conv_out, H, L.conv_a)) return false;
             if (!load_fp8(p + "mlp_conv.kernel_projection.weight", conv_out, H, L.conv_f)) return false;
             if (!load_f32(p + "input_layernorm.weight", H, L.input_ln)) return false;
@@ -288,6 +327,8 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_cand_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(B) * cfg_.selector_top_k * sizeof(int32_t), 256));
     d_cand_lp_ = alloc_f32(static_cast<uint64_t>(B) * cfg_.selector_top_k);
     d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, cfg_.selector_top_k));
+    d_sp_logits_ = alloc_f32(static_cast<uint64_t>(B) * 64u);
+    d_pos_ = static_cast<int32_t*>(runtime_vram_.alloc(256, 256));
 
     if (!cuda_alloc_pinned_small(h_pinned_, 128ull << 10, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_);
@@ -295,6 +336,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     h_cand_ids_ = reinterpret_cast<int32_t*>(hb + 65536);    // up to 4 KB
     h_cand_lp_ = reinterpret_cast<float*>(hb + 69632);       // up to 4 KB
     h_sel_h_ = reinterpret_cast<float*>(hb + 73728);         // 8 KB (8 * 256 * 4)
+    h_pos_ = reinterpret_cast<int32_t*>(hb + 81920);         // 4 bytes (CUDA graph dynamic pos!)
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
 
@@ -349,7 +391,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                            float* d_logits_buf,
                            void* stream,
                            int32_t* out_draft,
-                           std::string& err) {
+                           std::string& err,
+                           float* out_probs) {
     if (!loaded_) {
         err = "dflash2: drafter not loaded";
         return false;
@@ -360,87 +403,155 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const uint32_t groups = H / cfg_.conv_group_size;
     const uint32_t conv_out = 4u * groups;
 
-    // 1. Gather BF16 embeddings for [anchor_tok, MASK, MASK, ..., MASK] on host & upload (32 KB)
+    // 1. Initialize persistent MASK rows 1..B-1 ONCE per model load, then upload ONLY anchor_tok (4 KB) + pos (4 B)!
     const uint16_t* emb_table = target_w.host_embed_tokens.data();
     std::memcpy(h_emb_, emb_table + static_cast<size_t>(anchor_tok) * H, H * sizeof(uint16_t));
-    const uint16_t* mask_row = emb_table + static_cast<size_t>(cfg_.mask_token_id) * H;
-    for (uint32_t t = 1; t < B; ++t) {
-        std::memcpy(h_emb_ + static_cast<size_t>(t) * H, mask_row, H * sizeof(uint16_t));
-    }
-    if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(B) * H * sizeof(uint16_t), stream, err))
-        return false;
-    if (!dflash2_kernels::bf16_to_f32(d_emb_bf16_, d_x_, B * H, stream, err)) return false;
-
-    // 2. Run 5 DFlash2 layers (batched B=8 weight-reuse FP8 GEMV — reads each weight ONCE for all 8 tokens!)
-    for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
-        const auto& L = layers_[l];
-
-        // Attention sublayer wrapped by pre/post 2-tap grouped dynamic conv
-        if (!dflash2_kernels::rmsnorm_rows(d_x_, L.input_ln, d_xn_, B, H, cfg_.rms_norm_eps, stream, err)) return false;
-        if (!ops::gemv_fp8_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
-        if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err))
+    if (mask_init_emb_key_ != static_cast<const void*>(emb_table)) {
+        const uint16_t* mask_row = emb_table + static_cast<size_t>(cfg_.mask_token_id) * H;
+        for (uint32_t t = 1; t < B; ++t) {
+            std::memcpy(h_emb_ + static_cast<size_t>(t) * H, mask_row, H * sizeof(uint16_t));
+        }
+        if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(B) * H * sizeof(uint16_t), stream, err))
             return false;
+        mask_init_emb_key_ = static_cast<const void*>(emb_table);
+    } else {
+        if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(H) * sizeof(uint16_t), stream, err))
+            return false;
+    }
+    *h_pos_ = pos;
+    if (!cuda_copy_h2d_async(d_pos_, h_pos_, sizeof(int32_t), stream, err)) return false;
 
-        if (!ops::gemv_fp8_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
-        if (!ops::gemv_fp8_batch(L.k, d_bh_, d_kb_, B, stream, err)) return false;
-        if (!ops::gemv_fp8_batch(L.v, d_bh_, d_vb_, B, stream, err)) return false;
-        if (!dflash2_kernels::qk_rope_ring_write(d_q_, d_kb_, d_vb_, L.q_norm, L.k_norm, d_qo_,
-                                                 d_ring_k_[l], d_ring_v_[l], B, pos, ring_cap_,
-                                                 cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
-                                                 cfg_.rms_norm_eps, cfg_.rope_theta, stream, err)) {
+    const bool use_pruned = (draft_vocab_limit_ > 0u && draft_vocab_limit_ < target_w.lm_head.rows &&
+                             target_w.lm_head.rows >= 248108u);
+    const uint32_t eff_vocab = use_pruned ? draft_vocab_limit_ : target_w.lm_head.rows;
+
+    const bool graph_valid = (draft_graph_exec_ != nullptr &&
+                              graph_lm_head_key_ == static_cast<const void*>(target_w.lm_head.data) &&
+                              graph_vocab_limit_key_ == eff_vocab &&
+                              graph_logits_key_ == static_cast<const void*>(d_logits_buf) &&
+                              graph_stream_key_ == stream);
+
+    if (!graph_valid) {
+        if (draft_graph_exec_) {
+            cuda_graph_exec_destroy(draft_graph_exec_);
+            draft_graph_exec_ = nullptr;
+        }
+        // Ensure prior H2D finishes cleanly before stream capture
+        if (!cuda_stream_sync(stream, err)) return false;
+        if (!cuda_stream_begin_capture(stream, err)) return false;
+
+        auto record_body = [&]() -> bool {
+            if (!dflash2_kernels::bf16_to_f32(d_emb_bf16_, d_x_, B * H, stream, err)) return false;
+
+            // 2. Run 5 DFlash2 layers (NVFP4 4/6 big linears + FP8 tiny linears)
+            for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+                const auto& L = layers_[l];
+
+                if (!dflash2_kernels::rmsnorm_rows(d_x_, L.input_ln, d_xn_, B, H, cfg_.rms_norm_eps, stream, err)) return false;
+                if (!ops::gemv_fp8_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
+                if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err))
+                    return false;
+
+                if (!ops::gemv_nvfp4_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
+                if (!ops::gemv_fp8_batch(L.k, d_bh_, d_kb_, B, stream, err)) return false;
+                if (!ops::gemv_fp8_batch(L.v, d_bh_, d_vb_, B, stream, err)) return false;
+                if (!dflash2_kernels::qk_rope_ring_write(d_q_, d_kb_, d_vb_, L.q_norm, L.k_norm, d_qo_,
+                                                         d_ring_k_[l], d_ring_v_[l], B, 0, ring_cap_,
+                                                         cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                                                         cfg_.rms_norm_eps, cfg_.rope_theta, stream, err, d_pos_)) {
+                    return false;
+                }
+                if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
+                                                         B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
+                                                         cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                                                         stream, err, d_pos_)) {
+                    return false;
+                }
+                if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
+                if (!dflash2_kernels::dyn_conv2(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_a + 2u * H,
+                                                d_bh_, B, H, cfg_.conv_group_size, stream, err)) {
+                    return false;
+                }
+                if (!dflash2_kernels::add_inplace(d_x_, d_bh_, B * H, stream, err)) return false;
+
+                if (!dflash2_kernels::rmsnorm_rows(d_x_, L.post_ln, d_xn_, B, H, cfg_.rms_norm_eps, stream, err)) return false;
+                if (!ops::gemv_fp8_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
+                if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
+                    return false;
+                if (!ops::gemv_nvfp4_batch(L.gate, d_bh_, d_gate_, B, stream, err)) return false;
+                if (!ops::gemv_nvfp4_batch(L.up, d_bh_, d_up_, B, stream, err)) return false;
+                if (!kernels::swiglu(d_gate_, d_up_, d_mlp_h_, B * cfg_.intermediate_size, stream, err)) return false;
+                if (!ops::gemv_nvfp4_batch(L.down, d_mlp_h_, d_tmp_, B, stream, err)) return false;
+                if (!dflash2_kernels::dyn_conv2(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_f + 2u * H,
+                                                d_bh_, B, H, cfg_.conv_group_size, stream, err)) {
+                    return false;
+                }
+                if (!dflash2_kernels::add_inplace(d_x_, d_bh_, B * H, stream, err)) return false;
+            }
+
+            // 3. Score rows 1..7 through pruned [0..65536) + special [248044..248108) FP8 lm_head (~0.50 ms, 0 extra VRAM!)
+            if (!dflash2_kernels::rmsnorm_rows(d_x_ + H, norm_, d_xn_, D1, H, cfg_.rms_norm_eps, stream, err)) return false;
+            if (use_pruned) {
+                ops::Fp8Matrix lm_lo = target_w.lm_head;
+                lm_lo.rows = eff_vocab;
+                ops::Fp8Matrix lm_sp = target_w.lm_head;
+                constexpr uint32_t kSpBase = 248044u;
+                constexpr uint32_t kSpCount = 64u;
+                lm_sp.data = target_w.lm_head.data + static_cast<size_t>(kSpBase) * target_w.lm_head.cols;
+                lm_sp.row_scales = target_w.lm_head.row_scales + kSpBase;
+                lm_sp.rows = kSpCount;
+                if (!ops::gemv_fp8_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                if (!ops::gemv_fp8_batch(lm_sp, d_xn_, d_sp_logits_, D1, stream, err)) return false;
+                if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, eff_vocab, cfg_.selector_top_k,
+                                                    d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
+                                                    d_sp_logits_, kSpBase, kSpCount)) {
+                    return false;
+                }
+            } else {
+                if (!ops::gemv_fp8_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, cfg_.selector_top_k,
+                                                    d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err)) {
+                    return false;
+                }
+            }
+            if (!ops::gemv_fp8_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+
+            // 4. Async D2H of top-16 candidates + sel_h (~8 KB total!)
+            const uint64_t cand_n = static_cast<uint64_t>(D1) * cfg_.selector_top_k;
+            if (!cuda_copy_d2h_async(h_cand_ids_, d_cand_ids_, cand_n * sizeof(int32_t), stream, err)) return false;
+            if (!cuda_copy_d2h_async(h_cand_lp_, d_cand_lp_, cand_n * sizeof(float), stream, err)) return false;
+            if (!cuda_copy_d2h_async(h_sel_h_, d_sel_h_out_, static_cast<uint64_t>(D1) * cfg_.selector_rank * sizeof(float),
+                                     stream, err)) {
+                return false;
+            }
+            return true;
+        };
+
+        const bool ok = record_body();
+        void* exec = nullptr;
+        std::string end_err;
+        const bool end_ok = cuda_stream_end_capture_instantiate(stream, exec, end_err);
+        if (!ok) {
+            if (exec) cuda_graph_exec_destroy(exec);
             return false;
         }
-        if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
-                                                 B, pos, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
-                                                 cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
-                                                 stream, err)) {
+        if (!end_ok) {
+            err = end_err;
             return false;
         }
-        if (!ops::gemv_fp8_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
-        if (!dflash2_kernels::dyn_conv2(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_a + 2u * H,
-                                        d_bh_, B, H, cfg_.conv_group_size, stream, err)) {
-            return false;
-        }
-        if (!dflash2_kernels::add_inplace(d_x_, d_bh_, B * H, stream, err)) return false;
-
-        // MLP sublayer wrapped by pre/post 2-tap grouped dynamic conv
-        if (!dflash2_kernels::rmsnorm_rows(d_x_, L.post_ln, d_xn_, B, H, cfg_.rms_norm_eps, stream, err)) return false;
-        if (!ops::gemv_fp8_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
-        if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
-            return false;
-        if (!ops::gemv_fp8_batch(L.gate, d_bh_, d_gate_, B, stream, err)) return false;
-        if (!ops::gemv_fp8_batch(L.up, d_bh_, d_up_, B, stream, err)) return false;
-        if (!kernels::swiglu(d_gate_, d_up_, d_mlp_h_, B * cfg_.intermediate_size, stream, err)) return false;
-        if (!ops::gemv_fp8_batch(L.down, d_mlp_h_, d_tmp_, B, stream, err)) return false;
-        if (!dflash2_kernels::dyn_conv2(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_f + 2u * H,
-                                        d_bh_, B, H, cfg_.conv_group_size, stream, err)) {
-            return false;
-        }
-        if (!dflash2_kernels::add_inplace(d_x_, d_bh_, B * H, stream, err)) return false;
+        draft_graph_exec_ = exec;
+        graph_lm_head_key_ = static_cast<const void*>(target_w.lm_head.data);
+        graph_vocab_limit_key_ = eff_vocab;
+        graph_logits_key_ = static_cast<const void*>(d_logits_buf);
+        graph_stream_key_ = stream;
     }
 
-    // 3. Score rows 1..7 through shared target lm_head (reads 485 MiB lm_head ONCE for all 7 rows!)
-    if (!dflash2_kernels::rmsnorm_rows(d_x_ + H, norm_, d_xn_, D1, H, cfg_.rms_norm_eps, stream, err)) return false;
-    if (!ops::gemv_fp8_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
-    if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, cfg_.selector_top_k,
-                                        d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err)) {
-        return false;
-    }
-    if (!ops::gemv_fp8_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
-
-    // 4. Async D2H of top-16 candidates + sel_h (~8 KB total!) and CPU bilinear path selection (~20 us!)
-    const uint64_t cand_n = static_cast<uint64_t>(D1) * cfg_.selector_top_k;
-    if (!cuda_copy_d2h_async(h_cand_ids_, d_cand_ids_, cand_n * sizeof(int32_t), stream, err)) return false;
-    if (!cuda_copy_d2h_async(h_cand_lp_, d_cand_lp_, cand_n * sizeof(float), stream, err)) return false;
-    if (!cuda_copy_d2h_async(h_sel_h_, d_sel_h_out_, static_cast<uint64_t>(D1) * cfg_.selector_rank * sizeof(float),
-                             stream, err)) {
-        return false;
-    }
+    if (!cuda_graph_launch(draft_graph_exec_, stream, err)) return false;
     if (!cuda_stream_sync(stream, err)) return false;
 
     dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
                                       host_pred_cb_.data(), host_succ_cb_.data(),
-                                      anchor_tok, D1, cfg_.selector_top_k, cfg_.selector_rank, out_draft);
+                                      anchor_tok, D1, cfg_.selector_top_k, cfg_.selector_rank, out_draft, out_probs);
     return true;
 }
 

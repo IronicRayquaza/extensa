@@ -47,6 +47,21 @@ bool gr_post_residual(float* R_dev,
                       std::string& err,
                       uint32_t batch = 1);
 
+// Fused residual write + next per-stream RMSNorm (eliminates 79 launches & redundant R reads!):
+//   R[b, c, d] += block_out[b, d] * (2 * sigmoid(inject[b, c] / hc))
+//   xn[b, c, d] = RMSNorm(R[b, c], eps) * next_gamma[c, d]
+bool gr_post_residual_rmsnorm(float* R_dev,
+                              const float* block_out_dev,
+                              const float* inject_dev,
+                              const float* next_gamma_dev,
+                              float* xn_out_dev,
+                              uint32_t hidden,
+                              uint32_t hc,
+                              float eps,
+                              void* stream,
+                              std::string& err,
+                              uint32_t batch = 1);
+
 // Dequantize 2048 FP8-E4M3 bytes * weight_scale -> FP32 [2048].
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev,
                      float weight_scale,
@@ -89,6 +104,21 @@ bool gdn_conv_silu(float* hist_dev,
                    void* stream,
                    std::string& err);
 
+// Batched GDN 4-tap causal conv1d + SiLU + 3-step history update across `batch` tokens in ONE launch.
+// If snap_base_dev != nullptr, also writes post-step-t history directly into
+//   snap_base_dev + t * snap_stride_bytes + conv_small_off_bytes for t = 0..batch-2 (zero D2D copies!).
+bool gdn_conv_silu_window(float* hist_dev,
+                          const float* qkv_in_dev,
+                          const float* conv_w_dev,
+                          float* qkv_out_dev,
+                          uint32_t batch,
+                          uint32_t channels,
+                          uint8_t* snap_base_dev,
+                          uint64_t snap_stride_bytes,
+                          uint64_t conv_small_off_bytes,
+                          void* stream,
+                          std::string& err);
+
 // GDN preprocess: L2-norm Q [h_k, d] and K [h_k, d], beta = sigmoid(beta), gate = softplus(alpha + dt_bias) * a_negexp.
 bool gdn_preprocess(float* q_dev,
                     float* k_dev,
@@ -105,6 +135,24 @@ bool gdn_preprocess(float* q_dev,
                     void* stream,
                     std::string& err);
 
+// Batched GDN preprocess across `batch` tokens in ONE launch.
+bool gdn_preprocess_window(float* qkv_dev,
+                           const float* alpha_dev,
+                           const float* beta_in_dev,
+                           const float* dt_bias_dev,
+                           const float* a_negexp_dev,
+                           float* gate_out_dev,
+                           float* beta_out_dev,
+                           uint32_t batch,
+                           uint32_t qkv_stride,
+                           uint32_t key_dim,
+                           uint32_t h_k,
+                           uint32_t h_v,
+                           uint32_t head_dim,
+                           float eps,
+                           void* stream,
+                           std::string& err);
+
 // GDN recurrent state update (FP32 state [h_v, S, S] where S=128).
 // Uses raw safetensors head pairing: qh = head / (h_v / h_k).
 bool gdn_recurrent_step(float* state_dev,
@@ -119,21 +167,27 @@ bool gdn_recurrent_step(float* state_dev,
                         void* stream,
                         std::string& err);
 
-// Batched GDN recurrent window: keeps FP32 state [h_v, 128, 128] in registers across all `batch` tokens!
+// Batched coalesced GDN recurrent window: 1 block/head (128x4 threads), keeps FP32 state [h_v, 128, 128]
+// in registers with 100% coalesced 128B GDDR7 loads/stores across all `batch` tokens!
 // qkv_dev: [batch, qkv_stride] (Q at +0, K at +key_dim, V at +2*key_dim), gate/beta: [batch, h_v].
-// If attn_out_dev == nullptr (rollback replay mode), skips writing attention outputs!
+// If out_dev == nullptr (rollback replay mode), skips writing attention outputs.
+// If z_dev != nullptr && gamma_dev != nullptr, fuses RMSNorm(o) * gamma * sigmoid(z) directly into out_dev
+// (supports in-place z_dev == out_dev!).
 bool gdn_recurrent_window(float* state_dev,
                           const float* qkv_dev,
                           const float* gate_dev,
                           const float* beta_dev,
-                          float* attn_out_dev,
+                          float* out_dev,
                           uint32_t batch,
                           uint32_t qkv_stride,
                           uint32_t key_dim,
                           uint32_t h_k,
                           uint32_t h_v,
                           void* stream,
-                          std::string& err);
+                          std::string& err,
+                          const float* z_dev = nullptr,
+                          const float* gamma_dev = nullptr,
+                          float eps = 1e-6f);
 
 // GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z), batched across `batch` tokens.
 bool gdn_out_norm_gate(const float* attn_dev,
@@ -223,6 +277,64 @@ bool qsa_gqa_decode_i8_gated(const float* q_dev,
                              void* stream,
                              std::string& err);
 
+// Batched QSA prep across `batch` tokens in ONE launch: writes q_out[t, h_q, head_dim] and appends K/V at base_pos+t.
+bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
+                                 const float* k_in_dev,
+                                 const float* v_in_dev,
+                                 const float* q_norm_dev,
+                                 const float* k_norm_dev,
+                                 float* q_out_dev,
+                                 int8_t* k_cache_i8_dev,
+                                 uint16_t* k_scales_f16_dev,
+                                 int8_t* v_cache_i8_dev,
+                                 uint16_t* v_scales_f16_dev,
+                                 int32_t base_pos,
+                                 uint32_t batch,
+                                 uint32_t h_q,
+                                 uint32_t h_kv,
+                                 uint32_t head_dim,
+                                 uint32_t n_rot,
+                                 float eps,
+                                 double rope_theta,
+                                 void* stream,
+                                 std::string& err);
+
+// Batched QSA MQA Indexer key append across `batch` tokens in ONE launch (+ inline verify idx_tail snapshot!).
+bool qsa_indexer_append_k_window(const float* idx_qk_dev,
+                                 uint32_t idx_qk_stride,
+                                 uint32_t idx_k_off,
+                                 const float* idx_k_ln_dev,
+                                 float* idx_tail_3x128_dev,
+                                 float* idx_pooled_k_dev,
+                                 int32_t base_pos,
+                                 uint32_t batch,
+                                 uint32_t idx_dim,
+                                 uint32_t n_rot,
+                                 float eps,
+                                 double rope_theta,
+                                 uint8_t* snap_base_dev,
+                                 uint64_t snap_stride_bytes,
+                                 uint64_t idx_tail_small_off_bytes,
+                                 void* stream,
+                                 std::string& err);
+
+// Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens
+// (used when base_pos + batch <= budget; launches dim3(h_q, batch) = 96 blocks, sharing prefix KV in L2!).
+bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
+                                    const int8_t* k_cache_i8_dev,
+                                    const uint16_t* k_scales_f16_dev,
+                                    const int8_t* v_cache_i8_dev,
+                                    const uint16_t* v_scales_f16_dev,
+                                    const float* q_full_dev,
+                                    float* out_dev,
+                                    int32_t base_pos,
+                                    uint32_t batch,
+                                    uint32_t h_q,
+                                    uint32_t h_kv,
+                                    uint32_t head_dim,
+                                    void* stream,
+                                    std::string& err);
+
 // MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,
                      int32_t* ids_dev,
@@ -244,6 +356,18 @@ bool add_gated_shared(float* routed_out_dev,
                       std::string& err,
                       const float* cpu_out_dev = nullptr,
                       bool has_gpu_hits = true);
+
+// Batched combine GPU hits + CPU misses + gated shared expert across `batch <= 32` tokens in ONE launch!
+bool add_gated_shared_batch(float* routed_out_dev,
+                            const float* shared_out_dev,
+                            const float* shared_gate_scalars_dev,
+                            const float* cpu_out_dev,
+                            uint32_t has_gpu_mask,
+                            uint32_t has_cpu_mask,
+                            uint32_t hidden,
+                            uint32_t batch,
+                            void* stream,
+                            std::string& err);
 
 // Fast GPU argmax over vocab logits -> single int32_t token ID on device.
 bool argmax_f32(const float* logits_dev, uint32_t n, int32_t* out_idx_dev, void* stream, std::string& err);

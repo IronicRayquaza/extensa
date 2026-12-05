@@ -645,6 +645,117 @@ void test_phase4_dflash2_kernels() {
     }
 }
 
+void test_phase6_kernels() {
+    using namespace extensa;
+    std::string err;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(32ull << 20, err), err.c_str());
+
+    // 1. Four-over-Six NVFP4 quantization + Blackwell W4A16 gemv_nvfp4_batch
+    {
+        constexpr uint32_t R = 512, C = 512, B = 6;
+        std::vector<float> h_w(R * C), h_x(B * C);
+        std::vector<uint16_t> h_w_bf16(R * C);
+        for (uint32_t i = 0; i < R * C; ++i) {
+            h_w[i] = std::sin(static_cast<float>(i) * 0.0137f) * 1.4f;
+            uint32_t bits;
+            std::memcpy(&bits, &h_w[i], 4);
+            h_w_bf16[i] = static_cast<uint16_t>(bits >> 16);
+        }
+        for (uint32_t i = 0; i < B * C; ++i) h_x[i] = std::cos(static_cast<float>(i) * 0.0191f);
+
+        auto* d_bf16 = static_cast<uint16_t*>(arena.alloc(R * C * 2));
+        auto* d_x = static_cast<float*>(arena.alloc(B * C * 4));
+        auto* d_y = static_cast<float*>(arena.alloc(B * R * 4));
+        ops::Nvfp4Matrix w_nv;
+        w_nv.rows = R;
+        w_nv.cols = C;
+        w_nv.data = static_cast<uint8_t*>(arena.alloc(R * (C / 2)));
+        w_nv.group_scales = static_cast<uint8_t*>(arena.alloc(R * (C / 16)));
+        w_nv.row_scales = static_cast<float*>(arena.alloc(R * 4));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_bf16, h_w_bf16.data(), R * C * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), B * C * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_46(d_bf16, w_nv.data, w_nv.group_scales, w_nv.row_scales, R, C, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_nvfp4_batch(w_nv, d_x, d_y, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_y(B * R);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_y.data(), d_y, B * R * 4, err), err.c_str());
+
+        double dot = 0.0, n_ref = 0.0, n_got = 0.0;
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t r = 0; r < R; ++r) {
+                float ref = 0.0f;
+                for (uint32_t c = 0; c < C; ++c) ref += h_w[r * C + c] * h_x[b * C + c];
+                const float got = h_y[b * R + r];
+                dot += static_cast<double>(ref) * got;
+                n_ref += static_cast<double>(ref) * ref;
+                n_got += static_cast<double>(got) * got;
+            }
+        }
+        const double cos_sim = dot / (std::sqrt(n_ref) * std::sqrt(n_got) + 1e-12);
+        std::printf("[PASS] nvfp4_46_quant + gemv_nvfp4_batch TC (B=%u, cos=%.5f)\n", B, cos_sim);
+        EXTENSA_ASSERT(cos_sim > 0.995);
+    }
+
+    // 2. Fused Split-K Hyper-Connection Read (hc_read_fused_fp8_batch vs 4-kernel reference)
+    {
+        constexpr uint32_t B = 6, H = 2048, HC = 4, SD = H * HC, LR = 256;
+        std::vector<uint16_t> h_down_bf16(LR * SD), h_up_bf16(SD * LR);
+        std::vector<float> h_xn(B * SD);
+        auto to_bf16 = [](float v) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, 4);
+            return static_cast<uint16_t>(bits >> 16);
+        };
+        for (size_t i = 0; i < h_down_bf16.size(); ++i) h_down_bf16[i] = to_bf16(std::sin(static_cast<float>(i) * 0.0073f) * 0.25f);
+        for (size_t i = 0; i < h_up_bf16.size(); ++i) h_up_bf16[i] = to_bf16(std::cos(static_cast<float>(i) * 0.0097f) * 0.25f);
+        for (size_t i = 0; i < h_xn.size(); ++i) h_xn[i] = std::sin(static_cast<float>(i) * 0.0113f);
+
+        auto* d_tmp_bf16 = static_cast<uint16_t*>(arena.alloc(SD * LR * 2));
+        ops::Fp8Matrix m_down, m_up;
+        m_down.rows = LR; m_down.cols = SD;
+        m_down.data = static_cast<uint8_t*>(arena.alloc(LR * SD));
+        m_down.row_scales = static_cast<float*>(arena.alloc(LR * 4));
+        m_up.rows = SD; m_up.cols = LR;
+        m_up.data = static_cast<uint8_t*>(arena.alloc(SD * LR));
+        m_up.row_scales = static_cast<float*>(arena.alloc(SD * 4));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp_bf16, h_down_bf16.data(), LR * SD * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_tmp_bf16, m_down.data, m_down.row_scales, LR, SD, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp_bf16, h_up_bf16.data(), SD * LR * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_tmp_bf16, m_up.data, m_up.row_scales, SD, LR, err), err.c_str());
+
+        auto* d_xn = static_cast<float*>(arena.alloc(B * SD * 4));
+        auto* d_lo = static_cast<float*>(arena.alloc(B * LR * 4));
+        auto* d_gate = static_cast<float*>(arena.alloc(B * SD * 4));
+        auto* d_mix_ref = static_cast<float*>(arena.alloc(B * H * 4));
+        auto* d_mix_fused = static_cast<float*>(arena.alloc(B * H * 4));
+        auto* d_splitk = static_cast<float*>(arena.alloc(8 * B * LR * 4));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_xn, h_xn.data(), B * SD * 4, err), err.c_str());
+
+        // Reference 4-kernel path
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(m_down, d_xn, d_lo, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::gr_down_silu(d_lo, B * LR, HC, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(m_up, d_lo, d_gate, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::gr_pre_gated_mix(d_xn, d_gate, d_mix_ref, H, HC, nullptr, err, B), err.c_str());
+
+        // Fused Split-K 2-kernel path
+        EXTENSA_ASSERT_MSG(ops::hc_read_fused_fp8_batch(m_down, m_up, d_xn, d_splitk, d_mix_fused, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_ref(B * H), h_fus(B * H);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_ref.data(), d_mix_ref, B * H * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fus.data(), d_mix_fused, B * H * 4, err), err.c_str());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < h_ref.size(); ++i) max_diff = std::max(max_diff, std::fabs(h_ref[i] - h_fus[i]));
+        std::printf("[PASS] hc_read_fused_fp8_batch Split-K TC (B=%u, max_diff=%.2e)\n", B, max_diff);
+        EXTENSA_ASSERT(max_diff < 5e-3f);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -652,6 +763,7 @@ int main() {
     test_fp8_quant_gpu();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
+    test_phase6_kernels();
     test_real_qwen4_metadata_and_tokenizer();
     std::printf("ALL EXTENSA UNIT TESTS PASSED!\n");
     return 0;

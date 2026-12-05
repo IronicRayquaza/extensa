@@ -46,34 +46,40 @@ inline const float* fp8_lut() {
     return lut.v;
 }
 
-// Quantize FP32 vector `x[n]` (n % 16 == 0) into per-16-element q8 blocks,
-// pre-split into even indices [2j] and odd indices [2j+1] (8 bytes each per group)
-// so AVX2 low/high nibble unpack aligns directly with zero interleaving!
+// AVX2-vectorized FP32 -> per-16-element q8 quantization, pre-split into even [2j] and odd [2j+1] bytes!
 void quantize_split_q8_16(const float* __restrict__ x,
                           uint32_t n,
                           int8_t* __restrict__ q_even,
                           int8_t* __restrict__ q_odd,
                           float* __restrict__ scales) {
     const uint32_t ng = n >> 4;
+    const __m256 kSignMask = _mm256_set1_ps(-0.0f);
+    const __m256 kMin127 = _mm256_set1_ps(-127.0f);
+    const __m256 kMax127 = _mm256_set1_ps(127.0f);
+    // Deinterleave 16 bytes -> 8 even bytes [0,2,4,6,8,10,12,14] in lo64 + 8 odd bytes [1,3,5,7,9,11,13,15] in hi64!
+    const __m128i kDeinterleave = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
     for (uint32_t g = 0; g < ng; ++g) {
         const float* xg = x + g * 16u;
-        float amax = 0.0f;
-        for (uint32_t i = 0; i < 16u; ++i) {
-            const float a = std::fabs(xg[i]);
-            if (a > amax) amax = a;
-        }
+        const __m256 v0 = _mm256_loadu_ps(xg);
+        const __m256 v1 = _mm256_loadu_ps(xg + 8u);
+        const __m256 a = _mm256_max_ps(_mm256_andnot_ps(kSignMask, v0), _mm256_andnot_ps(kSignMask, v1));
+        __m128 a128 = _mm_max_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+        a128 = _mm_max_ps(a128, _mm_movehl_ps(a128, a128));
+        a128 = _mm_max_ss(a128, _mm_movehdup_ps(a128));
+        const float amax = _mm_cvtss_f32(a128);
         const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
         const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        // Fold the 0.5f factor from E2M1*2 integer table directly into x_scales!
         scales[g] = sc * 0.5f;
-        int8_t* qe = q_even + g * 8u;
-        int8_t* qo = q_odd + g * 8u;
-        for (uint32_t j = 0; j < 8u; ++j) {
-            const int ve = static_cast<int>(std::lrintf(xg[2u * j] * inv));
-            const int vo = static_cast<int>(std::lrintf(xg[2u * j + 1u] * inv));
-            qe[j] = static_cast<int8_t>(std::clamp(ve, -127, 127));
-            qo[j] = static_cast<int8_t>(std::clamp(vo, -127, 127));
-        }
+
+        const __m256 vinv = _mm256_set1_ps(inv);
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(kMax127, _mm256_max_ps(kMin127, _mm256_mul_ps(v0, vinv))));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(kMax127, _mm256_max_ps(kMin127, _mm256_mul_ps(v1, vinv))));
+        const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+        const __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+        const __m128i packed = _mm_packs_epi16(p0, p1);
+        const __m128i split = _mm_shuffle_epi8(packed, kDeinterleave);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(q_even + g * 8u), split);
+        _mm_storeh_pi(reinterpret_cast<__m64*>(q_odd + g * 8u), _mm_castsi128_ps(split));
     }
 }
 
@@ -255,8 +261,9 @@ CpuNvfp4Pool::~CpuNvfp4Pool() { shutdown(); }
 void CpuNvfp4Pool::init(uint32_t num_threads) {
     shutdown();
     const uint32_t hw = std::max<uint32_t>(1, std::thread::hardware_concurrency());
-    // Cap at 12 on 16-core Intel Arrow Lake (CPUs 0..11 = 6 P-cores @ 5.1 GHz + 6 E-cores @ 4.4 GHz, skipping 2.5 GHz LPE-cores!).
-    const uint32_t max_fast = (hw >= 14u) ? 12u : hw;
+    // On 16-core Intel Arrow Lake (CPUs 0..5 = 6 P-cores @ 5.1 GHz, 6..13 = 8 E-cores @ 4.4 GHz,
+    // 14..15 = 2 LPE-cores @ 2.5 GHz), use 12 fast P+E cores (leaving 2 E + 2 LPE cores free for OS/desktop/GPU)!
+    const uint32_t max_fast = (hw >= 16u) ? 12u : hw;
     num_threads_ = std::clamp(num_threads, 1u, max_fast);
     stop_.store(false, std::memory_order_relaxed);
     epoch_.store(0, std::memory_order_relaxed);
@@ -293,10 +300,11 @@ void CpuNvfp4Pool::worker_loop(uint32_t tid) {
     if (std::thread::hardware_concurrency() >= 14u) pin_thread_to_cpu(tid);
     uint64_t seen = 0;
     while (true) {
-        // Short low-latency spin (~500 us) before sleeping on condvar (zero idle CPU, <1 us active wake!).
+        // Stay hot in userspace spin for ~12 ms between layers & across draft/lm_head (~5 ms) so Linux
+        // never puts workers into C-states or futex sleep mid-generation, then sleep at 0% CPU when idle!
         uint64_t cur = epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
-            for (int spin = 0; spin < 20000; ++spin) {
+            for (int spin = 0; spin < 400000; ++spin) {
                 _mm_pause();
                 cur = epoch_.load(std::memory_order_acquire);
                 if (cur != seen) break;

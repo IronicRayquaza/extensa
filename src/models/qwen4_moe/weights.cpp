@@ -110,6 +110,32 @@ struct StagingUploader {
         out.row_scales = static_cast<float*>(vram.alloc(out.scale_bytes(), 256));
         return ops::quantize_bf16_to_fp8_rowwise(tmp_dev, out.data, out.row_scales, expected_rows, expected_cols, err);
     }
+
+    bool load_nvfp4_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
+                          ops::Nvfp4Matrix& out, std::string& err) {
+        const TensorInfo* t = ar.find(name);
+        if (!t) { err = "missing tensor: " + name; return false; }
+        if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
+            static_cast<uint32_t>(t->shape[0]) != expected_rows ||
+            static_cast<uint32_t>(t->shape[1]) != expected_cols) {
+            err = "shape/dtype mismatch for " + name;
+            return false;
+        }
+        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        if (!ptr) return false;
+
+        staging.reset();
+        void* tmp_dev = staging.alloc(t->nbytes, 256);
+        if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+
+        out.rows = expected_rows;
+        out.cols = expected_cols;
+        out.data = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
+        out.group_scales = static_cast<uint8_t*>(vram.alloc(out.group_scale_bytes(), 256));
+        out.row_scales = static_cast<float*>(vram.alloc(out.row_scale_bytes(), 256));
+        return ops::quantize_bf16_to_nvfp4_46(tmp_dev, out.data, out.group_scales, out.row_scales,
+                                              expected_rows, expected_cols, err);
+    }
 };
 
 }  // namespace

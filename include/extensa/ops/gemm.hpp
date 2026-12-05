@@ -31,6 +31,16 @@ public:
                         void* stream,
                         std::string& err);
 
+    // Y[B, rows] = X[B, cols] @ (e2m1(W) * fp8(group_scales) * row_scales)^T
+    bool gemm_nvfp4_batch(const Nvfp4Matrix& w,
+                          const float* x_f32_dev,
+                          float* y_f32_dev,
+                          uint32_t batch,
+                          uint16_t* w_bf16_scratch,
+                          uint16_t* x_bf16_scratch,
+                          void* stream,
+                          std::string& err);
+
     // Y[B, rows] = X[B, cols] @ W_bf16[rows, cols]^T
     bool gemm_bf16_batch(const uint16_t* w_bf16_dev,
                          const float* x_f32_dev,

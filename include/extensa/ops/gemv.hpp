@@ -21,6 +21,57 @@ bool gemv_fp8_batch(const Fp8Matrix& w,
                     void* stream,
                     std::string& err);
 
+// NVFP4 (Four-over-Six, group=16) single-token & batched Blackwell TC GEMV:
+//   y[b, rows] = (e2m1(W) * fp8(group_scales) * row_scales) @ x[b, cols]
+// Requires cols % 64 == 0.
+bool gemv_nvfp4(const Nvfp4Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err);
+bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
+                      const float* x_dev,
+                      float* y_dev,
+                      uint32_t batch,
+                      void* stream,
+                      std::string& err);
+
+// 2-bit screened exact-FP8-rescored lm_head operations (for 248K vocab in ~0.45 ms!):
+// Scratch buffer size needed in bytes for up to `max_batch <= 8` tokens.
+uint64_t lm_head_screen_scratch_bytes(uint32_t max_batch, uint32_t cols);
+
+// Greedy argmax over all vocab rows: 2-bit __dp4a screen -> 512 strided candidates -> exact FP8 rescore -> argmax!
+bool lm_head_screen_argmax_batch(const Screen2BitMatrix& screen,
+                                 const Fp8Matrix& exact_fp8,
+                                 const float* x_dev,
+                                 uint32_t batch,
+                                 int32_t* out_ids_dev,
+                                 void* scratch_dev,
+                                 void* stream,
+                                 std::string& err);
+
+// Top-K log-probabilities over all vocab rows (for DFlash2):
+// 2-bit __dp4a screen -> 1024 strided candidates -> exact FP8 rescore -> exact top-K (id, log_prob)!
+bool lm_head_screen_topk_logprobs_batch(const Screen2BitMatrix& screen,
+                                        const Fp8Matrix& exact_fp8,
+                                        const float* x_dev,
+                                        uint32_t batch,
+                                        uint32_t top_k,
+                                        int32_t* out_ids_dev,
+                                        float* out_lp_dev,
+                                        void* scratch_dev,
+                                        void* stream,
+                                        std::string& err);
+
+// Fused Split-K Hyper-Connection Read (2 kernels total instead of 5: eliminates gr_down_silu, gr_pre_gated_mix,
+// and fixes hc.down's 16-block SM under-utilization -> 128 blocks!):
+//   1. hc_down_splitk_fp8_batch: computes 8-way Split-K partial of down[256, 8192] @ xn[B, 8192] into `partial_dev` (size >= 8*B*256 floats).
+//   2. hc_up_silu_mix_fp8_batch: reduces partial -> silu(x/4) -> up[8192, 256] -> mixed[B, 2048] = 0.25 * sum_c xn[B,c] * sigmoid(gate[B,c]).
+// Requires 1 <= batch <= 8, down.rows == 256, down.cols == 8192, up.rows == 8192, up.cols == 256.
+bool hc_read_fused_fp8_batch(const Fp8Matrix& down,
+                             const Fp8Matrix& up,
+                             const float* xn_dev,
+                             float* partial_dev,
+                             float* mixed_dev,
+                             uint32_t batch,
+                             void* stream,
+                             std::string& err);
 // y[rows] = W_bf16[rows, cols] @ x[cols]
 // Requires cols % 8 == 0.
 bool gemv_bf16(const uint16_t* w_bf16_dev,
@@ -88,6 +139,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  uint64_t down_scale_off,
                                  uint64_t meta_off,
                                  void* stream,
-                                 std::string& err);
+                                 std::string& err,
+                                 bool zero_out = true);
 
 }  // namespace extensa::ops

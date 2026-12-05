@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -13,6 +14,46 @@ namespace {
 
 __device__ __forceinline__ float2 fp8x2_to_f32x2(uint16_t pair) {
     return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3)));
+}
+
+__device__ __forceinline__ float2 fp4x2_to_f32x2(uint8_t byte) {
+    return __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1)));
+}
+
+// Fast vectorized NVFP4 (group=16 FP8 scales + per-row scale) -> BF16 dequantizer for cuBLAS prefill.
+__global__ void dequant_nvfp4_to_bf16_kernel(const uint8_t* __restrict__ src_data,
+                                             const uint8_t* __restrict__ src_gscales,
+                                             const float* __restrict__ row_scales,
+                                             uint16_t* __restrict__ dst,
+                                             uint32_t rows,
+                                             uint32_t cols) {
+    const uint32_t ngroups = cols >> 4;
+    const size_t total_g = static_cast<size_t>(rows) * ngroups;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_g) return;
+
+    const uint32_t row = static_cast<uint32_t>(idx / ngroups);
+    const float sc = row_scales[row] * __half2float(__nv_cvt_fp8_to_halfraw(src_gscales[idx], __NV_E4M3));
+    const uint2 wb = reinterpret_cast<const uint2*>(src_data)[idx];
+
+    uint4 out0, out1;
+    uint32_t* o32_0 = reinterpret_cast<uint32_t*>(&out0);
+    uint32_t* o32_1 = reinterpret_cast<uint32_t*>(&out1);
+
+    auto pack4 = [&](uint32_t word, uint32_t* o32) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = fp4x2_to_f32x2(static_cast<uint8_t>((word >> (j * 8)) & 0xFFu));
+            const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+            o32[j] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+    };
+    pack4(wb.x, o32_0);
+    pack4(wb.y, o32_1);
+
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    dst4[idx * 2u] = out0;
+    dst4[idx * 2u + 1u] = out1;
 }
 
 // Fast vectorized FP8-E4M3 (with per-row scale) -> BF16 dequantizer for cuBLAS Tensor Core GEMM.
@@ -169,6 +210,31 @@ bool BlasContext::gemm_fp8_batch(const Fp8Matrix& w,
     cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("dequant_fp8_to_bf16_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return gemm_bf16_batch(w_bf16_scratch, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
+}
+
+bool BlasContext::gemm_nvfp4_batch(const Nvfp4Matrix& w,
+                                   const float* x_f32_dev,
+                                   float* y_f32_dev,
+                                   uint32_t batch,
+                                   uint16_t* w_bf16_scratch,
+                                   uint16_t* x_bf16_scratch,
+                                   void* stream,
+                                   std::string& err) {
+    if ((w.cols & 15u) != 0) {
+        err = "gemm_nvfp4_batch requires cols % 16 == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+    const uint32_t grid = static_cast<uint32_t>((total_g + 255u) / 256u);
+    dequant_nvfp4_to_bf16_kernel<<<grid, 256u, 0, cs>>>(
+        w.data, w.group_scales, w.row_scales, w_bf16_scratch, w.rows, w.cols);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dequant_nvfp4_to_bf16_kernel: ") + cudaGetErrorString(ce);
         return false;
     }
     return gemm_bf16_batch(w_bf16_scratch, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);

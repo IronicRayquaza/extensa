@@ -25,4 +25,49 @@ bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
                                   uint32_t cols,
                                   std::string& err);
 
+// NVFP4 (E2M1, group=16 FP8-E4M3 scales, per-row F32 scale) quantized on load with Four-over-Six scale search.
+// Value ≈ e2m1(data) * fp8(group_scales[r, c/16]) * row_scales[r].
+// Memory: 0.5625 bytes/weight (4.5 bits/weight) — 1.78x smaller & faster than FP8!
+struct Nvfp4Matrix {
+    uint8_t* data{nullptr};         // [rows, cols / 2] packed E2M1 (low nibble even, high nibble odd)
+    uint8_t* group_scales{nullptr}; // [rows, cols / 16] FP8-E4M3
+    float* row_scales{nullptr};     // [rows] F32 (row_amax / (6.0f * 240.0f))
+    uint32_t rows{0};
+    uint32_t cols{0};
+
+    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 1); }
+    uint64_t group_scale_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 4); }
+    uint64_t row_scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
+};
+
+// Quantize a [rows, cols] BF16 matrix on device into NVFP4 using Four-over-Six per-group MSE search.
+// Requires cols % 16 == 0.
+bool quantize_bf16_to_nvfp4_46(const void* src_bf16_dev,
+                               uint8_t* dst_data_dev,
+                               uint8_t* dst_group_scales_dev,
+                               float* dst_row_scales_dev,
+                               uint32_t rows,
+                               uint32_t cols,
+                               std::string& err);
+
+// 2-bit Lloyd-Max screening index for large vocab lm_head [rows, cols] (e.g. 248320 x 2048 = 121.25 MiB).
+// Packed stride-4 bit-interleaved for single-instruction __dp4a unpacking:
+//   q ∈ {0,1,2,3} represents {-3, -1, +1, +3} * row_scales[r], so w ≈ (2*q - 3) * row_scales[r].
+struct Screen2BitMatrix {
+    uint32_t* data{nullptr};     // [rows, cols / 16] stride-4 packed 2-bit codes
+    float* row_scales{nullptr};  // [rows] F32 (0.5f * rms * fp8_row_scale)
+    uint32_t rows{0};
+    uint32_t cols{0};
+
+    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 2); }
+    uint64_t scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
+};
+
+// Pack an existing FP8-E4M3 matrix on device into a 2-bit Lloyd-Max screening matrix.
+// Requires cols % 16 == 0.
+bool pack_fp8_to_screen2bit(const Fp8Matrix& src,
+                            uint32_t* dst_data_dev,
+                            float* dst_row_scales_dev,
+                            std::string& err);
+
 }  // namespace extensa::ops

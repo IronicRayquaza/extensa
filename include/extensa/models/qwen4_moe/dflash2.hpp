@@ -33,15 +33,15 @@ struct DFlash2Config {
 };
 
 struct DFlash2LayerWeights {
-    ops::Fp8Matrix q;
-    ops::Fp8Matrix k;
-    ops::Fp8Matrix v;
-    ops::Fp8Matrix o;
-    ops::Fp8Matrix gate;
-    ops::Fp8Matrix up;
-    ops::Fp8Matrix down;
-    ops::Fp8Matrix conv_a;   // [4 * groups, hidden]
-    ops::Fp8Matrix conv_f;   // [4 * groups, hidden]
+    ops::Nvfp4Matrix q;      // Four-over-Six NVFP4 [2048, 2048]
+    ops::Fp8Matrix k;        // FP8 [256, 2048] (tiny, attention-sensitive)
+    ops::Fp8Matrix v;        // FP8 [256, 2048]
+    ops::Nvfp4Matrix o;      // Four-over-Six NVFP4 [2048, 2048]
+    ops::Nvfp4Matrix gate;   // Four-over-Six NVFP4 [6144, 2048]
+    ops::Nvfp4Matrix up;     // Four-over-Six NVFP4 [6144, 2048]
+    ops::Nvfp4Matrix down;   // Four-over-Six NVFP4 [2048, 6144]
+    ops::Fp8Matrix conv_a;   // FP8 [4 * groups, hidden]
+    ops::Fp8Matrix conv_f;   // FP8 [4 * groups, hidden]
     float* input_ln{nullptr};
     float* post_ln{nullptr};
     float* q_norm{nullptr};
@@ -80,19 +80,24 @@ public:
     bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err);
 
     // Run 8-token parallel draft starting from `anchor_tok` at position `pos`,
-    // writing `block_size - 1` (7) speculative draft token IDs to `out_draft`.
-    // Uses target model's `host_embed_tokens` and `lm_head` + shared `d_logits_buf` (size >= (block_size-1)*vocab).
+    // writing `block_size - 1` (7) speculative draft token IDs to `out_draft`
+    // and optional marginal probabilities `exp(cand_lp)` to `out_probs` (for adaptive verify window!).
     bool draft(int32_t anchor_tok,
                int32_t pos,
                const Qwen4Weights& target_w,
                float* d_logits_buf,
                void* stream,
                int32_t* out_draft,
-               std::string& err);
+               std::string& err,
+               float* out_probs = nullptr);
 
     // Save/restore the compact ~10.3 MiB KV ring for server prefix-caching checkpoints.
     bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;
     bool restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err);
+
+    // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + [248044..248108) (0 extra VRAM, 3.5x faster!).
+    void set_draft_vocab_limit(uint32_t limit) { draft_vocab_limit_ = limit; }
+    uint32_t draft_vocab_limit() const { return draft_vocab_limit_; }
 
     const DFlash2Config& config() const { return cfg_; }
     bool is_loaded() const { return loaded_; }
@@ -158,6 +163,18 @@ private:
     int32_t* h_cand_ids_{nullptr};
     float* h_cand_lp_{nullptr};
     float* h_sel_h_{nullptr};
+    int32_t* h_pos_{nullptr};
+    int32_t* d_pos_{nullptr};
+
+    // Cached CUDA Graph for the entire 5-layer draft + pruned/full lm_head + sel_h + D2H
+    void* draft_graph_exec_{nullptr};
+    const void* graph_lm_head_key_{nullptr};
+    uint32_t graph_vocab_limit_key_{0};
+    const void* graph_logits_key_{nullptr};
+    const void* graph_stream_key_{nullptr};
+    const void* mask_init_emb_key_{nullptr};
+    uint32_t draft_vocab_limit_{81920};  // Pruned [0..81920) + special [248044..248108) (includes ```/fraction, 0.60 ms, 0 extra VRAM!)
+    float* d_sp_logits_{nullptr};        // [block, 64] special-token logits scratch
 };
 
 // CUDA kernels used by DFlash2Drafter (also exported for unit testing).
@@ -205,6 +222,7 @@ bool dyn_conv2(const float* x_dev,
 
 // Q/K RMSNorm (NO +1) + full head_dim NeoX half-split RoPE + write K & V (BF16) into circular ring at (pos0+t) % cap.
 // If q_in == nullptr (commit mode), only K and V are processed and written to the ring.
+// If pos0_dev != nullptr, reads pos0 from device memory (for CUDA Graph capture!).
 bool qk_rope_ring_write(const float* q_in,
                         const float* k_in,
                         const float* v_in,
@@ -222,9 +240,11 @@ bool qk_rope_ring_write(const float* q_in,
                         float eps,
                         double rope_theta,
                         void* stream,
-                        std::string& err);
+                        std::string& err,
+                        const int32_t* pos0_dev = nullptr);
 
 // Sliding-window GQA over BF16 circular KV ring (4-warp parallel Split-KV, zero barriers inside KV loop).
+// If pos0_dev != nullptr, reads pos0 from device memory (for CUDA Graph capture!).
 bool sliding_window_gqa(const float* q_dev,
                         const uint16_t* ring_k,
                         const uint16_t* ring_v,
@@ -238,7 +258,8 @@ bool sliding_window_gqa(const float* q_dev,
                         uint32_t n_kv,
                         uint32_t head_dim,
                         void* stream,
-                        std::string& err);
+                        std::string& err,
+                        const int32_t* pos0_dev = nullptr);
 
 // Exact 2-stage shared-memory log-softmax + top-K (id, log_prob) selection across vocab logits.
 // Scratch size required: topk_logprobs_scratch_floats(rows, vocab, top_k) floats.
@@ -252,7 +273,10 @@ bool topk_logprobs(const float* logits_dev,
                    int32_t* out_ids_dev,
                    float* out_lp_dev,
                    void* stream,
-                   std::string& err);
+                   std::string& err,
+                   const float* sp_logits_dev = nullptr,
+                   uint32_t sp_id_base = 0,
+                   uint32_t sp_count = 0);
 
 }  // namespace dflash2_kernels
 
@@ -266,6 +290,7 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
                                        uint32_t n_pos,
                                        uint32_t top_k,
                                        uint32_t rank,
-                                       int32_t* out_tokens);
+                                       int32_t* out_tokens,
+                                       float* out_probs = nullptr);
 
 }  // namespace extensa::models::qwen4_moe

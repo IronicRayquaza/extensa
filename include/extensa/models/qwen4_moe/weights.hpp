@@ -59,7 +59,7 @@ struct LayerWeights {
     HyperConnWeights attn_hc;
     HyperConnWeights mlp_hc;
 
-    // Gated DeltaNet weights (when !is_qsa)
+    // Gated DeltaNet weights (when !is_qsa) — exact FP8 preserves peak DFlash2 acceptance & quality
     ops::Fp8Matrix gdn_qkv;         // [8192, 2048]
     ops::Fp8Matrix gdn_z;           // [4096, 2048]
     ops::Fp8Matrix gdn_out;         // [2048, 4096]

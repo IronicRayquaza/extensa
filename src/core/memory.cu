@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <sys/mman.h>
 #include <fstream>
 #include <string>
 
@@ -121,11 +122,15 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
         (void) cudaGetLastError();  // Clear CUDA error before pageable fallback
     }
 
-    // Laptop-safe fallback: 4 KiB-aligned pageable host RAM (avoids OOM-killing desktop apps).
+    // Laptop-safe fallback: 2 MiB-aligned THP host RAM (huge pages cut CPU TLB misses on 17.6 GiB expert arena!).
     void* p = nullptr;
-    if (::posix_memalign(&p, 4096, capacity_bytes) != 0 || p == nullptr) {
-        err = "posix_memalign failed for host expert arena (" + std::to_string(capacity_bytes >> 20) + " MiB)";
-        return false;
+    if (::posix_memalign(&p, 2ull << 20, capacity_bytes) != 0 || p == nullptr) {
+        if (::posix_memalign(&p, 4096, capacity_bytes) != 0 || p == nullptr) {
+            err = "posix_memalign failed for host expert arena (" + std::to_string(capacity_bytes >> 20) + " MiB)";
+            return false;
+        }
+    } else {
+        (void) ::madvise(p, capacity_bytes, MADV_HUGEPAGE);
     }
     host_base_ = static_cast<uint8_t*>(p);
     dev_base_ = nullptr;
@@ -249,6 +254,36 @@ float cuda_event_elapsed_ms(void* start_ev, void* end_ev) {
 bool cuda_stream_wait_event(void* stream, void* event, std::string& err) {
     return check_cuda(cudaStreamWaitEvent(static_cast<cudaStream_t>(stream), static_cast<cudaEvent_t>(event), 0),
                       "cudaStreamWaitEvent", err);
+}
+
+bool cuda_stream_begin_capture(void* stream, std::string& err) {
+    return check_cuda(cudaStreamBeginCapture(static_cast<cudaStream_t>(stream), cudaStreamCaptureModeRelaxed),
+                      "cudaStreamBeginCapture", err);
+}
+
+bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err) {
+    out_graph_exec = nullptr;
+    cudaGraph_t graph = nullptr;
+    if (!check_cuda(cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph), "cudaStreamEndCapture", err)) {
+        return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t st = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    cudaGraphDestroy(graph);
+    if (!check_cuda(st, "cudaGraphInstantiate", err)) return false;
+    out_graph_exec = static_cast<void*>(exec);
+    return true;
+}
+
+bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err) {
+    return check_cuda(cudaGraphLaunch(static_cast<cudaGraphExec_t>(graph_exec), static_cast<cudaStream_t>(stream)),
+                      "cudaGraphLaunch", err);
+}
+
+void cuda_graph_exec_destroy(void* graph_exec) {
+    if (graph_exec != nullptr) {
+        cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(graph_exec));
+    }
 }
 
 void cuda_device_reset() {

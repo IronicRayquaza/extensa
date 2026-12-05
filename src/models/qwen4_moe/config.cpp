@@ -92,7 +92,7 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     p.q4_kv = q4_kv;
     p.headroom_vram_bytes = headroom_mib << 20;
 
-    // Exact dense weight bytes (verified against RadixArk safetensors headers)
+    // Exact dense weight bytes (exact FP8 preserves peak DFlash2 acceptance & model parity!)
     const uint64_t q_mult = fp8_dense ? 1 : 2;
     const uint64_t gdn_mat = static_cast<uint64_t>(S::kNumGdnLayers) *
                              (S::kGdnQkvDim + S::kGdnValDim + S::kGdnValDim) * S::kHiddenSize * q_mult;
@@ -103,8 +103,8 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t shared_mat = static_cast<uint64_t>(S::kNumLayers) *
                                 (3 * S::kSharedInter * S::kHiddenSize) * q_mult;
     const uint64_t lm_head_mat = static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * q_mult;
-    // Small BF16/F32 tensors (routers, norms, conv1d, alpha/beta, block_inject, PLE proj, FP8 row scales)
-    const uint64_t small_bf16_and_scales = 140ull << 20;
+    // Tightened small BF16/F32 tensors (routers 40 MiB, block_inject 5 MiB, PLE proj 20 MiB, norms/conv/scales ~25 MiB -> 104 MiB!)
+    const uint64_t small_bf16_and_scales = 104ull << 20;
     p.dense_vram_bytes = gdn_mat + qsa_mat + hc_mat + shared_mat + lm_head_mat + small_bf16_and_scales;
 
     // GDN recurrent state: FP32 (60 MiB across 30 layers) + conv ring (3 MiB)

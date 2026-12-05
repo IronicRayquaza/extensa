@@ -115,7 +115,8 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
                                           float* __restrict__ q_out,
                                           uint16_t* __restrict__ ring_k,
                                           uint16_t* __restrict__ ring_v,
-                                          int32_t pos0,
+                                          int32_t pos0_val,
+                                          const int32_t* __restrict__ pos0_dev,
                                           uint32_t ring_cap,
                                           uint32_t n_q,
                                           uint32_t n_kv,
@@ -127,6 +128,7 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
     const uint32_t d = threadIdx.x;
     if (d >= head_dim) return;
 
+    const int32_t pos0 = (pos0_dev != nullptr) ? *pos0_dev : pos0_val;
     const int32_t pos = pos0 + static_cast<int32_t>(t);
     const uint32_t half = head_dim >> 1;
 
@@ -185,7 +187,8 @@ __global__ void sliding_window_gqa_kernel(const float* __restrict__ q,
                                           const uint16_t* __restrict__ ring_v,
                                           float* __restrict__ out,
                                           uint32_t T,
-                                          int32_t pos0,
+                                          int32_t pos0_val,
+                                          const int32_t* __restrict__ pos0_dev,
                                           uint32_t window,
                                           uint32_t ring_cap,
                                           bool causal,
@@ -205,6 +208,7 @@ __global__ void sliding_window_gqa_kernel(const float* __restrict__ q,
     // Each lane owns 4 dims: d = lane*4 .. lane*4+3 (coalesced float4 / uint2 BF16 loads!)
     const float4 qv = reinterpret_cast<const float4*>(qh)[lane];
 
+    const int32_t pos0 = (pos0_dev != nullptr) ? *pos0_dev : pos0_val;
     const int32_t p_q = pos0 + static_cast<int32_t>(t);
     const int32_t lo = (p_q + 1 > static_cast<int32_t>(window)) ? (p_q + 1 - static_cast<int32_t>(window)) : 0;
     const int32_t hi = causal ? (p_q + 1) : (pos0 + static_cast<int32_t>(T));
@@ -305,15 +309,22 @@ __device__ __forceinline__ void block_best_256(float& bv, int32_t& bi, float* s_
 // Runs 100x faster than single-block scan (~0.04 ms total for 7 x 248,320!).
 __global__ void topk_chunk_kernel(const float* __restrict__ logits,
                                   uint32_t vocab,
+                                  const float* __restrict__ sp_logits,
+                                  uint32_t sp_id_base,
+                                  uint32_t sp_count,
                                   uint32_t top_k,
+                                  uint32_t n_lo_chunks,
                                   uint32_t n_chunks,
                                   float* __restrict__ scratch) {
     const uint32_t chunk = blockIdx.x;
     const uint32_t row = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    const uint32_t i0 = chunk * kTopkChunk;
-    const uint32_t n = (i0 + kTopkChunk <= vocab) ? kTopkChunk : (vocab - i0);
-    const float* src = logits + static_cast<size_t>(row) * vocab + i0;
+    const bool is_sp = (sp_logits != nullptr && chunk == n_lo_chunks);
+    const uint32_t i0 = is_sp ? sp_id_base : (chunk * kTopkChunk);
+    const uint32_t n = is_sp ? sp_count : ((i0 + kTopkChunk <= vocab) ? kTopkChunk : (vocab - i0));
+    const float* src = is_sp
+        ? (sp_logits + static_cast<size_t>(row) * sp_count)
+        : (logits + static_cast<size_t>(row) * vocab + i0);
 
     __shared__ float s_x[kTopkChunk];
     __shared__ float s_v[8];
@@ -521,12 +532,13 @@ bool qk_rope_ring_write(const float* q_in,
                         float eps,
                         double rope_theta,
                         void* stream,
-                        std::string& err) {
+                        std::string& err,
+                        const int32_t* pos0_dev) {
     const uint32_t actual_nq = (q_in != nullptr) ? n_q : 0u;
     const dim3 grid(actual_nq + n_kv, T);
     qk_rope_ring_write_kernel<<<grid, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_in, k_in, v_in, q_norm, k_norm, q_out, ring_k, ring_v,
-        pos0, ring_cap, actual_nq, n_kv, head_dim, eps, rope_theta);
+        pos0, pos0_dev, ring_cap, actual_nq, n_kv, head_dim, eps, rope_theta);
     return check_launch("qk_rope_ring_write", err);
 }
 
@@ -543,14 +555,15 @@ bool sliding_window_gqa(const float* q_dev,
                         uint32_t n_kv,
                         uint32_t head_dim,
                         void* stream,
-                        std::string& err) {
+                        std::string& err,
+                        const int32_t* pos0_dev) {
     if (head_dim != 128u) {
         err = "sliding_window_gqa currently requires head_dim == 128";
         return false;
     }
     const dim3 grid(n_q, T);
     sliding_window_gqa_kernel<<<grid, 128u, 0, static_cast<cudaStream_t>(stream)>>>(
-        q_dev, ring_k, ring_v, out_dev, T, pos0, window, ring_cap, causal, n_q, n_kv, head_dim);
+        q_dev, ring_k, ring_v, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
     return check_launch("sliding_window_gqa", err);
 }
 
@@ -562,14 +575,19 @@ bool topk_logprobs(const float* logits_dev,
                    int32_t* out_ids_dev,
                    float* out_lp_dev,
                    void* stream,
-                   std::string& err) {
+                   std::string& err,
+                   const float* sp_logits_dev,
+                   uint32_t sp_id_base,
+                   uint32_t sp_count) {
     if (top_k == 0 || top_k > kTopkMaxK) {
         err = "topk_logprobs requires 1 <= top_k <= 64";
         return false;
     }
-    const uint32_t n_chunks = (vocab + kTopkChunk - 1u) / kTopkChunk;
+    const uint32_t n_lo_chunks = (vocab + kTopkChunk - 1u) / kTopkChunk;
+    const uint32_t n_chunks = n_lo_chunks + ((sp_logits_dev != nullptr && sp_count > 0) ? 1u : 0u);
     auto cs = static_cast<cudaStream_t>(stream);
-    topk_chunk_kernel<<<dim3(n_chunks, rows), 256u, 0, cs>>>(logits_dev, vocab, top_k, n_chunks, scratch_dev);
+    topk_chunk_kernel<<<dim3(n_chunks, rows), 256u, 0, cs>>>(
+        logits_dev, vocab, sp_logits_dev, sp_id_base, sp_count, top_k, n_lo_chunks, n_chunks, scratch_dev);
     if (!check_launch("topk_chunk", err)) return false;
     topk_merge_kernel<<<rows, 256u, 0, cs>>>(vocab, top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev);
     return check_launch("topk_merge", err);

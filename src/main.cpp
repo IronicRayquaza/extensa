@@ -178,6 +178,7 @@ int cmd_load_test(const std::string& model_dir, uint32_t ctx_tokens, bool direct
 int cmd_generate(const std::string& model_dir,
                  const std::string& dflash_dir,
                  uint32_t spec_window,
+                 const std::string& expert_profile,
                  const std::string& prompt,
                  const std::string& effort,
                  uint32_t ctx_tokens,
@@ -242,9 +243,17 @@ int cmd_generate(const std::string& model_dir,
         return 1;
     }
     eng.set_spec_window(spec_window);
-    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots%s\n",
+    const std::string warm_path = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
+    uint32_t warm_loaded = 0;
+    const auto t_warm0 = std::chrono::steady_clock::now();
+    if (!eng.load_warm_profile(warm_path, err, &warm_loaded)) {
+        std::fprintf(stderr, "warm profile warning: %s\n", err.c_str());
+        err.clear();
+    }
+    const double warm_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_warm0).count();
+    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs)%s\n",
                  w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                 eng.has_drafter() ? " [DFlash2 ON]" : "");
+                 warm_loaded, warm_sec, eng.has_drafter() ? " [DFlash2 ON]" : "");
 
     // Batched prefill prompt tokens (cuBLAS Tensor Cores + DFlash2 tap commit)
     eng.reset_stats();
@@ -357,6 +366,10 @@ int cmd_generate(const std::string& model_dir,
                      ds.prof_moe_gpu_ms / nt, ds.prof_lm_head_ms / nt,
                      ds.prof_ple_gpu_ms / nt, ds.ple_io_ms / nt);
     }
+    if (!warm_path.empty()) {
+        std::string serr;
+        (void) eng.save_warm_profile(warm_path, serr);
+    }
     return 0;
 }
 
@@ -384,6 +397,7 @@ bool load_api_key_file(const std::string& path, std::string& out_key, std::strin
 int cmd_serve(const std::string& model_dir,
               const std::string& dflash_dir,
               uint32_t spec_window,
+              const std::string& expert_profile,
               const std::string& host,
               uint16_t port,
               const std::string& model_name,
@@ -445,16 +459,27 @@ int cmd_serve(const std::string& model_dir,
             return nullptr;
         }
         eng->set_spec_window(spec_window);
-        std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots%s\n",
+        const std::string warm_path = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
+        uint32_t warm_loaded = 0;
+        const auto t_warm0 = std::chrono::steady_clock::now();
+        std::string wwarn;
+        (void) eng->load_warm_profile(warm_path, wwarn, &warm_loaded);
+        const double warm_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_warm0).count();
+        std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots (warm=%u in %.2fs)%s\n",
                      w->dense_load_sec, w->experts_load_sec, w->expert_cache_slots, Qwen4A3BShape::kTotalExperts,
-                     eng->has_drafter() ? " [DFlash2 ON]" : "");
+                     warm_loaded, warm_sec, eng->has_drafter() ? " [DFlash2 ON]" : "");
         weights = std::move(w);
         engine = std::move(eng);
         return engine.get();
     };
 
+    const std::string warm_path_save = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
     auto sleep_now = [&]() {
         if (!engine && !weights && !drafter) return;
+        if (engine && !warm_path_save.empty()) {
+            std::string serr;
+            (void) engine->save_warm_profile(warm_path_save, serr);
+        }
         std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM & host expert RAM...\n");
         engine.reset();
         drafter.reset();
@@ -489,6 +514,10 @@ int cmd_serve(const std::string& model_dir,
     if (rc != 0 && !err.empty()) {
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
+    if (engine && !warm_path_save.empty()) {
+        std::string serr;
+        (void) engine->save_warm_profile(warm_path_save, serr);
+    }
     engine.reset();
     drafter.reset();
     weights.reset();
@@ -512,7 +541,8 @@ int main(int argc, char** argv) {
     int32_t top_k = 40;
     std::string prompt;
     std::string dflash_dir;
-    uint32_t spec_window = 6;
+    uint32_t spec_window = 8;
+    std::string expert_profile;
     std::string effort = "low";
     std::string host = "127.0.0.1";
     uint16_t port = 8087;
@@ -533,6 +563,8 @@ int main(int argc, char** argv) {
             dflash_dir = argv[++i];
         } else if (a == "--spec-window" && i + 1 < argc) {
             spec_window = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--expert-profile" && i + 1 < argc) {
+            expert_profile = argv[++i];
         } else if (a == "--effort" && i + 1 < argc) {
             effort = argv[++i];
         } else if (a == "--max-tokens" && i + 1 < argc) {
@@ -580,11 +612,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "generate requires --prompt TEXT\n");
             return 2;
         }
-        return cmd_generate(model_dir, dflash_dir, spec_window, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt, profile);
+        return cmd_generate(model_dir, dflash_dir, spec_window, expert_profile, prompt, effort, ctx_tokens, max_tokens, temperature, direct_ple, raw_prompt, profile);
     }
     if (cmd == "serve") {
         const float serve_temp = temp_set ? temperature : 0.7f;
-        return cmd_serve(model_dir, dflash_dir, spec_window, host, port, model_name, api_key_file,
+        return cmd_serve(model_dir, dflash_dir, spec_window, expert_profile, host, port, model_name, api_key_file,
                          idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens, direct_ple);
     }
 

@@ -64,7 +64,7 @@ public:
     PinnedArena(const PinnedArena&) = delete;
     PinnedArena& operator=(const PinnedArena&) = delete;
 
-    bool init(uint64_t capacity_bytes, bool gpu_mapped, std::string& err, uint64_t ram_headroom_bytes = (4ull << 30));
+    bool init(uint64_t capacity_bytes, bool gpu_mapped, std::string& err, uint64_t ram_headroom_bytes = (2ull << 30));
     void release();
 
     uint8_t* host_base() const { return host_base_; }
@@ -102,6 +102,10 @@ bool cuda_event_sync(void* event, std::string& err);
 bool cuda_event_query_ready(void* event);
 float cuda_event_elapsed_ms(void* start_ev, void* end_ev);
 bool cuda_stream_wait_event(void* stream, void* event, std::string& err);
+bool cuda_stream_begin_capture(void* stream, std::string& err);
+bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err);
+bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err);
+void cuda_graph_exec_destroy(void* graph_exec);
 void cuda_device_reset();
 
 }  // namespace extensa

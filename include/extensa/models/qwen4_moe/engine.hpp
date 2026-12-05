@@ -123,6 +123,12 @@ public:
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
 
+    // Pre-warm the Unified VRAM Expert Cache from a saved 40x256 hot-expert profile (.extensa-warm-cache.bin).
+    // Returns false only on CUDA error (missing file returns true with *out_loaded = 0).
+    bool load_warm_profile(const std::string& path, std::string& err, uint32_t* out_loaded = nullptr);
+    // Blend observed session expert frequencies into `path` (atomic write via .tmp + rename).
+    bool save_warm_profile(const std::string& path, std::string& err) const;
+
 private:
     bool fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPleNumHeads],
                               uint8_t* dst_2048,
@@ -132,14 +138,15 @@ private:
                                     uint8_t* dst_fp8,
                                     std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err);
-    bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err);
+    bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err);
     bool forward_chunk(const int32_t* token_ids,
                        uint32_t batch,
                        bool compute_last_logits,
                        std::string& err,
-                       bool verify_mode = false);
+                       bool verify_mode = false,
+                       bool greedy_verify = false);
     bool rollback_verify_state(uint32_t accepted,
                                int32_t base_pos,
                                int32_t base_prev1,
@@ -173,7 +180,7 @@ private:
     void* ev_a_{nullptr};
     void* ev_b_{nullptr};
     bool profile_{false};
-    uint32_t spec_window_{6};
+    uint32_t spec_window_{8};
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;
@@ -186,6 +193,7 @@ private:
     uint64_t state_zero_bytes_{0};
     uint64_t gdn_state_total_bytes_{0};
     uint64_t small_state_bytes_{0};
+    uint64_t small_snap_stride_bytes_{0};
     uint8_t* d_state_base_{nullptr};
     uint8_t* d_small_state_base_{nullptr};
     std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_state_{};
@@ -343,6 +351,9 @@ private:
     std::vector<int32_t> slot_to_expert_;
     std::vector<uint8_t> slot_ref_bit_;
     std::vector<uint8_t> miss_seen_bit_;  // 2-hit admission filter once cache is full (stops cold memcpy thrash!)
+    std::vector<float> expert_lrfu_;      // Aging LRFU priority score per expert (decayed by 0.96x every 32 steps)
+    std::vector<double> expert_session_hits_;  // Cumulative session hits for warm-profile learning
+    uint64_t lrfu_step_counter_{0};
     uint32_t free_slot_cursor_{0};
     uint32_t clock_hand_{0};
 
