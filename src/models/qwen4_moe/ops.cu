@@ -666,6 +666,13 @@ __device__ __forceinline__ void quantize_256_i8_group64(const float val,
     }
 }
 
+__device__ __forceinline__ const uint8_t* kv_layer_page_ro(QsaKvView kv, uint32_t page_id) {
+    return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * QsaKvView::kLayerStride;
+}
+__device__ __forceinline__ uint8_t* kv_layer_page_rw(QsaKvView kv, uint32_t page_id) {
+    return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * QsaKvView::kLayerStride;
+}
+
 // Grid: (h_q + h_kv + h_kv), Block: 256.
 // Blocks 0..h_q-1: Q extract + RMSNorm + partial RoPE -> q_out[h, d].
 // Blocks h_q..h_q+h_kv-1: K RMSNorm + partial RoPE -> INT8 k_cache[pos, kh].
@@ -686,7 +693,8 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
                                             uint32_t head_dim,
                                             uint32_t n_rot,
                                             float eps,
-                                            float theta_scale) {
+                                            float theta_scale,
+                                            QsaKvView kv) {
     const uint32_t bid = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     __shared__ float buf[256];
@@ -725,6 +733,13 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
 
         if (is_q) {
             q_out[static_cast<size_t>(h) * head_dim + tid] = val;
+        } else if (kv.pages != nullptr) {
+            const uint32_t upos = static_cast<uint32_t>(pos);
+            uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
+            const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
+            quantize_256_i8_group64(val, tid,
+                                    reinterpret_cast<int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim,
+                                    reinterpret_cast<uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u);
         } else {
             const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
             quantize_256_i8_group64(val, tid, k_cache + row_idx * head_dim, k_scales + row_idx * 4u);
@@ -732,8 +747,17 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
     } else {
         const uint32_t h = bid - (h_q + h_kv);
         const float val = v_in[static_cast<size_t>(h) * head_dim + tid];
-        const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
-        quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
+        if (kv.pages != nullptr) {
+            const uint32_t upos = static_cast<uint32_t>(pos);
+            uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
+            const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
+            quantize_256_i8_group64(val, tid,
+                                    reinterpret_cast<int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim,
+                                    reinterpret_cast<uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u);
+        } else {
+            const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
+            quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
+        }
     }
 }
 
@@ -754,7 +778,8 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
                                                    uint32_t head_dim,
                                                    uint32_t n_rot,
                                                    float eps,
-                                                   float theta_scale) {
+                                                   float theta_scale,
+                                                   QsaKvView kv) {
     const uint32_t bid = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -799,6 +824,13 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
 
         if (is_q) {
             q_out[static_cast<size_t>(h) * head_dim + tid] = val;
+        } else if (kv.pages != nullptr) {
+            const uint32_t upos = static_cast<uint32_t>(pos);
+            uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
+            const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
+            quantize_256_i8_group64(val, tid,
+                                    reinterpret_cast<int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim,
+                                    reinterpret_cast<uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u);
         } else {
             const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
             quantize_256_i8_group64(val, tid, k_cache + row_idx * head_dim, k_scales + row_idx * 4u);
@@ -806,8 +838,17 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
     } else {
         const uint32_t h = bid - (h_q + h_kv);
         const float val = v_in[static_cast<size_t>(h) * head_dim + tid];
-        const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
-        quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
+        if (kv.pages != nullptr) {
+            const uint32_t upos = static_cast<uint32_t>(pos);
+            uint8_t* pg = kv_layer_page_rw(kv, upos >> QsaKvView::kPageShift);
+            const size_t row_idx = static_cast<size_t>(upos & QsaKvView::kPageMask) * h_kv + h;
+            quantize_256_i8_group64(val, tid,
+                                    reinterpret_cast<int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim,
+                                    reinterpret_cast<uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u);
+        } else {
+            const size_t row_idx = static_cast<size_t>(pos) * h_kv + h;
+            quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
+        }
     }
 }
 
@@ -826,7 +867,8 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                                                    float theta_scale,
                                                    uint8_t* __restrict__ snap_base,
                                                    uint64_t snap_stride_bytes,
-                                                   uint64_t idx_tail_small_off_bytes) {
+                                                   uint64_t idx_tail_small_off_bytes,
+                                                   QsaKvView kv) {
     const uint32_t d = threadIdx.x;
     if (d >= idx_dim) return;
     float t0 = tail[d];
@@ -865,7 +907,13 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                 const float z = normed[pair + half_rot];
                 y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
             }
-            pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
+            if (kv.pages != nullptr) {
+                uint8_t* pg = kv_layer_page_rw(kv, b >> QsaKvView::kPageIdxShift);
+                float* pk = reinterpret_cast<float*>(pg + QsaKvView::kIdxPoolOff);
+                pk[static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim + d] = y;
+            } else {
+                pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
+            }
             __syncthreads();
         }
         if (snap_base != nullptr && (step + 1u) < batch) {
@@ -890,7 +938,8 @@ __global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
                                             uint32_t idx_dim,
                                             uint32_t n_rot,
                                             float eps,
-                                            float theta_scale) {
+                                            float theta_scale,
+                                            QsaKvView kv) {
     const uint32_t d = threadIdx.x;
     if (d >= idx_dim) return;
     const uint32_t slot = static_cast<uint32_t>(pos) & 3u;
@@ -927,7 +976,13 @@ __global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
         const float z = normed[pair + half_rot];
         y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
     }
-    pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
+    if (kv.pages != nullptr) {
+        uint8_t* pg = kv_layer_page_rw(kv, b >> QsaKvView::kPageIdxShift);
+        float* pk = reinterpret_cast<float*>(pg + QsaKvView::kIdxPoolOff);
+        pk[static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim + d] = y;
+    } else {
+        pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
+    }
 }
 
 // Normalize idx_q [4, 128] + RoPE(pos) and compute ReLU-sum scores across all n_blocks completed blocks.
@@ -941,16 +996,16 @@ __global__ void qsa_indexer_score_kernel(const float* __restrict__ q_raw,
                                          uint32_t idx_dim,
                                          uint32_t n_rot,
                                          float eps,
-                                         float theta_scale) {
-    // Block 0 normalizes & rotates Q? Even cleaner: each block computes Q? No, just do a 4-block tiny prep or compute per block:
-    // Actually 4x128 Q is tiny — normalize in shared memory once? No, 4 blocks prep kernel is cleaner and zero redundant work!
-    // Wait: we'll run a tiny 4-block prep kernel into block_scores's tail or stack? No, let's pass q_rot in shared?
-    // Even simpler: each block loads already-rotated q_rot (4 x 128 = 512 floats) -> 100% L1-cached!
+                                         float theta_scale,
+                                         QsaKvView kv) {
     const uint32_t b = blockIdx.x;
     if (b >= n_blocks) return;
     const uint32_t wid = threadIdx.x >> 5;  // 0..3 = indexer query head
     const uint32_t lane = threadIdx.x & 31u;
-    const float* pk = pooled_k + static_cast<size_t>(b) * idx_dim;
+    const float* pk = (kv.pages != nullptr)
+        ? (reinterpret_cast<const float*>(kv_layer_page_ro(kv, b >> QsaKvView::kPageIdxShift) + QsaKvView::kIdxPoolOff) +
+           static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim)
+        : (pooled_k + static_cast<size_t>(b) * idx_dim);
     const float* qh = q_raw + static_cast<size_t>(wid) * idx_dim;  // already normed+rotated!
 
     float acc = 0.0f;
@@ -1109,7 +1164,8 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
                                                  uint32_t idx_dim,
                                                  uint32_t n_rot,
                                                  float eps,
-                                                 float theta_scale) {
+                                                 float theta_scale,
+                                                 QsaKvView kv) {
     const uint32_t step = blockIdx.x;
     const int32_t cur_pos = base_pos + static_cast<int32_t>(step);
     const uint32_t seq_len = static_cast<uint32_t>(cur_pos + 1);
@@ -1164,7 +1220,10 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
 
     // 2. Score all `n_blocks` pooled keys across 8 warps (reads pooled_k ONCE per block for all 4 Q heads!)
     for (uint32_t b = wid; b < n_blocks; b += 8u) {
-        const float* pk = pooled_k + static_cast<size_t>(b) * idx_dim;
+        const float* pk = (kv.pages != nullptr)
+            ? (reinterpret_cast<const float*>(kv_layer_page_ro(kv, b >> QsaKvView::kPageIdxShift) + QsaKvView::kIdxPoolOff) +
+               static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim)
+            : (pooled_k + static_cast<size_t>(b) * idx_dim);
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint32_t k = lane; k < idx_dim; k += 32u) {
             const float kv = pk[k];
@@ -1267,7 +1326,8 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
                                                int32_t n_cells,
                                                uint32_t h_q,
                                                uint32_t h_kv,
-                                               uint32_t head_dim) {
+                                               uint32_t head_dim,
+                                               QsaKvView kv) {
     const uint32_t qh = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;    // 0..7 (8 warps split the KV sequence!)
@@ -1289,11 +1349,29 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
     // ZERO __syncthreads() inside this entire loop!
     for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
         const int32_t t = (selected_cells != nullptr) ? selected_cells[idx] : idx;
-        const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
-        const float k_sc = f16_to_f32(k_scales[row_idx * 4u + grp]);
+        const int8_t* k_row_ptr;
+        const uint16_t* ks_ptr;
+        const int8_t* v_row_ptr;
+        const uint16_t* vs_ptr;
+        if (kv.pages != nullptr) {
+            const uint32_t ut = static_cast<uint32_t>(t);
+            const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+            const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
+            k_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim;
+            ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u;
+            v_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim;
+            vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u;
+        } else {
+            const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
+            k_row_ptr = k_cache + row_idx * head_dim;
+            ks_ptr = k_scales + row_idx * 4u;
+            v_row_ptr = v_cache + row_idx * head_dim;
+            vs_ptr = v_scales + row_idx * 4u;
+        }
+        const float k_sc = f16_to_f32(ks_ptr[grp]);
 
         // Coalesced 8-byte (int2) load of 8 int8 K values!
-        const int2 kb = *reinterpret_cast<const int2*>(k_cache + row_idx * head_dim + d0);
+        const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
         const int32_t k0 = kb.x;
         const int32_t k1 = kb.y;
         float dot = 0.0f;
@@ -1312,8 +1390,8 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
         const float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         const float exp_cur = expf(score - new_max);
 
-        const float v_sc = f16_to_f32(v_scales[row_idx * 4u + grp]) * exp_cur;
-        const int2 vb = *reinterpret_cast<const int2*>(v_cache + row_idx * head_dim + d0);
+        const float v_sc = f16_to_f32(vs_ptr[grp]) * exp_cur;
+        const int2 vb = *reinterpret_cast<const int2*>(v_row_ptr + d0);
         const int32_t v0 = vb.x;
         const int32_t v1 = vb.y;
         o0 = fmaf(static_cast<float>(static_cast<int8_t>(v0 & 0xFF)), v_sc, o0 * exp_old);
@@ -1380,7 +1458,8 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
                                                       uint32_t h_kv,
                                                       uint32_t head_dim,
                                                       const int32_t* __restrict__ selected_cells_batch,
-                                                      int32_t budget) {
+                                                      int32_t budget,
+                                                      QsaKvView kv) {
     const uint32_t qh = blockIdx.x;
     const uint32_t step = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -1406,9 +1485,27 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
 
     for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
         const int32_t t = (sel != nullptr) ? sel[idx] : idx;
-        const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
-        const float k_sc = f16_to_f32(k_scales[row_idx * 4u + grp]);
-        const int2 kb = *reinterpret_cast<const int2*>(k_cache + row_idx * head_dim + d0);
+        const int8_t* k_row_ptr;
+        const uint16_t* ks_ptr;
+        const int8_t* v_row_ptr;
+        const uint16_t* vs_ptr;
+        if (kv.pages != nullptr) {
+            const uint32_t ut = static_cast<uint32_t>(t);
+            const uint8_t* pg = kv_layer_page_ro(kv, ut >> QsaKvView::kPageShift);
+            const size_t row_idx = static_cast<size_t>(ut & QsaKvView::kPageMask) * h_kv + kh;
+            k_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kKDataOff) + row_idx * head_dim;
+            ks_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kKScaleOff) + row_idx * 4u;
+            v_row_ptr = reinterpret_cast<const int8_t*>(pg + QsaKvView::kVDataOff) + row_idx * head_dim;
+            vs_ptr = reinterpret_cast<const uint16_t*>(pg + QsaKvView::kVScaleOff) + row_idx * 4u;
+        } else {
+            const size_t row_idx = static_cast<size_t>(t) * h_kv + kh;
+            k_row_ptr = k_cache + row_idx * head_dim;
+            ks_ptr = k_scales + row_idx * 4u;
+            v_row_ptr = v_cache + row_idx * head_dim;
+            vs_ptr = v_scales + row_idx * 4u;
+        }
+        const float k_sc = f16_to_f32(ks_ptr[grp]);
+        const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
         const int32_t k0 = kb.x;
         const int32_t k1 = kb.y;
         float dot = 0.0f;
@@ -1427,8 +1524,8 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
         const float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
         const float exp_cur = expf(score - new_max);
 
-        const float v_sc = f16_to_f32(v_scales[row_idx * 4u + grp]) * exp_cur;
-        const int2 vb = *reinterpret_cast<const int2*>(v_cache + row_idx * head_dim + d0);
+        const float v_sc = f16_to_f32(vs_ptr[grp]) * exp_cur;
+        const int2 vb = *reinterpret_cast<const int2*>(v_row_ptr + d0);
         const int32_t v0 = vb.x;
         const int32_t v1 = vb.y;
         o0 = fmaf(static_cast<float>(static_cast<int8_t>(v0 & 0xFF)), v_sc, o0 * exp_old);
@@ -1828,23 +1925,23 @@ bool qsa_prep_qkv_rope_i8(const float* q_full_dev, const float* k_in_dev, const 
                           int8_t* k_cache_i8_dev, uint16_t* k_scales_f16_dev,
                           int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev, int32_t pos,
                           uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
-                          float eps, double rope_theta, void* stream, std::string& err) {
+                          float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
     const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
     qsa_prep_qkv_rope_i8_kernel<<<h_q + 2u * h_kv, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
         k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale);
+        pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv);
     return check_launch("qsa_prep_qkv_rope_i8", err);
 }
 
 bool qsa_indexer_append_k(const float* idx_k_raw_dev, const float* idx_k_ln_dev,
                           float* idx_tail_3x128_dev, float* idx_pooled_k_dev,
                           int32_t pos, uint32_t idx_dim, uint32_t n_rot,
-                          float eps, double rope_theta, void* stream, std::string& err) {
+                          float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
     const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
     qsa_indexer_append_k_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_k_raw_dev, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
-        pos, idx_dim, n_rot, eps, theta_scale);
+        pos, idx_dim, n_rot, eps, theta_scale, kv);
     return check_launch("qsa_indexer_append_k", err);
 }
 
@@ -1852,7 +1949,7 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
                         const float* idx_pooled_k_dev, float* block_scores_dev,
                         int32_t* out_cells_dev, int32_t pos, int32_t budget,
                         uint32_t idx_heads, uint32_t idx_dim, uint32_t n_rot,
-                        float eps, double rope_theta, void* stream, std::string& err) {
+                        float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
     const uint32_t seq_len = static_cast<uint32_t>(pos + 1);
     const uint32_t n_blocks = seq_len >> 2;
     const uint32_t tail_len = seq_len & 3u;
@@ -1860,8 +1957,6 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
     const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
     auto cs = static_cast<cudaStream_t>(stream);
 
-    // Scratch space for rotated idx_q [4 * 128] sits right past block_scores[n_blocks] (or reuse caller's buffer?
-    // Caller allocates block_scores_dev with max_blocks + 512 floats so q_rot sits safely at block_scores_dev + n_blocks!).
     float* q_rot_dev = block_scores_dev + ((n_blocks + 63u) & ~63u);
     qsa_indexer_prep_q_kernel<<<idx_heads, idx_dim, 0, cs>>>(
         idx_q_raw_dev, idx_q_ln_dev, q_rot_dev, pos, idx_dim, n_rot, eps, theta_scale);
@@ -1869,7 +1964,7 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
 
     qsa_indexer_score_kernel<<<n_blocks, 128u, 0, cs>>>(
         q_rot_dev, idx_q_ln_dev, idx_pooled_k_dev, block_scores_dev,
-        pos, n_blocks, idx_dim, n_rot, eps, theta_scale);
+        pos, n_blocks, idx_dim, n_rot, eps, theta_scale, kv);
     if (!check_launch("qsa_indexer_score", err)) return false;
 
     qsa_indexer_topk_cells_kernel<<<1u, 256u, 0, cs>>>(
@@ -1881,10 +1976,11 @@ bool qsa_gqa_decode_i8_gated(const float* q_dev, const int8_t* k_cache_i8_dev,
                              const uint16_t* k_scales_f16_dev, const int8_t* v_cache_i8_dev,
                              const uint16_t* v_scales_f16_dev, const float* q_full_dev,
                              const int32_t* selected_cells_dev, float* out_dev, int32_t n_cells,
-                             uint32_t h_q, uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err) {
+                             uint32_t h_q, uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err,
+                             QsaKvView kv) {
     qsa_gqa_decode_i8_gated_kernel<<<h_q, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        q_full_dev, selected_cells_dev, out_dev, n_cells, h_q, h_kv, head_dim);
+        q_full_dev, selected_cells_dev, out_dev, n_cells, h_q, h_kv, head_dim, kv);
     return check_launch("qsa_gqa_decode_i8_gated", err);
 }
 
@@ -1894,13 +1990,13 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                                  int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev,
                                  int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv,
                                  uint32_t head_dim, uint32_t n_rot, float eps, double rope_theta,
-                                 void* stream, std::string& err) {
+                                 void* stream, std::string& err, QsaKvView kv) {
     if (batch == 0) return true;
     const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
     qsa_prep_qkv_rope_i8_window_kernel<<<dim3(h_q + 2u * h_kv, batch), head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
         k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale);
+        base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv);
     return check_launch("qsa_prep_qkv_rope_i8_window", err);
 }
 
@@ -1909,13 +2005,13 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                                  int32_t base_pos, uint32_t batch, uint32_t idx_dim, uint32_t n_rot,
                                  float eps, double rope_theta, uint8_t* snap_base_dev,
                                  uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes,
-                                 void* stream, std::string& err) {
+                                 void* stream, std::string& err, QsaKvView kv) {
     if (batch == 0) return true;
     const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
     qsa_indexer_append_k_window_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
         base_pos, batch, idx_dim, n_rot, eps, theta_scale,
-        snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes);
+        snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, kv);
     return check_launch("qsa_indexer_append_k_window", err);
 }
 
@@ -1935,13 +2031,14 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                float eps,
                                double rope_theta,
                                void* stream,
-                               std::string& err) {
+                               std::string& err,
+                               QsaKvView kv) {
     if (batch == 0) return true;
     const float theta_scale = std::pow(static_cast<float>(rope_theta), -2.0f / static_cast<float>(n_rot));
     qsa_indexer_select_window_kernel<<<batch, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
         block_scores_batch_dev, scores_stride, out_cells_batch_dev,
-        base_pos, budget, idx_heads, idx_dim, n_rot, eps, theta_scale);
+        base_pos, budget, idx_heads, idx_dim, n_rot, eps, theta_scale, kv);
     return check_launch("qsa_indexer_select_window", err);
 }
 
@@ -1951,11 +2048,12 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                                     float* out_dev, int32_t base_pos, uint32_t batch,
                                     uint32_t h_q, uint32_t h_kv, uint32_t head_dim,
                                     void* stream, std::string& err,
-                                    const int32_t* selected_cells_batch, int32_t budget) {
+                                    const int32_t* selected_cells_batch, int32_t budget,
+                                    QsaKvView kv) {
     if (batch == 0) return true;
     qsa_gqa_decode_i8_gated_window_kernel<<<dim3(h_q, batch), head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget);
+        q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv);
     return check_launch("qsa_gqa_decode_i8_gated_window", err);
 }
 

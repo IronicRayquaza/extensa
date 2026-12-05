@@ -221,9 +221,33 @@ bool gdn_out_norm_gate(const float* attn_dev,
                        uint32_t batch = 1);
 
 // Lossless INT8 KV cache cell: 256 int8 values + 4 FP16 scales (one per 64 dims) = 264 bytes/head.
-// Layout per QSA layer:
-//   data:   int8_t  [max_ctx, h_kv, 256]
-//   scales: uint16_t[max_ctx, h_kv, 4]   (IEEE FP16 scales)
+// Phase 8 Elastic Demand-Paged KV + Indexer Layout (1,024 tokens per page across all 10 QSA layers):
+//   Per QSA layer per page:
+//     K_i8:       1024 * 2 * 256       =   524,288 B  (off 0)
+//     K_scales:   1024 * 2 * 4 * 2     =    16,384 B  (off 524,288)
+//     V_i8:       1024 * 2 * 256       =   524,288 B  (off 540,672)
+//     V_scales:   1024 * 2 * 4 * 2     =    16,384 B  (off 1,064,960)
+//     idx_pooled: 256 * 128 * 4        =   131,072 B  (off 1,081,344)
+//   Per-layer stride: 1,212,416 B (1,184 KiB); 10 QSA layers = 12,124,160 B (11.56 MiB <= 7 expert slots!).
+// When kv.pages == nullptr, QSA kernels fall back to legacy flat buffers (used by standalone unit tests).
+struct QsaKvView {
+    static constexpr uint32_t kPageShift = 10u;
+    static constexpr uint32_t kPageTokens = 1u << kPageShift;       // 1,024 tokens / page
+    static constexpr uint32_t kPageMask = kPageTokens - 1u;         // 1,023
+    static constexpr uint32_t kPageIdxShift = kPageShift - 2u;      // 8 (256 pooled-k blocks / page)
+    static constexpr uint32_t kPageIdxMask = (1u << kPageIdxShift) - 1u;
+    static constexpr uint64_t kKDataOff = 0ull;
+    static constexpr uint64_t kKScaleOff = 524288ull;
+    static constexpr uint64_t kVDataOff = 540672ull;
+    static constexpr uint64_t kVScaleOff = 1064960ull;
+    static constexpr uint64_t kIdxPoolOff = 1081344ull;
+    static constexpr uint64_t kLayerStride = 1212416ull;
+    static constexpr uint64_t kPageBytes = 10ull * kLayerStride;    // 12,124,160 B
+    static constexpr uint32_t kSlotsPerPage = 7u;                   // 7 * 1,769,728 = 12,388,096 B
+
+    uint8_t* const* pages{nullptr};
+    uint32_t layer_idx{0};
+};
 
 // QSA prep: extract Q from q_full [h_q, 2, head_dim], RMSNorm Q & K, apply partial RoPE (n_rot=64),
 // quantize K and V to lossless INT8 (scale per 64) and write into KV cache at slot `pos`.
@@ -245,7 +269,8 @@ bool qsa_prep_qkv_rope_i8(const float* q_full_dev,
                           float eps,
                           double rope_theta,
                           void* stream,
-                          std::string& err);
+                          std::string& err,
+                          QsaKvView kv = {});
 
 // QSA MQA Indexer key append: pools every 4 raw indexer keys [128] -> mean -> RMSNorm -> RoPE(4*b) -> pooled_k[b, 128].
 bool qsa_indexer_append_k(const float* idx_k_raw_dev,
@@ -258,7 +283,8 @@ bool qsa_indexer_append_k(const float* idx_k_raw_dev,
                           float eps,
                           double rope_theta,
                           void* stream,
-                          std::string& err);
+                          std::string& err,
+                          QsaKvView kv = {});
 
 // QSA MQA Indexer score & select top-K blocks when seq_len > budget (2048):
 //   Normalizes idx_q [4, 128] + RoPE(pos), computes ReLU-sum block scores over all n_blocks = seq_len / 4,
@@ -276,7 +302,8 @@ bool qsa_indexer_select(const float* idx_q_raw_dev,
                         float eps,
                         double rope_theta,
                         void* stream,
-                        std::string& err);
+                        std::string& err,
+                        QsaKvView kv = {});
 
 // Exact causal GQA decode over INT8 KV cache + fused sigmoid output gate from q_full[h, 1, d].
 // If selected_cells_dev == nullptr, attends to all cells [0, seq_len).
@@ -294,7 +321,8 @@ bool qsa_gqa_decode_i8_gated(const float* q_dev,
                              uint32_t h_kv,
                              uint32_t head_dim,
                              void* stream,
-                             std::string& err);
+                             std::string& err,
+                             QsaKvView kv = {});
 
 // Batched QSA prep across `batch` tokens in ONE launch: writes q_out[t, h_q, head_dim] and appends K/V at base_pos+t.
 bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
@@ -316,7 +344,8 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  float eps,
                                  double rope_theta,
                                  void* stream,
-                                 std::string& err);
+                                 std::string& err,
+                                 QsaKvView kv = {});
 
 // Batched QSA MQA Indexer key append across `batch` tokens in ONE launch (+ inline verify idx_tail snapshot!).
 bool qsa_indexer_append_k_window(const float* idx_qk_dev,
@@ -335,7 +364,8 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev,
                                  uint64_t snap_stride_bytes,
                                  uint64_t idx_tail_small_off_bytes,
                                  void* stream,
-                                 std::string& err);
+                                 std::string& err,
+                                 QsaKvView kv = {});
 
 // Batched QSA MQA Indexer score & select top-K blocks across `batch` tokens in ONE launch!
 // For each token t in [0..batch-1] with cur_pos = base_pos + t: if cur_pos + 1 > budget,
@@ -356,7 +386,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                float eps,
                                double rope_theta,
                                void* stream,
-                               std::string& err);
+                               std::string& err,
+                               QsaKvView kv = {});
 
 // Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens.
 // Supports both dense (selected_cells_batch == nullptr or seq_len <= budget) and sparse (seq_len > budget)!
@@ -375,7 +406,8 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     void* stream,
                                     std::string& err,
                                     const int32_t* selected_cells_batch = nullptr,
-                                    int32_t budget = 0);
+                                    int32_t budget = 0,
+                                    QsaKvView kv = {});
 
 // MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,

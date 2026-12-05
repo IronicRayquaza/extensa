@@ -1089,6 +1089,136 @@ void test_phase6_kernels() {
     }
 }
 
+void test_phase8_elastic_paged_kv() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using KV = kernels::QsaKvView;
+    std::string err;
+    // Verify bit-exact parity between flat QSA KV+indexer and 3-page hybrid VRAM + GPU-mapped pinned host RAM
+    // across 2,060 tokens (crossing both 1,024-token page boundaries and the 2,048 sparse indexer budget!).
+    constexpr uint32_t kTotalToks = 2060u;
+    constexpr uint32_t kPages = 3u;
+    constexpr uint32_t kLayerIdx = 3u;
+    constexpr uint32_t h_q = 16u, h_kv = 2u, head_dim = 256u, n_rot = 64u;
+    constexpr uint32_t idx_h = 4u, idx_d = 128u, idx_proj = (idx_h + 1u) * idx_d;
+    constexpr int32_t budget = 2048;
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(96ull << 20, err), err.c_str());
+
+    // 2 VRAM pages (pages 0 & 2) + 1 GPU-mapped pinned host RAM page (page 1)!
+    auto* d_pg0 = static_cast<uint8_t*>(arena.alloc(KV::kPageBytes, 256));
+    auto* d_pg2 = static_cast<uint8_t*>(arena.alloc(KV::kPageBytes, 256));
+    void* h_pg1 = nullptr;
+    void* d_pg1_void = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_alloc_pinned_mapped(h_pg1, d_pg1_void, KV::kPageBytes, err), err.c_str());
+    auto* d_pg1 = static_cast<uint8_t*>(d_pg1_void);
+    uint8_t* h_ptrs[kPages] = {d_pg0, d_pg1, d_pg2};
+    auto** d_ptrs = static_cast<uint8_t**>(arena.alloc(kPages * sizeof(uint8_t*), 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptrs, h_ptrs, sizeof(h_ptrs), err), err.c_str());
+    KV kv{d_ptrs, kLayerIdx};
+
+    // Legacy flat buffers for exact reference
+    const uint32_t max_blk = kTotalToks / 4u + 4u;
+    auto* d_fk = static_cast<int8_t*>(arena.alloc(static_cast<uint64_t>(kTotalToks) * h_kv * head_dim, 256));
+    auto* d_fks = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(kTotalToks) * h_kv * 4u * 2u, 256));
+    auto* d_fv = static_cast<int8_t*>(arena.alloc(static_cast<uint64_t>(kTotalToks) * h_kv * head_dim, 256));
+    auto* d_fvs = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(kTotalToks) * h_kv * 4u * 2u, 256));
+    auto* d_fpk = static_cast<float*>(arena.alloc(static_cast<uint64_t>(max_blk) * idx_d * 4u, 256));
+
+    auto* d_qn = static_cast<float*>(arena.alloc(head_dim * 4u, 256));
+    auto* d_kn = static_cast<float*>(arena.alloc(head_dim * 4u, 256));
+    auto* d_iqn = static_cast<float*>(arena.alloc(idx_d * 4u, 256));
+    auto* d_ikn = static_cast<float*>(arena.alloc(idx_d * 4u, 256));
+    auto* d_tail_f = static_cast<float*>(arena.alloc(3u * idx_d * 4u, 256));
+    auto* d_tail_p = static_cast<float*>(arena.alloc(3u * idx_d * 4u, 256));
+    EXTENSA_ASSERT_MSG(cuda_memset_zero(d_tail_f, 3u * idx_d * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_memset_zero(d_tail_p, 3u * idx_d * 4u, err), err.c_str());
+
+    std::vector<float> ones_h(head_dim, 1.0f), ones_i(idx_d, 1.0f);
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qn, ones_h.data(), head_dim * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_kn, ones_h.data(), head_dim * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_iqn, ones_i.data(), idx_d * 4u, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ikn, ones_i.data(), idx_d * 4u, err), err.c_str());
+
+    constexpr uint32_t kChunk = 256u;
+    auto* d_qf = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kChunk) * h_q * 2u * head_dim * 4u, 256));
+    auto* d_ki = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kChunk) * h_kv * head_dim * 4u, 256));
+    auto* d_vi = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kChunk) * h_kv * head_dim * 4u, 256));
+    auto* d_iqk = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kChunk) * idx_proj * 4u, 256));
+    auto* d_qo = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kChunk) * h_q * head_dim * 4u, 256));
+    auto* d_out_f = static_cast<float*>(arena.alloc(8ull * h_q * head_dim * 4u, 256));
+    auto* d_out_p = static_cast<float*>(arena.alloc(8ull * h_q * head_dim * 4u, 256));
+    const uint32_t s_stride = max_blk + 16u;
+    auto* d_sc = static_cast<float*>(arena.alloc(8ull * s_stride * 4u, 256));
+    auto* d_cells_f = static_cast<int32_t*>(arena.alloc(8ull * budget * 4u, 256));
+    auto* d_cells_p = static_cast<int32_t*>(arena.alloc(8ull * budget * 4u, 256));
+
+    std::mt19937 rng(20261205);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> h_qf(kChunk * h_q * 2u * head_dim), h_ki(kChunk * h_kv * head_dim),
+        h_vi(kChunk * h_kv * head_dim), h_iqk(kChunk * idx_proj);
+
+    for (uint32_t pos = 0; pos < kTotalToks; pos += kChunk) {
+        const uint32_t tc = std::min<uint32_t>(kChunk, kTotalToks - pos);
+        for (size_t i = 0; i < tc * h_q * 2u * head_dim; ++i) h_qf[i] = dist(rng);
+        for (size_t i = 0; i < tc * h_kv * head_dim; ++i) { h_ki[i] = dist(rng); h_vi[i] = dist(rng); }
+        for (size_t i = 0; i < tc * idx_proj; ++i) h_iqk[i] = dist(rng);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qf, h_qf.data(), tc * h_q * 2u * head_dim * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ki, h_ki.data(), tc * h_kv * head_dim * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_vi, h_vi.data(), tc * h_kv * head_dim * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_iqk, h_iqk.data(), tc * idx_proj * 4u, err), err.c_str());
+
+        // Populate flat reference
+        EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
+            d_qf, d_ki, d_vi, d_qn, d_kn, d_qo, d_fk, d_fks, d_fv, d_fvs,
+            static_cast<int32_t>(pos), tc, h_q, h_kv, head_dim, n_rot, 1e-6f, 1e7, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_append_k_window(
+            d_iqk, idx_proj, idx_h * idx_d, d_ikn, d_tail_f, d_fpk,
+            static_cast<int32_t>(pos), tc, idx_d, n_rot, 1e-6f, 1e7, nullptr, 0, 0, nullptr, err), err.c_str());
+
+        // Populate paged (VRAM pg0 + Host-Mapped pg1 + VRAM pg2!)
+        EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
+            d_qf, d_ki, d_vi, d_qn, d_kn, d_qo, nullptr, nullptr, nullptr, nullptr,
+            static_cast<int32_t>(pos), tc, h_q, h_kv, head_dim, n_rot, 1e-6f, 1e7, nullptr, err, kv), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_append_k_window(
+            d_iqk, idx_proj, idx_h * idx_d, d_ikn, d_tail_p, nullptr,
+            static_cast<int32_t>(pos), tc, idx_d, n_rot, 1e-6f, 1e7, nullptr, 0, 0, nullptr, err, kv), err.c_str());
+
+        if (pos + tc == kTotalToks) {
+            // Run 6-token sparse verify window right past 2,048 (positions 2054..2059)!
+            constexpr uint32_t W = 6u;
+            const uint32_t base_off = tc - W;
+            const int32_t base_p = static_cast<int32_t>(kTotalToks - W);
+            EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
+                d_iqk + base_off * idx_proj, idx_proj, d_iqn, d_fpk, d_sc, s_stride, d_cells_f,
+                base_p, W, budget, idx_h, idx_d, n_rot, 1e-6f, 1e7, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                d_qo + base_off * h_q * head_dim, d_fk, d_fks, d_fv, d_fvs,
+                d_qf + base_off * h_q * 2u * head_dim, d_out_f, base_p, W, h_q, h_kv, head_dim,
+                nullptr, err, d_cells_f, budget), err.c_str());
+
+            EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
+                d_iqk + base_off * idx_proj, idx_proj, d_iqn, nullptr, d_sc, s_stride, d_cells_p,
+                base_p, W, budget, idx_h, idx_d, n_rot, 1e-6f, 1e7, nullptr, err, kv), err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                d_qo + base_off * h_q * head_dim, nullptr, nullptr, nullptr, nullptr,
+                d_qf + base_off * h_q * 2u * head_dim, d_out_p, base_p, W, h_q, h_kv, head_dim,
+                nullptr, err, d_cells_p, budget, kv), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+            std::vector<float> hf(W * h_q * head_dim), hp(W * h_q * head_dim);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(hf.data(), d_out_f, hf.size() * 4u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(hp.data(), d_out_p, hp.size() * 4u, err), err.c_str());
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < hf.size(); ++i) max_diff = std::max(max_diff, std::fabs(hf[i] - hp[i]));
+            std::printf("[PASS] phase8_elastic_paged_kv (2060 tok, VRAM+MappedHost, sparse W=6, max_diff=%.2e)\n", max_diff);
+            EXTENSA_ASSERT(max_diff == 0.0f);
+        }
+    }
+    cuda_free_pinned_small(h_pg1);
+}
+
 }  // namespace
 
 int main() {
@@ -1097,6 +1227,7 @@ int main() {
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
     test_phase6_kernels();
+    test_phase8_elastic_paged_kv();
     test_real_qwen4_metadata_and_tokenizer();
     std::printf("ALL EXTENSA UNIT TESTS PASSED!\n");
     return 0;

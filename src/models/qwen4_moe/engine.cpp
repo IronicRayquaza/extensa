@@ -71,6 +71,21 @@ void Qwen4Engine::release() {
         cuda_free_pinned_small(h_mega_pinned_);
         h_mega_pinned_ = nullptr;
     }
+    for (auto& pm : kv_pages_) {
+        if (pm.host_ptr) {
+            cuda_free_pinned_small(pm.host_ptr);
+            pm.host_ptr = nullptr;
+        }
+    }
+    kv_pages_.clear();
+    for (auto& pr : free_host_kv_pool_) {
+        if (pr.first) cuda_free_pinned_small(pr.first);
+    }
+    free_host_kv_pool_.clear();
+    allocated_kv_pages_ = 0;
+    vram_kv_pages_ = 0;
+    active_expert_slots_ = 0;
+    ckpts_.clear();
     runtime_vram_.release();
     w_ = nullptr;
     drafter_ = nullptr;
@@ -109,9 +124,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     const uint64_t idx_tail_per_layer = 3ull * S::kIdxHeadDim * sizeof(float);
 
     const uint64_t max_blocks = (static_cast<uint64_t>(max_ctx_) + S::kIdxCompressRatio - 1u) / S::kIdxCompressRatio + 2u;
-    const uint64_t qsa_kv_data_per_layer = static_cast<uint64_t>(max_ctx_) * S::kQsaKvHeads * S::kQsaHeadDim;
-    const uint64_t qsa_kv_scales_per_layer = static_cast<uint64_t>(max_ctx_) * S::kQsaKvHeads * 4u * sizeof(uint16_t);
-    const uint64_t idx_pooled_per_layer = max_blocks * S::kIdxHeadDim * sizeof(float);
+    max_kv_pages_ = std::max<uint32_t>(1u, (max_ctx_ + kernels::QsaKvView::kPageTokens - 1u) / kernels::QsaKvView::kPageTokens);
+    if (max_kv_pages_ > 480u) {
+        err = "max_ctx exceeds elastic page table capacity (max 480K tokens)";
+        return false;
+    }
 
     const uint64_t gdn_state_total = S::kNumGdnLayers * align_up(gdn_state_per_layer, 256);
     const uint64_t small_state_total =
@@ -119,18 +136,16 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
         align_up(ple_hist_bytes, 256) +
         S::kNumQsaLayers * align_up(idx_tail_per_layer, 256);
     const uint64_t total_state_bytes = gdn_state_total + small_state_total;
-    const uint64_t total_kv_bytes = S::kNumQsaLayers * (
-        2u * align_up(qsa_kv_data_per_layer, 256) +
-        2u * align_up(qsa_kv_scales_per_layer, 256) +
-        align_up(idx_pooled_per_layer, 256));
+    const uint64_t idx_scores_bytes =
+        align_up(static_cast<uint64_t>(kMaxVerifyWindow) * (max_blocks + 1024u) * sizeof(float), 256);
     const uint64_t verify_extra_bytes = drafter_ ? (
         (kMaxVerifyWindow - 1u) * align_up(small_state_total, 256) +
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
         2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads * sizeof(float), 256) +
         align_up(static_cast<uint64_t>(kMaxVerifyWindow) * S::kVocabSize * sizeof(float), 256) +
         (2ull << 20)) : 0ull;
-    const uint64_t scratch_bytes = (48ull << 20) + verify_extra_bytes;
-    const uint64_t total_runtime = total_state_bytes + total_kv_bytes + scratch_bytes;
+    const uint64_t scratch_bytes = (48ull << 20) + idx_scores_bytes + verify_extra_bytes;
+    const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
 
@@ -158,13 +173,27 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     state_zero_bytes_ = align_up(runtime_vram_.used(), 256);
     small_state_bytes_ = state_zero_bytes_ - gdn_state_total_bytes_;
 
-    // 2. QSA lossless INT8 KV caches + FP32 MQA indexer pooled keys
-    for (uint32_t i = 0; i < S::kNumQsaLayers; ++i) {
-        d_qsa_k_cache_[i] = static_cast<int8_t*>(runtime_vram_.alloc(qsa_kv_data_per_layer, 256));
-        d_qsa_k_scales_[i] = static_cast<uint16_t*>(runtime_vram_.alloc(qsa_kv_scales_per_layer, 256));
-        d_qsa_v_cache_[i] = static_cast<int8_t*>(runtime_vram_.alloc(qsa_kv_data_per_layer, 256));
-        d_qsa_v_scales_[i] = static_cast<uint16_t*>(runtime_vram_.alloc(qsa_kv_scales_per_layer, 256));
-        d_idx_pooled_k_[i] = static_cast<float*>(runtime_vram_.alloc(idx_pooled_per_layer, 256));
+    // 2. Elastic Demand-Paged QSA KV + Indexer page table (0 MiB static KV; borrows 7 tail expert slots per 1K page!)
+    d_kv_page_ptrs_ = static_cast<uint8_t**>(runtime_vram_.alloc(static_cast<uint64_t>(max_kv_pages_) * sizeof(uint8_t*), 256));
+    kv_pages_.assign(max_kv_pages_, KvPageMeta{});
+    allocated_kv_pages_ = 0;
+    vram_kv_pages_ = 0;
+    active_expert_slots_ = w_->expert_cache_slots;
+    {
+        // Universal multi-GPU hot VRAM KV cap:
+        // - Surplus slots above kTotalExperts (e.g. 24-32 GB RTX 5090) give 100% free VRAM KV with 0 expert evictions.
+        // - On 8-16 GB cards, allow ~10% of expert pool (~38K on 8 GB, ~90K on 16 GB) for hot VRAM KV
+        //   (preserving 2K attention sinks + most recent tokens), spilling cold middle pages to mapped pinned RAM.
+        const uint32_t surplus_pages = (w_->expert_cache_slots > S::kTotalExperts)
+            ? ((w_->expert_cache_slots - S::kTotalExperts) / kernels::QsaKvView::kSlotsPerPage)
+            : 0u;
+        const uint32_t borrow_cap_pages = std::max<uint32_t>(
+            4u, std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts) / 80u);
+        vram_kv_page_cap_ = std::min<uint32_t>(max_kv_pages_, surplus_pages + borrow_cap_pages);
+        if (const char* env_vp = std::getenv("EXTENSA_VRAM_KV_PAGES")) {
+            const int v = std::atoi(env_vp);
+            if (v >= 0) vram_kv_page_cap_ = std::min<uint32_t>(max_kv_pages_, static_cast<uint32_t>(v));
+        }
     }
 
     // 3. Activation & logits scratch
@@ -305,6 +334,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     h_g_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 53248);                            // +4096 (1024 B)
     h_g_pair_w_ = reinterpret_cast<float*>(hb + 54272);                                 // +5120 (1024 B)
     h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 32 B
+    h_kv_page_ptrs_ = reinterpret_cast<uint8_t**>(hb + 61696);                          // up to 480 page ptrs (3840 B)
     h_b_ple_fp8_ = hb + 65536;                                                          // 64 KB
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
     h_b_mixed_ = reinterpret_cast<float*>(hb + 262144);                                 // 256 KB
@@ -333,11 +363,122 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     return reset(err);
 }
 
+bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
+    using S = Qwen4A3BShape;
+    using KV = kernels::QsaKvView;
+    const uint32_t needed_pages = std::max<uint32_t>(1u, (needed_tokens + KV::kPageTokens - 1u) / KV::kPageTokens);
+    if (needed_pages <= allocated_kv_pages_) return true;
+    if (needed_pages > max_kv_pages_) {
+        err = "KV page request exceeds max_ctx";
+        return false;
+    }
+
+    // Drain any in-flight LRFU promotions before reclaiming tail expert slots!
+    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    for (auto& ps : promo_ring_) {
+        if (ps.active) {
+            if (ps.vram_slot < active_expert_slots_) {
+                slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
+                expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
+            }
+            ps.active = false;
+        }
+    }
+
+    uint8_t* cache_base = w_->expert_cache_vram.base();
+    while (allocated_kv_pages_ < needed_pages) {
+        const uint32_t p = allocated_kv_pages_;
+        if (vram_kv_pages_ < vram_kv_page_cap_ && active_expert_slots_ >= KV::kSlotsPerPage + 16u) {
+            const uint32_t new_active = active_expert_slots_ - KV::kSlotsPerPage;
+            for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
+                const int32_t old_gid = slot_to_expert_[s];
+                if (old_gid >= 0) {
+                    expert_to_slot_[old_gid] = -1;
+                    slot_to_expert_[s] = -1;
+                }
+            }
+            active_expert_slots_ = new_active;
+            if (free_slot_cursor_ > active_expert_slots_) free_slot_cursor_ = active_expert_slots_;
+            if (active_expert_slots_ > 0u) clock_hand_ %= active_expert_slots_;
+
+            uint8_t* dev_p = cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes;
+            kv_pages_[p] = KvPageMeta{true, vram_kv_pages_, nullptr, dev_p};
+            ++vram_kv_pages_;
+            h_kv_page_ptrs_[p] = dev_p;
+        } else {
+            // Sliding hot VRAM KV window: spill the oldest non-sink VRAM page (preserving pages 0..1 = first 2K
+            // attention sinks + most recent tokens in GDDR7!) to GPU-mapped pinned host RAM and reuse its VRAM slab!
+            int32_t cold = -1;
+            const uint32_t start_idx = (vram_kv_page_cap_ > 2u) ? 2u : 0u;
+            for (uint32_t i = start_idx; i < allocated_kv_pages_; ++i) {
+                if (kv_pages_[i].in_vram) {
+                    cold = static_cast<int32_t>(i);
+                    break;
+                }
+            }
+
+            void* host_p = nullptr;
+            uint8_t* host_dev_p = nullptr;
+            if (!free_host_kv_pool_.empty()) {
+                host_p = free_host_kv_pool_.back().first;
+                host_dev_p = free_host_kv_pool_.back().second;
+                free_host_kv_pool_.pop_back();
+            } else {
+                void* dp = nullptr;
+                if (!cuda_alloc_pinned_mapped(host_p, dp, KV::kPageBytes, err)) return false;
+                host_dev_p = static_cast<uint8_t*>(dp);
+            }
+
+            if (cold >= 0) {
+                if (!cuda_stream_sync(stream_, err)) {
+                    free_host_kv_pool_.emplace_back(host_p, host_dev_p);
+                    return false;
+                }
+                if (!cuda_copy_d2h_async(host_p, kv_pages_[cold].dev_ptr, KV::kPageBytes, stream_, err) ||
+                    !cuda_stream_sync(stream_, err)) {
+                    free_host_kv_pool_.emplace_back(host_p, host_dev_p);
+                    return false;
+                }
+                uint8_t* reused_vram = kv_pages_[cold].dev_ptr;
+                const uint32_t reused_slab = kv_pages_[cold].vram_slab;
+                kv_pages_[cold] = KvPageMeta{false, 0u, host_p, host_dev_p};
+                h_kv_page_ptrs_[cold] = host_dev_p;
+                kv_pages_[p] = KvPageMeta{true, reused_slab, nullptr, reused_vram};
+                h_kv_page_ptrs_[p] = reused_vram;
+            } else {
+                kv_pages_[p] = KvPageMeta{false, 0u, host_p, host_dev_p};
+                h_kv_page_ptrs_[p] = host_dev_p;
+            }
+        }
+        ++allocated_kv_pages_;
+    }
+
+    return cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
+                               static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err);
+}
+
+bool Qwen4Engine::release_kv_pages(std::string& err) {
+    if (allocated_kv_pages_ == 0u) return true;
+    if (!cuda_stream_sync(stream_, err)) return false;
+    for (uint32_t i = 0; i < allocated_kv_pages_; ++i) {
+        if (kv_pages_[i].host_ptr) {
+            free_host_kv_pool_.emplace_back(kv_pages_[i].host_ptr, kv_pages_[i].dev_ptr);
+        }
+        kv_pages_[i] = KvPageMeta{};
+        h_kv_page_ptrs_[i] = nullptr;
+    }
+    allocated_kv_pages_ = 0;
+    vram_kv_pages_ = 0;
+    active_expert_slots_ = w_->expert_cache_slots;
+    return true;
+}
+
 bool Qwen4Engine::reset(std::string& err) {
     pos_ = 0;
     prev_tok1_ = -1;
     prev_tok2_ = -1;
     history_tokens_.clear();
+    if (!release_kv_pages(err)) return false;
     if (!cuda_memset_zero_async(d_state_base_, state_zero_bytes_, stream_, err)) return false;
     if (drafter_) {
         if (!drafter_->reset(stream_, err)) return false;
@@ -345,33 +486,120 @@ bool Qwen4Engine::reset(std::string& err) {
     return cuda_stream_sync(stream_, err);
 }
 
-bool Qwen4Engine::save_checkpoint(std::string& err) {
-    ckpt_.tokens = history_tokens_;
-    ckpt_.pos = pos_;
-    ckpt_.prev_tok1 = prev_tok1_;
-    ckpt_.prev_tok2 = prev_tok2_;
-    ckpt_.state_bytes.resize(state_zero_bytes_);
-    if (!cuda_copy_d2h_async(ckpt_.state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
+bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
+    using KV = kernels::QsaKvView;
+    if (history_tokens_.empty() || pos_ <= 0) return true;
+    if (!cuda_stream_sync(stream_, err)) return false;
+
+    const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
+    if (n_pages > allocated_kv_pages_) return true;
+
+    PrefixCheckpoint* dst = nullptr;
+    for (auto& c : ckpts_) {
+        if (c.tokens == history_tokens_) {
+            dst = &c;
+            break;
+        }
+    }
+    if (!dst) {
+        ckpts_.emplace_back();
+        dst = &ckpts_.back();
+    }
+
+    dst->tokens = history_tokens_;
+    dst->pos = pos_;
+    dst->prev_tok1 = prev_tok1_;
+    dst->prev_tok2 = prev_tok2_;
+    dst->last_used_seq = ++ckpt_lru_seq_;
+    dst->state_bytes.resize(state_zero_bytes_);
+    if (!cuda_copy_d2h_async(dst->state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
     if (drafter_) {
-        if (!drafter_->save_ring_checkpoint(ckpt_.dflash_ring_bytes, stream_, err)) return false;
+        if (!drafter_->save_ring_checkpoint(dst->dflash_ring_bytes, stream_, err)) return false;
+    } else {
+        dst->dflash_ring_bytes.clear();
+    }
+    dst->kv_pages = n_pages;
+    dst->kv_page_data.resize(n_pages);
+    for (uint32_t p = 0; p < n_pages; ++p) {
+        dst->kv_page_data[p].resize(KV::kPageBytes);
+        if (kv_pages_[p].in_vram) {
+            if (!cuda_copy_d2h_async(dst->kv_page_data[p].data(), kv_pages_[p].dev_ptr, KV::kPageBytes, stream_, err))
+                return false;
+        } else if (kv_pages_[p].host_ptr) {
+            std::memcpy(dst->kv_page_data[p].data(), kv_pages_[p].host_ptr, KV::kPageBytes);
+        }
+    }
+    if (!cuda_stream_sync(stream_, err)) return false;
+
+    auto total_ckpt_ram = [&]() {
+        uint64_t tot = 0;
+        for (const auto& c : ckpts_) tot += c.total_bytes();
+        return tot;
+    };
+    while (ckpts_.size() > 1u && (ckpts_.size() > kMaxCheckpoints || total_ckpt_ram() > kMaxCheckpointRamBytes)) {
+        size_t victim = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < ckpts_.size(); ++i) {
+            if (&ckpts_[i] == dst) continue;
+            if (ckpts_[i].last_used_seq < oldest) {
+                oldest = ckpts_[i].last_used_seq;
+                victim = i;
+            }
+        }
+        ckpts_.erase(ckpts_.begin() + static_cast<ptrdiff_t>(victim));
+        dst = nullptr;
+        for (auto& c : ckpts_) {
+            if (c.tokens == history_tokens_) { dst = &c; break; }
+        }
+    }
+    return true;
+}
+
+bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err) {
+    using KV = kernels::QsaKvView;
+    if (cp.state_bytes.size() != state_zero_bytes_ || cp.kv_page_data.size() != cp.kv_pages) {
+        err = "invalid checkpoint entry";
+        return false;
+    }
+    if (!release_kv_pages(err)) return false;
+    if (cp.pos > 0) {
+        if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err)) return false;
+    }
+    history_tokens_ = cp.tokens;
+    pos_ = cp.pos;
+    prev_tok1_ = cp.prev_tok1;
+    prev_tok2_ = cp.prev_tok2;
+    cp.last_used_seq = ++ckpt_lru_seq_;
+
+    if (!cuda_copy_h2d_async(d_state_base_, cp.state_bytes.data(), state_zero_bytes_, stream_, err)) return false;
+    if (drafter_) {
+        if (!drafter_->restore_ring_checkpoint(cp.dflash_ring_bytes, stream_, err)) return false;
+    }
+    for (uint32_t p = 0; p < cp.kv_pages; ++p) {
+        if (kv_pages_[p].in_vram) {
+            if (!cuda_copy_h2d_async(kv_pages_[p].dev_ptr, cp.kv_page_data[p].data(), KV::kPageBytes, stream_, err))
+                return false;
+        } else if (kv_pages_[p].host_ptr) {
+            std::memcpy(kv_pages_[p].host_ptr, cp.kv_page_data[p].data(), KV::kPageBytes);
+        }
     }
     return cuda_stream_sync(stream_, err);
 }
 
+bool Qwen4Engine::save_checkpoint(std::string& err) {
+    return save_checkpoint_entry(err);
+}
+
 bool Qwen4Engine::restore_checkpoint(std::string& err) {
-    if (ckpt_.state_bytes.size() != state_zero_bytes_) {
+    if (ckpts_.empty()) {
         err = "no valid checkpoint saved";
         return false;
     }
-    history_tokens_ = ckpt_.tokens;
-    pos_ = ckpt_.pos;
-    prev_tok1_ = ckpt_.prev_tok1;
-    prev_tok2_ = ckpt_.prev_tok2;
-    if (!cuda_copy_h2d_async(d_state_base_, ckpt_.state_bytes.data(), state_zero_bytes_, stream_, err)) return false;
-    if (drafter_) {
-        if (!drafter_->restore_ring_checkpoint(ckpt_.dflash_ring_bytes, stream_, err)) return false;
+    size_t newest = 0;
+    for (size_t i = 1; i < ckpts_.size(); ++i) {
+        if (ckpts_[i].last_used_seq > ckpts_[newest].last_used_seq) newest = i;
     }
-    return cuda_stream_sync(stream_, err);
+    return restore_checkpoint_entry(ckpts_[newest], err);
 }
 
 bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, uint32_t* out_loaded) {
@@ -400,7 +628,7 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     std::iota(order.begin(), order.end(), 0u);
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return scores[a] > scores[b]; });
 
-    const uint32_t n_slots = w_->expert_cache_slots;
+    const uint32_t n_slots = active_expert_slots_;
     uint32_t to_load = 0;
     while (to_load < n_slots && to_load < S::kTotalExperts && scores[order[to_load]] > 0.0f) ++to_load;
     if (to_load == 0) return true;
@@ -664,7 +892,7 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
     }
 
     // 3. Classify the 8 experts into VRAM hits (GPU) vs host RAM misses (parallel AVX2 CPU!).
-    const uint32_t n_slots = w_->expert_cache_slots;
+    const uint32_t n_slots = active_expert_slots_;
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
 
@@ -835,6 +1063,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         err = "token_id out of vocab range: " + std::to_string(token_id);
         return false;
     }
+    if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + 1u, err)) return false;
 
     const float eps = w_->config.rms_norm_eps;
 
@@ -939,17 +1168,17 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             if (!ops::gemv_q6(lw.qsa_v, d_mixed_, d_qsa_v_, stream_, err)) return false;
             if (!ops::gemv_q6(lw.idx_qk, d_mixed_, d_idx_qk_, stream_, err)) return false;
 
+            const auto kv = kv_view(qsa_idx);
             if (!kernels::qsa_prep_qkv_rope_i8(d_qsa_qfull_, d_qsa_k_, d_qsa_v_, lw.qsa_q_norm, lw.qsa_k_norm,
-                                               d_qsa_q_, d_qsa_k_cache_[qsa_idx], d_qsa_k_scales_[qsa_idx],
-                                               d_qsa_v_cache_[qsa_idx], d_qsa_v_scales_[qsa_idx], pos_,
+                                               d_qsa_q_, nullptr, nullptr, nullptr, nullptr, pos_,
                                                S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, S::kQsaRopeDim,
-                                               eps, w_->config.rope_theta, stream_, err)) {
+                                               eps, w_->config.rope_theta, stream_, err, kv)) {
                 return false;
             }
             if (!kernels::qsa_indexer_append_k(d_idx_qk_ + S::kIdxQHeads * S::kIdxHeadDim, lw.idx_k_ln,
-                                               d_idx_tail_[qsa_idx], d_idx_pooled_k_[qsa_idx], pos_,
+                                               d_idx_tail_[qsa_idx], nullptr, pos_,
                                                S::kIdxHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                               stream_, err)) {
+                                               stream_, err, kv)) {
                 return false;
             }
 
@@ -958,10 +1187,10 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             const int32_t* sel_ptr = nullptr;
             int32_t n_cells = seq_len;
             if (seq_len > budget) {
-                if (!kernels::qsa_indexer_select(d_idx_qk_, lw.idx_q_ln, d_idx_pooled_k_[qsa_idx],
+                if (!kernels::qsa_indexer_select(d_idx_qk_, lw.idx_q_ln, nullptr,
                                                  d_idx_scores_, d_idx_cells_, pos_, budget,
                                                  S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                 eps, w_->config.rope_theta, stream_, err)) {
+                                                 eps, w_->config.rope_theta, stream_, err, kv)) {
                     return false;
                 }
                 const int32_t tail_len = seq_len & 3;
@@ -969,10 +1198,9 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                 n_cells = (need_blocks << 2) + tail_len;
                 sel_ptr = d_idx_cells_;
             }
-            if (!kernels::qsa_gqa_decode_i8_gated(d_qsa_q_, d_qsa_k_cache_[qsa_idx], d_qsa_k_scales_[qsa_idx],
-                                                  d_qsa_v_cache_[qsa_idx], d_qsa_v_scales_[qsa_idx],
+            if (!kernels::qsa_gqa_decode_i8_gated(d_qsa_q_, nullptr, nullptr, nullptr, nullptr,
                                                   d_qsa_qfull_, sel_ptr, d_qsa_attn_, n_cells,
-                                                  S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err)) {
+                                                  S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err, kv)) {
                 return false;
             }
             if (!ops::gemv_q6(lw.qsa_o, d_qsa_attn_, d_block_out_, stream_, err)) return false;
@@ -1116,7 +1344,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         }
     }
 
-    const uint32_t n_slots = w_->expert_cache_slots;
+    const uint32_t n_slots = active_expert_slots_;
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
 
@@ -1360,6 +1588,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         return false;
     }
 
+    if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
     const float eps = w_->config.rms_norm_eps;
     const int32_t base_pos = pos_;
 
@@ -1530,51 +1759,49 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!q6_proj(lw.idx_qk, d_b_mixed_, d_b_tmp512_)) return false;
 
             // Reuse d_b_hc_gate_ (32 x 8192 free during QSA!) to store batched q_out [batch, 4096]
+            const auto kv = kv_view(qsa_idx);
             if (!kernels::qsa_prep_qkv_rope_i8_window(d_b_tmp8192_, d_b_tmp512_c_, d_b_tmp512_b_,
                                                       lw.qsa_q_norm, lw.qsa_k_norm, d_b_hc_gate_,
-                                                      d_qsa_k_cache_[qsa_idx], d_qsa_k_scales_[qsa_idx],
-                                                      d_qsa_v_cache_[qsa_idx], d_qsa_v_scales_[qsa_idx],
+                                                      nullptr, nullptr, nullptr, nullptr,
                                                       base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                       S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                                      stream_, err)) {
+                                                      stream_, err, kv)) {
                 return false;
             }
             if (!kernels::qsa_indexer_append_k_window(d_b_tmp512_, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
-                                                      lw.idx_k_ln, d_idx_tail_[qsa_idx], d_idx_pooled_k_[qsa_idx],
+                                                      lw.idx_k_ln, d_idx_tail_[qsa_idx], nullptr,
                                                       base_pos, batch, S::kIdxHeadDim, S::kQsaRopeDim,
                                                       eps, w_->config.rope_theta,
                                                       verify_mode ? d_verify_small_snaps_[0] : nullptr,
                                                       small_snap_stride_bytes_, idx_tail_small_off_[qsa_idx],
-                                                      stream_, err)) {
+                                                      stream_, err, kv)) {
                 return false;
             }
 
             const int32_t budget = static_cast<int32_t>(w_->config.indexer_budget);
             if (base_pos + static_cast<int32_t>(batch) <= budget) {
                 // Fast batched causal GQA across all `batch` tokens in ONE 96-block launch!
-                if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, d_qsa_k_cache_[qsa_idx],
-                                                             d_qsa_k_scales_[qsa_idx], d_qsa_v_cache_[qsa_idx],
-                                                             d_qsa_v_scales_[qsa_idx], d_b_tmp8192_, d_b_tmp4096_,
+                if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
+                                                             d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
-                                                             S::kQsaHeadDim, stream_, err)) {
+                                                             S::kQsaHeadDim, stream_, err, nullptr, 0, kv)) {
                     return false;
                 }
             } else if (batch <= kMaxVerifyWindow) {
                 // Fast batched sparse QSA (> 2048 context): 2 launches instead of 4*batch launches!
                 const uint32_t scores_stride = (static_cast<uint32_t>(base_pos) + batch) / S::kIdxCompressRatio + 16u;
-                if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, d_idx_pooled_k_[qsa_idx],
+                if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                         d_idx_scores_, scores_stride, d_idx_cells_,
                                                         base_pos, batch, budget,
                                                         S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                        eps, w_->config.rope_theta, stream_, err)) {
+                                                        eps, w_->config.rope_theta, stream_, err, kv)) {
                     return false;
                 }
-                if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, d_qsa_k_cache_[qsa_idx],
-                                                             d_qsa_k_scales_[qsa_idx], d_qsa_v_cache_[qsa_idx],
-                                                             d_qsa_v_scales_[qsa_idx], d_b_tmp8192_, d_b_tmp4096_,
+                if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
+                                                             d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                              S::kQsaHeadDim, stream_, err,
-                                                             d_idx_cells_, budget)) {
+                                                             d_idx_cells_, budget, kv)) {
                     return false;
                 }
             } else {
@@ -1588,20 +1815,19 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     const int32_t* sel_ptr = nullptr;
                     int32_t n_cells = seq_len;
                     if (seq_len > budget) {
-                        if (!kernels::qsa_indexer_select(idx_t, lw.idx_q_ln, d_idx_pooled_k_[qsa_idx],
+                        if (!kernels::qsa_indexer_select(idx_t, lw.idx_q_ln, nullptr,
                                                          d_idx_scores_, d_idx_cells_, cur_pos, budget,
                                                          S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                         eps, w_->config.rope_theta, stream_, err))
+                                                         eps, w_->config.rope_theta, stream_, err, kv))
                             return false;
                         const int32_t tail_len = seq_len & 3;
                         const int32_t need_blocks = (budget - tail_len) >> 2;
                         n_cells = (need_blocks << 2) + tail_len;
                         sel_ptr = d_idx_cells_;
                     }
-                    if (!kernels::qsa_gqa_decode_i8_gated(q_t, d_qsa_k_cache_[qsa_idx], d_qsa_k_scales_[qsa_idx],
-                                                          d_qsa_v_cache_[qsa_idx], d_qsa_v_scales_[qsa_idx],
+                    if (!kernels::qsa_gqa_decode_i8_gated(q_t, nullptr, nullptr, nullptr, nullptr,
                                                           qfull_t, sel_ptr, d_b_tmp4096_ + t * S::kQsaQDim, n_cells,
-                                                          S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err))
+                                                          S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err, kv))
                         return false;
                 }
             }
@@ -2084,7 +2310,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         ? bump(static_cast<uint64_t>(T) * static_cast<uint32_t>(budget_cfg) * sizeof(int32_t))
         : 0u;
 
-    const uint32_t n_slots = w_->expert_cache_slots;
+    if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
+    const uint32_t n_slots = active_expert_slots_;
     const uint32_t n_borrow = static_cast<uint32_t>((b_off + S::kExpertSlotBytes - 1ull) / S::kExpertSlotBytes);
     if (n_borrow + 64u > n_slots) {
         // Fallback to standard chunked prefill if VRAM expert pool is tiny
@@ -2168,6 +2395,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         return cuda_stream_sync(copy_stream_, rerr);
     };
 
+    if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
     const float eps = w_->config.rms_norm_eps;
     const int32_t base_pos = pos_;
     const int32_t budget = static_cast<int32_t>(w_->config.indexer_budget);
@@ -2377,40 +2605,38 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 if (!blas_.gemm_q6_batch(lw.qsa_k, mx, d_t_tmp512_c, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
                 if (!blas_.gemm_q6_batch(lw.qsa_v, mx, d_t_tmp512_b, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
                 if (!blas_.gemm_q6_batch(lw.idx_qk, mx, d_t_tmp512, tc, d_w_bf16_scratch_, d_t_x_bf16, stream_, err)) return fail();
+                const auto kv = kv_view(qsa_idx);
                 if (!kernels::qsa_prep_qkv_rope_i8_window(d_t_tmp8192, d_t_tmp512_c, d_t_tmp512_b,
                                                           lw.qsa_q_norm, lw.qsa_k_norm, d_t_hc_gate,
-                                                          d_qsa_k_cache_[qsa_idx], d_qsa_k_scales_[qsa_idx],
-                                                          d_qsa_v_cache_[qsa_idx], d_qsa_v_scales_[qsa_idx],
+                                                          nullptr, nullptr, nullptr, nullptr,
                                                           cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                           S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                                          stream_, err))
+                                                          stream_, err, kv))
                     return fail();
                 if (!kernels::qsa_indexer_append_k_window(d_t_tmp512, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
-                                                          lw.idx_k_ln, d_idx_tail_[qsa_idx], d_idx_pooled_k_[qsa_idx],
+                                                          lw.idx_k_ln, d_idx_tail_[qsa_idx], nullptr,
                                                           cur_base, tc, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                          eps, w_->config.rope_theta, nullptr, 0, 0, stream_, err))
+                                                          eps, w_->config.rope_theta, nullptr, 0, 0, stream_, err, kv))
                     return fail();
                 if (cur_base + static_cast<int32_t>(tc) <= budget) {
-                    if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, d_qsa_k_cache_[qsa_idx],
-                                                                 d_qsa_k_scales_[qsa_idx], d_qsa_v_cache_[qsa_idx],
-                                                                 d_qsa_v_scales_[qsa_idx], d_t_tmp8192, d_t_tmp4096,
+                    if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                                                                 d_t_tmp8192, d_t_tmp4096,
                                                                  cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                                 S::kQsaHeadDim, stream_, err))
+                                                                 S::kQsaHeadDim, stream_, err, nullptr, 0, kv))
                         return fail();
                 } else {
                     // Batched sparse QSA (> 2048 context): 2 launches for the ENTIRE tile instead of 4*256 launches!
-                    if (!kernels::qsa_indexer_select_window(d_t_tmp512, S::kIdxProjOut, lw.idx_q_ln, d_idx_pooled_k_[qsa_idx],
+                    if (!kernels::qsa_indexer_select_window(d_t_tmp512, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                             d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
                                                             cur_base, tc, budget,
                                                             S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                            eps, w_->config.rope_theta, stream_, err))
+                                                            eps, w_->config.rope_theta, stream_, err, kv))
                         return fail();
-                    if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, d_qsa_k_cache_[qsa_idx],
-                                                                 d_qsa_k_scales_[qsa_idx], d_qsa_v_cache_[qsa_idx],
-                                                                 d_qsa_v_scales_[qsa_idx], d_t_tmp8192, d_t_tmp4096,
+                    if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                                                                 d_t_tmp8192, d_t_tmp4096,
                                                                  cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                  S::kQsaHeadDim, stream_, err,
-                                                                 d_t_idx_cells, budget))
+                                                                 d_t_idx_cells, budget, kv))
                         return fail();
                 }
                 if (!blas_.gemm_q6_batch(lw.qsa_o, d_t_tmp4096, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
@@ -2722,7 +2948,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids, uint32_t count, bool c
         const int v = std::atoi(env_m);
         gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
     }
-    if (count >= gpu_prefill_min && w_->pinned_experts.is_pinned() && w_->expert_cache_slots >= 320u) {
+    if (count >= gpu_prefill_min && w_->pinned_experts.is_pinned() && active_expert_slots_ >= 320u) {
         constexpr uint32_t kMaxMega = 4096u;
         uint32_t off = 0;
         while (off < count) {
@@ -2773,21 +2999,31 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                              /*compute_last_logits=*/true, err);
     }
 
-    // 2. Check saved system-prompt checkpoint in RAM (~3 ms restore, skips entire system prompt!)
-    if (!ckpt_.tokens.empty() && prompt_ids.size() > ckpt_.tokens.size() &&
-        std::equal(ckpt_.tokens.begin(), ckpt_.tokens.end(), prompt_ids.begin())) {
-        if (!restore_checkpoint(err)) return false;
-        out_cached_tokens = static_cast<uint32_t>(ckpt_.tokens.size());
+    // 2. Auto-park the current live chat before switching away (enables ~15-25 ms A -> B -> A switching!)
+    if (history_tokens_.size() >= 16u) {
+        if (!save_checkpoint_entry(err)) return false;
+    }
+
+    // 3. Search multi-chat LRU checkpoint pool for the longest exact matching prefix!
+    int32_t best_idx = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < ckpts_.size(); ++i) {
+        const auto& c = ckpts_[i];
+        if (!c.tokens.empty() && prompt_ids.size() > c.tokens.size() && c.tokens.size() > best_len &&
+            std::equal(c.tokens.begin(), c.tokens.end(), prompt_ids.begin())) {
+            best_len = c.tokens.size();
+            best_idx = static_cast<int32_t>(i);
+        }
+    }
+    if (best_idx >= 0) {
+        if (!restore_checkpoint_entry(ckpts_[static_cast<size_t>(best_idx)], err)) return false;
+        out_cached_tokens = static_cast<uint32_t>(best_len);
         return forward_batch(prompt_ids.data() + out_cached_tokens,
                              static_cast<uint32_t>(prompt_ids.size()) - out_cached_tokens,
                              /*compute_last_logits=*/true, err);
     }
 
-    // 3. Cold start: invalidate any prior prefix checkpoint (device QSA KV is about to be overwritten!),
-    //    reset, prefill system prompt & snapshot checkpoint at first <|im_end|> boundary!
-    ckpt_.tokens.clear();
-    ckpt_.state_bytes.clear();
-    ckpt_.dflash_ring_bytes.clear();
+    // 4. Cold start: reset, prefill system prompt & snapshot checkpoint at first <|im_end|> boundary!
     if (!reset(err)) return false;
     size_t sys_end = 0;
     for (size_t i = 0; i + 1 < prompt_ids.size(); ++i) {
@@ -2799,7 +3035,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     if (sys_end >= 8 && sys_end < prompt_ids.size()) {
         if (!forward_batch(prompt_ids.data(), static_cast<uint32_t>(sys_end), /*compute_last_logits=*/false, err))
             return false;
-        if (!save_checkpoint(err)) return false;
+        if (!save_checkpoint_entry(err)) return false;
         return forward_batch(prompt_ids.data() + sys_end,
                              static_cast<uint32_t>(prompt_ids.size() - sys_end),
                              /*compute_last_logits=*/true, err);

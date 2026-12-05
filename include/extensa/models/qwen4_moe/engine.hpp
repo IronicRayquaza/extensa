@@ -2,6 +2,7 @@
 
 #include "extensa/core/memory.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/gemm.hpp"
@@ -168,7 +169,14 @@ private:
     int32_t prev_tok2_{-1};
     std::vector<int32_t> history_tokens_;
 
-    // 1-slot host RAM recurrent-state checkpoint (system prompt / prefix reuse)
+    // Phase 8 Elastic Demand-Paged KV + Host-Paged Cold KV helpers
+    bool ensure_kv_pages(uint32_t needed_tokens, std::string& err);
+    bool release_kv_pages(std::string& err);
+    kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
+        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer};
+    }
+
+    // Multi-chat LRU host RAM recurrent + KV + indexer + DFlash2 prefix checkpoints (~15-25 ms restore!)
     struct PrefixCheckpoint {
         std::vector<int32_t> tokens;
         int32_t pos{0};
@@ -176,8 +184,21 @@ private:
         int32_t prev_tok2{-1};
         std::vector<uint8_t> state_bytes;
         std::vector<uint8_t> dflash_ring_bytes;
+        uint32_t kv_pages{0};
+        std::vector<std::vector<uint8_t>> kv_page_data;
+        uint64_t last_used_seq{0};
+        uint64_t total_bytes() const {
+            uint64_t b = state_bytes.size() + dflash_ring_bytes.size();
+            for (const auto& p : kv_page_data) b += p.size();
+            return b;
+        }
     };
-    PrefixCheckpoint ckpt_;
+    bool save_checkpoint_entry(std::string& err);
+    bool restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err);
+    static constexpr uint32_t kMaxCheckpoints = 16;
+    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB LRU cap (laptop-safe)
+    std::vector<PrefixCheckpoint> ckpts_;
+    uint64_t ckpt_lru_seq_{0};
 
     void* stream_{nullptr};
     void* copy_stream_{nullptr};
@@ -208,12 +229,22 @@ private:
     uint64_t ple_hist_small_off_{0};
     std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail_{};
     std::array<uint64_t, Qwen4A3BShape::kNumQsaLayers> idx_tail_small_off_{};
-    // Lossless INT8 KV cache + FP32 MQA Indexer pooled keys
-    std::array<int8_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_k_cache_{};
-    std::array<uint16_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_k_scales_{};
-    std::array<int8_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_v_cache_{};
-    std::array<uint16_t*, Qwen4A3BShape::kNumQsaLayers> d_qsa_v_scales_{};
-    std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_pooled_k_{};
+    // Phase 8 Elastic Demand-Paged INT8 KV + FP32 MQA Indexer (1,024 tokens/page = 7 tail expert slots or mapped host RAM)
+    struct KvPageMeta {
+        bool in_vram{false};
+        uint32_t vram_slab{0};    // 0-based slab index from top of expert_cache_vram
+        void* host_ptr{nullptr};  // non-null when backed by GPU-mapped pinned host RAM
+        uint8_t* dev_ptr{nullptr};
+    };
+    uint32_t max_kv_pages_{0};
+    uint32_t allocated_kv_pages_{0};
+    uint32_t vram_kv_pages_{0};
+    uint32_t vram_kv_page_cap_{32};
+    uint32_t active_expert_slots_{0};
+    uint8_t** d_kv_page_ptrs_{nullptr};
+    uint8_t** h_kv_page_ptrs_{nullptr};
+    std::vector<KvPageMeta> kv_pages_;
+    std::vector<std::pair<void*, uint8_t*>> free_host_kv_pool_;
 
     // Scratch activation buffers
     uint16_t* d_emb_bf16_{nullptr};
