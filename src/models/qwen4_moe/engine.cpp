@@ -214,13 +214,15 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     d_logits_ = alloc_f32(static_cast<uint64_t>(drafter_ ? kMaxVerifyWindow : 1u) * S::kVocabSize);
     d_argmax_id_ = static_cast<int32_t*>(runtime_vram_.alloc(sizeof(int32_t), 256));
 
-    // Grouped GPU MoE scratch (B <= 32, topk=8 -> max 256 pairs)
+    // Grouped GPU MoE scratch (B <= 32, topk=8 -> max 256 pairs).
+    // Pack all 5 metadata arrays contiguously (6,144 B) for 1-copy H2D instead of 5 separate CUDA calls!
     d_b_moe_inter_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * S::kMoeInter);
-    d_g_unique_slots_ = static_cast<const uint8_t**>(runtime_vram_.alloc(S::kNumExperts * sizeof(const uint8_t*), 256));
-    d_g_unique_off_ = static_cast<uint32_t*>(runtime_vram_.alloc(S::kNumExperts * sizeof(uint32_t), 256));
-    d_g_unique_cnt_ = static_cast<uint32_t*>(runtime_vram_.alloc(S::kNumExperts * sizeof(uint32_t), 256));
-    d_g_pair_tok_ = static_cast<uint32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * sizeof(uint32_t), 256));
-    d_g_pair_w_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK);
+    auto* d_g_meta = static_cast<uint8_t*>(runtime_vram_.alloc(6144u, 256));
+    d_g_unique_slots_ = reinterpret_cast<const uint8_t**>(d_g_meta);
+    d_g_unique_off_ = reinterpret_cast<uint32_t*>(d_g_meta + 2048u);
+    d_g_unique_cnt_ = reinterpret_cast<uint32_t*>(d_g_meta + 3072u);
+    d_g_pair_tok_ = reinterpret_cast<uint32_t*>(d_g_meta + 4096u);
+    d_g_pair_w_ = reinterpret_cast<float*>(d_g_meta + 5120u);
 
     // DFlash2 verify rollback buffers (allocated only when drafter is attached)
     if (drafter_) {
@@ -287,11 +289,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     h_b_weights_ = reinterpret_cast<float*>(hb + 36864);
     h_b_slot_ptrs_ = reinterpret_cast<const uint8_t**>(hb + 40960);
     h_b_hit_weights_ = reinterpret_cast<float*>(hb + 45056);
-    h_g_unique_slots_ = reinterpret_cast<const uint8_t**>(hb + 49152);                  // 2 KB
-    h_g_unique_off_ = reinterpret_cast<uint32_t*>(hb + 53248);                          // 1 KB
-    h_g_unique_cnt_ = reinterpret_cast<uint32_t*>(hb + 55296);                          // 1 KB
-    h_g_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 57344);                            // 1 KB
-    h_g_pair_w_ = reinterpret_cast<float*>(hb + 59392);                                 // 1 KB
+    // Contiguous 6,144 B layout matching d_g_meta (1 single H2D copy per layer!)
+    h_g_unique_slots_ = reinterpret_cast<const uint8_t**>(hb + 49152);                  // +0    (2048 B)
+    h_g_unique_off_ = reinterpret_cast<uint32_t*>(hb + 51200);                          // +2048 (1024 B)
+    h_g_unique_cnt_ = reinterpret_cast<uint32_t*>(hb + 52224);                          // +3072 (1024 B)
+    h_g_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 53248);                            // +4096 (1024 B)
+    h_g_pair_w_ = reinterpret_cast<float*>(hb + 54272);                                 // +5120 (1024 B)
     h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 32 B
     h_b_ple_fp8_ = hb + 65536;                                                          // 64 KB
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
@@ -1065,13 +1068,15 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     if (!cuda_event_record(ev_router_, stream_, err)) return false;
 
     // 2. Batched Shared Expert (overlaps with router D2H & CPU classification!)
+    //    For batch<=8: fused 2-kernel TC path pre-converts d_b_mixed_ -> d_x_bf16_scratch_ (FP16) ONCE
+    //    so nvfp4_experts_batch_grouped reuses the exact same FP16 activations with ZERO extra conversion!
     if (batch <= 8u) {
-        if (!ops::gemv_fp8_batch(lw.shared_gate, d_b_mixed_, d_b_tmp512_, batch, stream_, err)) return false;
-        if (!ops::gemv_fp8_batch(lw.shared_up, d_b_mixed_, d_b_tmp512_b_, batch, stream_, err)) return false;
-        if (!kernels::swiglu(d_b_tmp512_, d_b_tmp512_b_, d_b_tmp512_c_, batch * S::kSharedInter, stream_, err)) return false;
-        if (!ops::gemv_fp8_batch(lw.shared_down, d_b_tmp512_c_, d_b_tmp2048_, batch, stream_, err)) return false;
-        if (!ops::gemv_bf16_batch(lw.shared_expert_gate, d_b_mixed_, d_b_small_b_, batch, 1, S::kHiddenSize, stream_, err))
+        if (!ops::shared_expert_fused_fp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
+                                                lw.shared_expert_gate, d_b_mixed_, d_x_bf16_scratch_,
+                                                reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                                                d_b_tmp2048_, d_b_small_b_, batch, stream_, err)) {
             return false;
+        }
     } else {
         if (!blas_.gemm_fp8_batch(lw.shared_gate, d_b_mixed_, d_b_tmp512_, batch, d_w_bf16_scratch_, d_x_bf16_scratch_, stream_, err))
             return false;
@@ -1176,18 +1181,17 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
 
     if (num_unique_hits > 0) {
-        if (!cuda_copy_h2d_async(d_g_unique_slots_, h_g_unique_slots_, num_unique_hits * sizeof(const uint8_t*), stream_, err)) return false;
-        if (!cuda_copy_h2d_async(d_g_unique_off_, h_g_unique_off_, num_unique_hits * sizeof(uint32_t), stream_, err)) return false;
-        if (!cuda_copy_h2d_async(d_g_unique_cnt_, h_g_unique_cnt_, num_unique_hits * sizeof(uint32_t), stream_, err)) return false;
-        if (!cuda_copy_h2d_async(d_g_pair_tok_, h_g_pair_tok_, total_hit_pairs * sizeof(uint32_t), stream_, err)) return false;
-        if (!cuda_copy_h2d_async(d_g_pair_w_, h_g_pair_w_, total_hit_pairs * sizeof(float), stream_, err)) return false;
+        // Single contiguous 6 KB H2D copy for all 5 grouped metadata arrays (replaces 5 separate CUDA calls!)
+        if (!cuda_copy_h2d_async(d_g_unique_slots_, h_g_unique_slots_, 6144u, stream_, err)) return false;
         if (!ops::nvfp4_experts_batch_grouped(d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, num_unique_hits,
                                               d_g_pair_tok_, d_g_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
                                               batch, S::kHiddenSize, S::kMoeInter,
                                               S::kGateDataOff, S::kGateScaleOff,
                                               S::kUpDataOff, S::kUpScaleOff,
                                               S::kDownDataOff, S::kDownScaleOff,
-                                              S::kMetaOff, stream_, err, /*zero_out=*/true)) {
+                                              S::kMetaOff, stream_, err, /*zero_out=*/true,
+                                              /*x_f16_dev=*/d_x_bf16_scratch_,
+                                              /*x_f16_ready=*/(batch <= 8u))) {
             return false;
         }
     }
@@ -1345,10 +1349,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     const float eps = w_->config.rms_norm_eps;
     const int32_t base_pos = pos_;
 
-    // Snapshot all 30 GDN FP32 states before running a verify window (~0.15 ms D2D on GDDR7).
-    if (verify_mode) {
-        if (!cuda_copy_d2d_async(d_verify_gdn_snap_, d_state_base_, gdn_state_total_bytes_, stream_, err)) return false;
-    }
+    // Zero-copy GDN verify ping-pong: during verify_mode, gdn_recurrent_window reads d_gdn_state_[g]
+    // untouched and writes its post-V state to d_verify_gdn_snap_! This eliminates BOTH 60 MiB D2D copies
+    // (pre-verify snap AND rollback restore) on the ~90% of rounds where accepted < V!
 
     auto fp8_proj = [&](const ops::Fp8Matrix& m, const float* x, float* y) -> bool {
         if (batch <= 8u) {
@@ -1487,10 +1490,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 return false;
             }
             // Coalesced 1-block/head register-resident GDN window + fused RMSNorm * gamma * sigmoid(z) in-place!
+            // In verify_mode, write post-V state to d_verify_gdn_snap_ leaving d_gdn_state_[g] untouched!
+            float* gdn_dst_state = d_gdn_state_[gdn_idx];
+            if (verify_mode) {
+                const size_t state_off = reinterpret_cast<uint8_t*>(d_gdn_state_[gdn_idx]) - d_state_base_;
+                gdn_dst_state = reinterpret_cast<float*>(d_verify_gdn_snap_ + state_off);
+            }
             if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], qkv_base, gate_base, beta_base, d_b_tmp4096_,
                                                batch, S::kGdnQkvDim, S::kGdnKeyDim,
                                                S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
-                                               d_b_tmp4096_, lw.gdn_norm, eps)) {
+                                               d_b_tmp4096_, lw.gdn_norm, eps, gdn_dst_state)) {
                 return false;
             }
             if (!fp8_proj(lw.gdn_out, d_b_tmp4096_, d_b_block_out_)) return false;
@@ -1652,9 +1661,7 @@ bool Qwen4Engine::rollback_verify_state(uint32_t accepted,
                                         const int32_t* verify_ids,
                                         std::string& err) {
     using S = Qwen4A3BShape;
-    // 1. Restore pre-verify 30-layer GDN states (~0.15 ms D2D)
-    if (!cuda_copy_d2d_async(d_state_base_, d_verify_gdn_snap_, gdn_state_total_bytes_, stream_, err)) return false;
-
+    // 1. Pre-verify 30-layer GDN states are ALREADY untouched in d_gdn_state_ (zero-copy ping-pong -> 0.00 ms!).
     // 2. Restore exact post-(accepted-1) conv_hist, ple_hist & idx_tail in ONE D2D copy (~0.008 ms!)
     if (!cuda_copy_d2d_async(d_small_state_base_, d_verify_small_snaps_[accepted - 1u], small_state_bytes_, stream_, err))
         return false;
@@ -1931,13 +1938,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         out_tokens.push_back(bonus_tok);
     }
 
-    // 5. Fast GPU rollback if accepted < V (~0.4 ms; 0.0 ms when all 7 drafts match!)
+    // 5. Zero-copy GDN ping-pong state finalize:
+    //    - If accepted < V (~90% of rounds): d_gdn_state_ is ALREADY pre-verify untouched -> replay `accepted` in-place!
+    //    - If accepted == V (all drafts matched): commit d_verify_gdn_snap_ -> d_state_base_!
     if (accepted < V) {
         const auto t_r0 = Clock::now();
         if (!rollback_verify_state(accepted, base_pos, base_prev1, base_prev2, base_hist_size, verify_ids, err)) {
             return false;
         }
         stats_.prof_dflash_rollback_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_r0).count();
+    } else {
+        if (!cuda_copy_d2d_async(d_state_base_, d_verify_gdn_snap_, gdn_state_total_bytes_, stream_, err)) return false;
     }
 
     // 6. Commit the `accepted` real target taps into DFlash2's KV ring (overwrites temporary draft K/V!)

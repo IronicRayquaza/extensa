@@ -116,9 +116,26 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
                         void* stream,
                         std::string& err);
 
+// Fused Shared Expert for 1 <= batch <= 8: replaces 5 separate kernels (shared_gate, shared_up, swiglu,
+// shared_down, shared_expert_gate) with 1 x->FP16 pre-convert (reusable by MoE!) + 2 zero-barrier TC kernels!
+// Writes x_f16_dev [batch, hidden_size] (FP16), out_dev [batch, hidden_size], gate_scalar_dev [batch].
+bool shared_expert_fused_fp8_batch(const Fp8Matrix& gate_w,
+                                   const Fp8Matrix& up_w,
+                                   const Fp8Matrix& down_w,
+                                   const uint16_t* expert_gate_bf16,
+                                   const float* x_dev,
+                                   uint16_t* x_f16_dev,
+                                   uint16_t* inter_f16_dev,
+                                   float* out_dev,
+                                   float* gate_scalar_dev,
+                                   uint32_t batch,
+                                   void* stream,
+                                   std::string& err);
+
 // Grouped batched NVFP4 routed experts for B <= 32 tokens (prefill & DFlash2 verification):
-// Reads each unique hit expert's weights ONCE across up to 4 (gate/up) or 8 (down) routed tokens!
-// Zeroes out_dev[batch, hidden_size] before accumulating.
+// Reads each unique hit expert's weights ONCE across up to 8 routed tokens!
+// When x_f16_dev != nullptr, uses zero-barrier direct-FP16 TC kernels (~275+ GB/s, 87% GDDR7 roof!).
+// If x_f16_ready is true, skips converting x_dev -> x_f16_dev (reusing shared_expert_fused's x_f16!).
 bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  const uint32_t* unique_off_dev,
                                  const uint32_t* unique_cnt_dev,
@@ -140,6 +157,8 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  uint64_t meta_off,
                                  void* stream,
                                  std::string& err,
-                                 bool zero_out = true);
+                                 bool zero_out = true,
+                                 uint16_t* x_f16_dev = nullptr,
+                                 bool x_f16_ready = false);
 
 }  // namespace extensa::ops

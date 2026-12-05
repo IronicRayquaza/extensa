@@ -621,9 +621,11 @@ void test_phase4_dflash2_kernels() {
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptok, h_ptok, sizeof(h_ptok), err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw, h_pw, sizeof(h_pw), err), err.c_str());
 
+        auto* d_xf16_grp = static_cast<uint16_t*>(vram.alloc(B * H * 2, 256));
         EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
             d_uslots, d_uoff, d_ucnt, 1, d_ptok, d_pw, d_x, d_inter, d_out_grp, B, H, INTER,
-            g_data_off, g_scale_off, u_data_off, u_scale_off, d_data_off, d_scale_off, meta_off, nullptr, err), err.c_str());
+            g_data_off, g_scale_off, u_data_off, u_scale_off, d_data_off, d_scale_off, meta_off,
+            nullptr, err, true, d_xf16_grp, false), err.c_str());
 
         for (uint32_t b = 0; b < B; ++b) {
             EXTENSA_ASSERT_MSG(ops::nvfp4_experts_topk(
@@ -753,6 +755,72 @@ void test_phase6_kernels() {
         for (size_t i = 0; i < h_ref.size(); ++i) max_diff = std::max(max_diff, std::fabs(h_ref[i] - h_fus[i]));
         std::printf("[PASS] hc_read_fused_fp8_batch Split-K TC (B=%u, max_diff=%.2e)\n", B, max_diff);
         EXTENSA_ASSERT(max_diff < 5e-3f);
+    }
+
+    // 3. Fused Shared Expert FP8 TC (shared_expert_fused_fp8_batch vs 5-kernel reference)
+    {
+        constexpr uint32_t B = 6, H = 2048, INTER = 512;
+        std::vector<uint16_t> h_g(INTER * H), h_u(INTER * H), h_d(H * INTER), h_eg(H);
+        std::vector<float> h_x(B * H);
+        auto to_bf16 = [](float v) {
+            uint32_t bits; std::memcpy(&bits, &v, 4); return static_cast<uint16_t>(bits >> 16);
+        };
+        for (size_t i = 0; i < h_g.size(); ++i) h_g[i] = to_bf16(std::sin(static_cast<float>(i) * 0.0053f) * 0.25f);
+        for (size_t i = 0; i < h_u.size(); ++i) h_u[i] = to_bf16(std::cos(static_cast<float>(i) * 0.0071f) * 0.25f);
+        for (size_t i = 0; i < h_d.size(); ++i) h_d[i] = to_bf16(std::sin(static_cast<float>(i) * 0.0093f) * 0.25f);
+        for (size_t i = 0; i < h_eg.size(); ++i) h_eg[i] = to_bf16(std::cos(static_cast<float>(i) * 0.013f) * 0.5f);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.017f);
+
+        auto* d_tmp = static_cast<uint16_t*>(arena.alloc(H * INTER * 2));
+        ops::Fp8Matrix mg{nullptr, nullptr, INTER, H}, mu{nullptr, nullptr, INTER, H}, md{nullptr, nullptr, H, INTER};
+        mg.data = static_cast<uint8_t*>(arena.alloc(INTER * H)); mg.row_scales = static_cast<float*>(arena.alloc(INTER * 4));
+        mu.data = static_cast<uint8_t*>(arena.alloc(INTER * H)); mu.row_scales = static_cast<float*>(arena.alloc(INTER * 4));
+        md.data = static_cast<uint8_t*>(arena.alloc(H * INTER)); md.row_scales = static_cast<float*>(arena.alloc(H * 4));
+        auto* d_eg = static_cast<uint16_t*>(arena.alloc(H * 2));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp, h_g.data(), INTER * H * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_tmp, mg.data, mg.row_scales, INTER, H, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp, h_u.data(), INTER * H * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_tmp, mu.data, mu.row_scales, INTER, H, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp, h_d.data(), H * INTER * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_tmp, md.data, md.row_scales, H, INTER, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_eg, h_eg.data(), H * 2, err), err.c_str());
+
+        auto* d_x = static_cast<float*>(arena.alloc(B * H * 4));
+        auto* d_xf16 = static_cast<uint16_t*>(arena.alloc(B * H * 2));
+        auto* d_if16 = static_cast<uint16_t*>(arena.alloc(B * INTER * 2));
+        auto* d_tg = static_cast<float*>(arena.alloc(B * INTER * 4));
+        auto* d_tu = static_cast<float*>(arena.alloc(B * INTER * 4));
+        auto* d_ti = static_cast<float*>(arena.alloc(B * INTER * 4));
+        auto* d_out_ref = static_cast<float*>(arena.alloc(B * H * 4));
+        auto* d_out_fus = static_cast<float*>(arena.alloc(B * H * 4));
+        auto* d_gs_ref = static_cast<float*>(arena.alloc(B * 4));
+        auto* d_gs_fus = static_cast<float*>(arena.alloc(B * 4));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), B * H * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(mg, d_x, d_tg, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(mu, d_x, d_tu, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::swiglu(d_tg, d_tu, d_ti, B * INTER, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(md, d_ti, d_out_ref, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_bf16_batch(d_eg, d_x, d_gs_ref, B, 1, H, nullptr, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(ops::shared_expert_fused_fp8_batch(
+            mg, mu, md, d_eg, d_x, d_xf16, d_if16, d_out_fus, d_gs_fus, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_or(B * H), h_of(B * H), h_gr(B), h_gf(B);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_or.data(), d_out_ref, B * H * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_of.data(), d_out_fus, B * H * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_gr.data(), d_gs_ref, B * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_gf.data(), d_gs_fus, B * 4, err), err.c_str());
+        float max_od = 0.0f, max_or = 1e-6f, max_gd = 0.0f;
+        for (size_t i = 0; i < h_or.size(); ++i) {
+            max_od = std::max(max_od, std::fabs(h_or[i] - h_of[i]));
+            max_or = std::max(max_or, std::fabs(h_or[i]));
+        }
+        for (uint32_t b = 0; b < B; ++b) max_gd = std::max(max_gd, std::fabs(h_gr[b] - h_gf[b]));
+        std::printf("[PASS] shared_expert_fused_fp8_batch TC (B=%u, rel_out=%.5f, gate_diff=%.2e)\n", B, max_od / max_or, max_gd);
+        EXTENSA_ASSERT(max_od / max_or < 1e-3f && max_gd < 1e-3f);
     }
 }
 

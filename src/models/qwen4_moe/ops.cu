@@ -440,7 +440,8 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_step_kernel(float* __res
 // 2. Runs all `batch` recurrent steps in registers (with smem Q/K/V reuse).
 // 3. When z != nullptr && gamma != nullptr, fuses RMSNorm(o)*gamma*sigmoid(z) directly into `out` (zero intermediate traffic!).
 // 4. Stores state back ONCE with 100% coalesced 128B writes.
-__global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(float* __restrict__ state,
+__global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(const float* __restrict__ src_state,
+                                                                      float* __restrict__ dst_state,
                                                                       const float* __restrict__ qkv,
                                                                       const float* __restrict__ gate,
                                                                       const float* __restrict__ beta,
@@ -467,11 +468,12 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(float* __r
     __shared__ float smem_attn[4][S];
     __shared__ float smem_norm[4];
 
-    float* head_state = state + static_cast<size_t>(head) * S * S;
+    const float* head_src = src_state + static_cast<size_t>(head) * S * S;
+    float* head_dst = dst_state + static_cast<size_t>(head) * S * S;
     float s_reg[32];
 #pragma unroll
     for (uint32_t r = 0; r < 32u; ++r) {
-        s_reg[r] = head_state[static_cast<size_t>(row_base + r) * S + col];
+        s_reg[r] = head_src[static_cast<size_t>(row_base + r) * S + col];
     }
 
     const bool fuse_norm_gate = (out != nullptr && z != nullptr && gamma != nullptr);
@@ -536,7 +538,7 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(float* __r
 
 #pragma unroll
     for (uint32_t r = 0; r < 32u; ++r) {
-        head_state[static_cast<size_t>(row_base + r) * S + col] = s_reg[r];
+        head_dst[static_cast<size_t>(row_base + r) * S + col] = s_reg[r];
     }
 }
 
@@ -1540,12 +1542,14 @@ bool gdn_recurrent_window(float* state_dev,
                           std::string& err,
                           const float* z_dev,
                           const float* gamma_dev,
-                          float eps) {
+                          float eps,
+                          float* dst_state_dev) {
     if (batch == 0) return true;
     const dim3 grid(h_v);
     const dim3 block(128u, 4u);
     gdn_recurrent_window_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
-        state_dev, qkv_dev, gate_dev, beta_dev, out_dev, z_dev, gamma_dev, eps,
+        state_dev, dst_state_dev ? dst_state_dev : state_dev,
+        qkv_dev, gate_dev, beta_dev, out_dev, z_dev, gamma_dev, eps,
         batch, qkv_stride, key_dim, h_v, h_v / h_k);
     return check_launch("gdn_recurrent_window", err);
 }

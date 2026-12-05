@@ -187,7 +187,8 @@ bool gdn_recurrent_window(float* state_dev,
                           std::string& err,
                           const float* z_dev = nullptr,
                           const float* gamma_dev = nullptr,
-                          float eps = 1e-6f);
+                          float eps = 1e-6f,
+                          float* dst_state_dev = nullptr);
 
 // GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z), batched across `batch` tokens.
 bool gdn_out_norm_gate(const float* attn_dev,
