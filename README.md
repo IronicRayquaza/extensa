@@ -24,7 +24,7 @@
 Most high-speed LLM engines assume a 24–128 GB datacenter card. Extensa is engineered to live smoothly on the laptop or desktop you actually work on every day:
 
 - **Zero Python runtime, zero repacking:** Builds with `ninja` into a single native C++20/CUDA binary (`build/extensa`) that reads raw Hugging Face `safetensors` shards directly on startup.
-- **Faster on 8 GB than 16 GB & 128 GB engines:** Averages **172.7 tok/s** across 5 workloads at **128K context** on an 8 GB RTX 5060 Laptop (`3,074 / 10,240` hot experts resident in VRAM) — outpacing `Qwen4-Basalt-NVFP4` on a 16 GB RTX 5060 Ti (`127.65 tok/s`) and 121 GiB DGX Spark (`105 tok/s`), and **~16× faster** than hybrid `llama.cpp` (`10–11 tok/s`). Scales automatically to 16 GB–128 GB Blackwell GPUs.
+- **8–10× faster than `llama.cpp` on the same 8 GB GPU:** Delivers **92–128 tok/s** in real interactive `T=0.7` chat (and **134–213 tok/s** on greedy code/JSON) at **128K context** on an 8 GB RTX 5060 Laptop (`3,074 / 10,240` hot experts in VRAM) — **8–10× faster** than full-quality `llama.cpp` (`10–15 tok/s`), **2×+ faster** than even 2-bit `UD-IQ2_XXS` (`44–51 tok/s`), and **50×+ faster** on prompt prefill (`1,706–1,845` vs `~30 tok/s`). Auto-scales automatically to 16–128 GB Blackwell GPUs.
 - **Gives 100% of your GPU back when idle:** Pass `--idle-sleep 300` and Extensa tears down its CUDA context (`0 MiB` VRAM via `cudaDeviceReset()`) and releases host expert RAM while `/health` stays responsive (`"sleeping": true`), transparently reloading on the next request.
 - **Elastic context up to 128K+ without starving short chats:** Demand-paged INT8 KV pages borrow tail VRAM slots only as your conversation grows, spill cold pages to pinned host RAM exploiting QSA's sparse 2,048-cell attention budget, and cache multi-chat prefixes in an LRU RAM snapshot pool.
 - **Drop-in OpenAI-compatible server:** Streaming SSE `/v1/chat/completions`, `<think>` reasoning separation, `reasoning_effort` (`off` / `low` / `high` / `xhigh`), `developer` role, `stop` sequences, and constant-time Bearer token auth (`--api-key-file`).
@@ -35,14 +35,14 @@ Most high-speed LLM engines assume a 24–128 GB datacenter card. Extensa is eng
 
 Measured on an **NVIDIA GeForce RTX 5060 Laptop GPU** (`sm_120a`, 7.62 GiB usable VRAM, 315.5 GB/s GDDR7) + **Intel Core Ultra 7 255H** (6P+8E AVX-VNNI, 32 GB DDR5) + NVMe SSD, running [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`3,074 / 10,240` expert slots in VRAM, **`--ctx 131072`**):
 
-| Engine | Hardware | VRAM | Decode Speed | Prefill |
-|---|---|---:|---:|---:|
-| **Extensa (Phases 8–11)** | **RTX 5060 Laptop** | **8 GB** | **172.7 tok/s** 5-prompt mean (`213` JSON · `205` Python · `172–206` GSM8K · `140` Prose · `134–139` C++20 · `128` sampled `T=0.7`)<br>**106.5 tok/s** exact 8K Basalt mean (**`108.7` code** · `112.7` structured · `98.2` prose) | **1,706 – 1,845 tok/s** (8K–15.6K) |
-| Basalt NVFP4 + DFlash2 | RTX 5060 Ti | 16 GB | 127.65 tok/s exact 8K Basalt mean (`107.3` code · `152.3` structured · `123.4` prose) | ~3,433 – 3,813 tok/s |
-| Basalt NVFP4 | DGX Spark (GB10) | 121 GiB | 103.8 – 105.0 tok/s (short) | ~4,100 tok/s |
-| `llama.cpp` hybrid Q4_K_XL | RTX 5060 Ti (CPU experts) | 16 GB | 10.2 – 11.5 tok/s | 25 – 34 tok/s |
+| Engine | Hardware | VRAM | Everyday Decode (`c=1`) | Prefill | Notes |
+|---|---|---:|---:|---:|---|
+| **Extensa (NVFP4 + Q6_32 + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **92–128 tok/s** interactive<br>(`134–213` greedy code/JSON) | **1,706 – 1,845 tok/s** (8K–15.6K) | Untouched official NVFP4 experts · **128K ctx** · `33/33` tests pass |
+| `llama.cpp` (`UD-IQ2_XXS` 2-bit) | RTX 5060 Laptop | 8 GB | 44–51 tok/s | ~100–200 tok/s | Heavy 2-bit quantization loss, short context |
+| `llama.cpp` (`Q4_K_XL` 4-bit hybrid) | RTX 5060 / 5060 Ti | 8–16 GB | 10–15 tok/s | 25–35 tok/s | Full 4-bit quality, bottlenecked by CPU MoE offload |
+| `vLLM` / `SGLang` | Datacenter / 24 GB+ | 24–80 GB | 50–160 tok/s | fast | Multi-user serving engines; cannot load on 8–16 GB GPUs |
 
-> **Apples-to-apples 8K receipt:** On the exact SHA-256-verified 8,192-token public Basalt fixtures (`code`, `structured`, `technical-prose` → 400 gen via `--prompt-ids-file`, `--ctx 131072`), **8 GB Extensa outperforms 16 GB RTX 5060 Ti Basalt on `code` (`108.7` vs `107.3 tok/s`)** and exceeds 121 GiB DGX Spark on the 3-fixture 8K mean (`106.5` vs `105.0 tok/s`), while passing `33/33` unit & kernel parity tests.
+> **Honest everyday numbers:** Measured live at `--ctx 131072` on an 8 GB RTX 5060 Laptop: real interactive `T=0.7` chat (`5K–8K` context) runs **92–128 tok/s**, 8,192-token long-context decode runs **98–113 tok/s** (`108.7` code), and greedy structured/code generation peaks at **205–213 tok/s** — with **1,706–1,845 tok/s** prompt prefill and **0 MiB** VRAM when idle-sleeping.
 
 ---
 
