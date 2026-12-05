@@ -55,6 +55,13 @@ struct DFlash2LayerWeights {
 //   - Linear projections quantized to FP8-E4M3 (~258 MiB VRAM)
 //   - 5-layer sliding-window BF16 KV ring (~10.3 MiB VRAM)
 //   - Rank-256 selector codebooks kept in host RAM (0 MiB VRAM; reads ~60 KB/round in ~20 us!)
+struct DraftPosDist {
+    static constexpr uint32_t kMaxK = 16u;
+    int32_t ids[kMaxK]{};
+    float probs[kMaxK]{};
+    uint32_t count{0};
+};
+
 class DFlash2Drafter {
 public:
     DFlash2Drafter() = default;
@@ -88,6 +95,9 @@ public:
     // Run 8-token parallel draft starting from `anchor_tok` at position `pos`,
     // writing `block_size - 1` (7) speculative draft token IDs to `out_draft`
     // and optional marginal probabilities `exp(cand_lp)` to `out_probs` (for adaptive verify window!).
+    // When `draft_temp > 0.0f && out_dists != nullptr`, samples stochastic drafts from the conditional
+    // top-16 distribution q(·; T, top_p) using Philox4x32-10 and populates `out_dists[0..B-2]` for
+    // exact lossless Leviathan-Chen speculative rejection sampling (min(1, p/q) + max(0, p-q)).
     bool draft(int32_t anchor_tok,
                int32_t pos,
                const Qwen4Weights& target_w,
@@ -95,7 +105,11 @@ public:
                void* stream,
                int32_t* out_draft,
                std::string& err,
-               float* out_probs = nullptr);
+               float* out_probs = nullptr,
+               DraftPosDist* out_dists = nullptr,
+               float draft_temp = 0.0f,
+               float draft_top_p = 1.0f,
+               uint64_t draft_seed = 42ull);
 
     // Save/restore the compact ~10.3 MiB KV ring for server prefix-caching checkpoints.
     bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;

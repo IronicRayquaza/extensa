@@ -208,6 +208,7 @@ bool SafeTensorsArchive::map_shard(uint32_t shard_index, std::string& err) {
         return false;
     }
     ::madvise(p, s.file_size, MADV_SEQUENTIAL);
+    ::madvise(p, s.file_size, MADV_WILLNEED);
     s.mapped = static_cast<const uint8_t*>(p);
     return true;
 }
@@ -218,6 +219,9 @@ void SafeTensorsArchive::unmap_shard(uint32_t shard_index) {
     if (s.mapped != nullptr) {
         ::munmap(const_cast<uint8_t*>(s.mapped), s.file_size);
         s.mapped = nullptr;
+    }
+    if (s.fd >= 0) {
+        (void) ::posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);
     }
 }
 

@@ -5,15 +5,15 @@
 [![Stack](https://img.shields.io/badge/C%2B%2B20%20%2B%20CUDA-Zero%20Python%20Runtime-f7a41d)](configure.py)
 [![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20NVFP4%20%2B%20DFlash2-8b5cf6)](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
 
-### A 35B frontier hybrid MoE model — running at 92–128 tok/s interactive (up to 213 tok/s peak) on an 8 GB laptop GPU, up to 128K context.
+### A 35B frontier hybrid MoE model (36 GB weights) — running at 112–128 tok/s interactive (up to 213 tok/s peak) on an 8 GB laptop GPU, up to 128K context.
 
 [`Qwen4-35B-A3B`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) packs **10,240 MoE experts** (`16.9 GiB` even in NVFP4) plus a **19.1 GiB** per-layer n-gram embedding table — over **4× the VRAM** of an 8 GB RTX 5060 Laptop. Most engines either refuse to load it or crawl at ~10 tok/s waiting on CPU offloading.
 
 **Extensa** — named after Descartes' *res extensa*, turning extended silicon, memory hierarchies, and PCIe/NVMe buses into reasoning — is a modular, zero-Python-runtime **C++20 + Blackwell CUDA (`sm_120a`)** inference engine built from first principles for 8 GB+ consumer GPUs. It loads raw Hugging Face safetensors directly with zero offline repacking and turns VRAM, pinned host RAM, AVX-VNNI CPU cores, and NVMe `io_uring` storage into one tightly pipelined engine.
 
-| **92–128 tok/s interactive** | **1,845 tok/s prefill** | **128K+ context** | **0 MiB idle** |
+| **112–128 tok/s interactive** | **1,845 tok/s prefill** | **128K+ context** | **0.019 KLD fidelity** |
 | :---: | :---: | :---: | :---: |
-| Everyday `T=0.7` chat & 8K long-ctx (`92–128`), up to `213` JSON / `205` Python / `172–206` GSM8K greedy | 6-buffer PCIe streaming + `N=32` TC MoE + dequant-once (`1,706–1,845 tok/s` @ 8K–15K, `6.5×`) | Elastic demand-paged INT8 KV + pinned RAM spill + 128K radix indexer (`3.65 ms/10L`) | `--idle-sleep` frees 100% of VRAM & RAM, wakes transparently |
+| Everyday `T=0.7` chat (`112` Prose · `125` C++20 · `128` chat · `147` GSM8K) & `213` peak JSON | 6-buffer PCIe streaming + `N=32` TC MoE + dequant-once (`1,706–1,845 tok/s` @ 8K–15K, `50×+`) | Elastic demand-paged INT8 KV + pinned RAM spill + 128K radix indexer (`3.65 ms/10L`) | Mean vs raw BF16 dense (`0.0009` median, `100%` top-5, `0 MiB` idle-sleep) |
 
 ![extensa Qwen4-35B-A3B RTX 5060 Laptop 8 GB Benchmarks](assets/benchmark-5060.png)
 
@@ -24,7 +24,7 @@
 Most high-speed LLM engines assume a 24–128 GB datacenter card. Extensa is engineered to live smoothly on the laptop or desktop you actually work on every day:
 
 - **Zero Python runtime, zero repacking:** Builds with `ninja` into a single native C++20/CUDA binary (`build/extensa`) that reads raw Hugging Face `safetensors` shards directly on startup.
-- **8–10× faster than `llama.cpp` on the same 8 GB GPU:** Delivers **92–128 tok/s** in real interactive `T=0.7` chat (and **134–213 tok/s** on greedy code/JSON) at **128K context** on an 8 GB RTX 5060 Laptop (`3,074 / 10,240` hot experts in VRAM) — **8–10× faster** than full-quality `llama.cpp` (`10–15 tok/s`), **2×+ faster** than even 2-bit `UD-IQ2_XXS` (`44–51 tok/s`), and **50×+ faster** on prompt prefill (`1,706–1,845` vs `~30 tok/s`). Auto-scales automatically to 16–128 GB Blackwell GPUs.
+- **8–10× faster than `llama.cpp` on the same 8 GB GPU:** Delivers **112–128 tok/s** in real interactive `T=0.7` chat (and **147–213 tok/s** on GSM8K/code/JSON) at **128K context** on an 8 GB RTX 5060 Laptop (`3,074 / 10,240` hot experts in VRAM) — **8–10× faster** than full-quality `llama.cpp` (`10–15 tok/s`), **2×+ faster** than even 2-bit `UD-IQ2_XXS` (`44–51 tok/s`), and **50×+ faster** on prompt prefill (`1,706–1,845` vs `~30 tok/s`). Auto-scales automatically to 16–128 GB Blackwell GPUs (bulk-loading all `10,240` experts into VRAM on 24 GB+ cards with zero CPU misses!).
 - **Gives 100% of your GPU back when idle:** Pass `--idle-sleep 300` and Extensa tears down its CUDA context (`0 MiB` VRAM via `cudaDeviceReset()`) and releases host expert RAM while `/health` stays responsive (`"sleeping": true`), transparently reloading on the next request.
 - **Elastic context up to 128K+ without starving short chats:** Demand-paged INT8 KV pages borrow tail VRAM slots only as your conversation grows, spill cold pages to pinned host RAM exploiting QSA's sparse 2,048-cell attention budget, and cache multi-chat prefixes in an LRU RAM snapshot pool.
 - **Drop-in OpenAI-compatible server:** Streaming SSE `/v1/chat/completions`, `<think>` reasoning separation, `reasoning_effort` (`off` / `low` / `high` / `xhigh`), `developer` role, `stop` sequences, and constant-time Bearer token auth (`--api-key-file`).
@@ -37,20 +37,20 @@ Measured on an **NVIDIA GeForce RTX 5060 Laptop GPU** (`sm_120a`, 7.62 GiB usabl
 
 | Engine | Hardware | VRAM | Everyday Decode (`c=1`) | Prefill | Notes |
 |---|---|---:|---:|---:|---|
-| **Extensa (NVFP4 + Q6_32 + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **92–128 tok/s** interactive<br>(`134–213` greedy code/JSON) | **1,706 – 1,845 tok/s** (8K–15.6K) | Untouched official NVFP4 experts · **128K ctx** · `33/33` tests pass |
+| **Extensa (NVFP4 + Q6_32 + DFlash2)** | **RTX 5060 Laptop** | **8 GB** | **112–128 tok/s** interactive<br>(`147–213` GSM8K/code/JSON) | **1,706 – 1,845 tok/s** (8K–15.6K) | **`0.019` KLD** (`0.0009` p50) · **128K ctx** · `33/33` tests pass |
 | `llama.cpp` (`UD-IQ2_XXS` 2-bit) | RTX 5060 Laptop | 8 GB | 44–51 tok/s | ~100–200 tok/s | Heavy 2-bit quantization loss, short context |
 | `llama.cpp` (`Q4_K_XL` 4-bit hybrid) | RTX 5060 / 5060 Ti | 8–16 GB | 10–15 tok/s | 25–35 tok/s | Full 4-bit quality, bottlenecked by CPU MoE offload |
 | `vLLM` / `SGLang` | Datacenter / 24 GB+ | 24–80 GB | 50–160 tok/s | fast | Multi-user serving engines; cannot load on 8–16 GB GPUs |
 
-> **Honest everyday numbers:** Measured live at `--ctx 131072` on an 8 GB RTX 5060 Laptop: real interactive `T=0.7` chat (`5K–8K` context) runs **92–128 tok/s**, 8,192-token long-context decode runs **98–113 tok/s** (`108.7` code), and greedy structured/code generation peaks at **205–213 tok/s** — with **1,706–1,845 tok/s** prompt prefill and **0 MiB** VRAM when idle-sleeping.
+> **Honest everyday numbers & verified fidelity:** Measured live at `--ctx 131072` on an 8 GB RTX 5060 Laptop: real interactive `T=0.7` chat runs **112–128 tok/s** (`112.3` technical prose, `125.3` C++20, `128.3` chat, `147.3` GSM8K) via exact Leviathan-Chen stochastic DFlash2 rejection sampling, 8,192-token long-context decode runs **98–113 tok/s** (`108.7` code), and greedy code/JSON peaks at **205–213 tok/s** — with **1,706–1,845 tok/s** prefill, **`0.019` mean / `0.0009` median KL-divergence** vs raw unquantized BF16 dense (`100%` reference top-1 in top-5 over 322 mixed code/prose/JSON tokens), and **0 MiB** VRAM when idle-sleeping.
 
 ---
 
 ## Quickstart
 
 ### Requirements
-- **Linux x86_64** with an **NVIDIA Blackwell GPU** (`sm_120a`: RTX 5060 / 5070 / 5080 / 5090, ≥ 8 GB VRAM)
-- **x86_64 CPU** with `AVX2` + `FMA` + `F16C` + `AVX-VNNI` + `WAITPKG` (32 GB+ system RAM recommended; ~17 GiB pinned for host MoE experts)
+- **Linux x86_64** with an **NVIDIA Blackwell GPU** (`sm_120a` / `sm_121a`: RTX 5060 / 5070 / 5080 / 5090 / PRO 5000 / DGX Spark, ≥ 8 GB VRAM)
+- **x86_64 CPU** with `AVX2` + `FMA` + `F16C` (AMD Ryzen & Intel Haswell+; `AVX-VNNI` auto-detected when available; 32 GB+ system RAM recommended)
 - **Build tools:** CUDA Toolkit 13.0+, `g++` (C++20), `ninja`, `liburing-dev`, `libpcre2-dev`, and `python3` (only to generate `build.ninja`)
 - **Model weights:**
   - Target: [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
@@ -127,8 +127,9 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 - `extensa inspect   <model_dir> [--ctx N]` — Print tensor inventory, VRAM budget, and expert cache slot count
 - `extensa tokenize  <model_dir> --prompt TEXT [--effort xhigh|high|low|off]` — Inspect exact BPE + chat-template token IDs
 - `extensa load-test <model_dir> [--ctx N] [--buffered-ple]` — Benchmark cold load & warm-cache hydration
-- `extensa generate  <model_dir> --prompt TEXT [options]` — One-shot CLI generation
-- `extensa serve     <model_dir> [options]` — OpenAI-compatible HTTP/SSE server
+- `extensa generate     <model_dir> --prompt TEXT [options]` — One-shot CLI generation
+- `extensa dump-logits  <model_dir> --prompt-file PATH --out FILE.f32` — Dump per-token FP32 logits (combine with `EXTENSA_DENSE_BF16=1` for KLD scoring)
+- `extensa serve        <model_dir> [options]` — OpenAI-compatible HTTP/SSE server
 
 ### CLI Flags
 

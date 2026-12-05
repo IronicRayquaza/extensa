@@ -346,7 +346,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
         promo_ring_[p].h_bounce = h_promo_bounce_ + static_cast<uint64_t>(p) * S::kExpertSlotBytes;
     }
 
-    // 5. Initialize Second-Chance Clock VRAM expert cache EMPTY (-1 = free) so ALL 40 layers fill evenly!
+    // 5. Initialize VRAM expert cache:
+    //    - On 24–32 GB+ GPUs where ALL 10,240 experts fit in VRAM, bulk-upload all experts up front (100% hit rate!).
+    //    - On 8–16 GB GPUs, start EMPTY (-1 = free) so warm-profile / Second-Chance Clock fills all 40 layers evenly.
     expert_to_slot_.assign(S::kTotalExperts, -1);
     slot_to_expert_.assign(w_->expert_cache_slots, -1);
     slot_ref_bit_.assign(w_->expert_cache_slots, 0);
@@ -359,6 +361,19 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     lrfu_step_counter_ = 0;
     free_slot_cursor_ = 0;
     clock_hand_ = 0;
+
+    if (w_->expert_cache_slots >= S::kTotalExperts && w_->pinned_experts.host_base() != nullptr) {
+        const uint64_t total_exp_bytes = static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes;
+        if (!cuda_copy_h2d(w_->expert_cache_vram.base(), w_->pinned_experts.host_base(), total_exp_bytes, err)) {
+            return false;
+        }
+        for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
+            expert_to_slot_[gid] = static_cast<int32_t>(gid);
+            slot_to_expert_[gid] = static_cast<int32_t>(gid);
+            slot_ref_bit_[gid] = 1;
+        }
+        free_slot_cursor_ = S::kTotalExperts;
+    }
 
     // 5b. Initialize O(1) full-history 6-gram + 4-gram suffix hash tables (512 KB total)
     ngram6_pos_.assign(kNgramHashSize, -1);
@@ -669,6 +684,10 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     using S = Qwen4A3BShape;
     if (out_loaded) *out_loaded = 0;
     if (path.empty() || !w_ || w_->expert_cache_slots == 0) return true;
+    if (free_slot_cursor_ >= S::kTotalExperts) {
+        if (out_loaded) *out_loaded = S::kTotalExperts;
+        return true;  // All 10,240 experts already resident in VRAM (24-128 GB GPU fast path!)
+    }
 
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) return true;  // No saved profile yet -> cold start gracefully
@@ -983,8 +1002,8 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
     uint32_t miss_gids[S::kTopK];
     int32_t used_vram_slots[S::kTopK];
 
-    if (layer_idx == 0 && (++lrfu_step_counter_ & 31ull) == 0) {
-        for (float& s : expert_lrfu_) s *= 0.96f;
+    if (layer_idx == 0 && (++lrfu_step_counter_ & 15ull) == 0) {
+        for (float& s : expert_lrfu_) s *= 0.93f;
     }
 
     for (uint32_t k = 0; k < S::kTopK; ++k) {
@@ -1386,9 +1405,12 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     if (!kernels::moe_router_top8(d_b_small_a_, d_b_router_ids_, d_b_router_weights_, stream_, err, batch)) {
         return false;
     }
+    const bool all_vram = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts);
     if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, err)) return false;
     if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
-    if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+    if (!all_vram) {
+        if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+    }
     if (!cuda_event_record(ev_router_, stream_, err)) return false;
 
     // 2. Batched Shared Expert (overlaps with router D2H & CPU classification!)
@@ -1448,8 +1470,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     uint32_t active_miss_exps[S::kNumExperts];
     uint32_t num_unique_misses = 0;
 
-    if (layer_idx == 0 && (++lrfu_step_counter_ & 31ull) == 0) {
-        for (float& s : expert_lrfu_) s *= 0.96f;
+    if (layer_idx == 0 && (++lrfu_step_counter_ & 15ull) == 0) {
+        for (float& s : expert_lrfu_) s *= 0.93f;
     }
     if (layer_idx == 0 && (++layer_crit_rounds_ & 15ull) == 0) {
         float sum_ewma = 0.0f;
@@ -2110,10 +2132,28 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
     }
 
+    DraftPosDist draft_dists[kMaxVerifyWindow]{};
+    bool has_stochastic_draft = false;
     if (!ngram_hit) {
-        // Parallel DFlash2 draft (produces B-1 = 7 draft proposals + calibrated token probabilities)
+        // Parallel DFlash2 draft (produces B-1 = 7 draft proposals + calibrated token probabilities).
+        // When temperature > 0, uses exact stochastic draft sampling q(·; T, top_p) for lossless
+        // Leviathan-Chen rejection sampling min(1, p/q) -> dramatically higher T=0.7 chat speed!
+        bool use_stoch = (params.temperature > 0.0f);
+        if (const char* env_s = std::getenv("EXTENSA_STOCH_DRAFT")) {
+            use_stoch = (std::atoi(env_s) != 0) && (params.temperature > 0.0f);
+        }
+        // Cooler draft temperature (0.45 * T) preserves parallel block-diffusion prefix coherence on code
+        // while still lifting uncertain prose acceptance via exact Leviathan-Chen min(1, p/q)!
+        const float draft_t = use_stoch ? (0.45f * params.temperature) : 0.0f;
         const auto t_d0 = Clock::now();
-        if (!drafter_->draft(anchor_tok, pos_, *w_, d_logits_, stream_, draft_ids, err, draft_probs)) return false;
+        if (!drafter_->draft(anchor_tok, pos_, *w_, d_logits_, stream_, draft_ids, err, draft_probs,
+                             use_stoch ? draft_dists : nullptr,
+                             draft_t,
+                             use_stoch ? params.top_p : 1.0f,
+                             params.seed)) {
+            return false;
+        }
+        has_stochastic_draft = use_stoch;
         stats_.prof_dflash_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
 
         // Adaptive Verify Window W in [3..max_V]:
@@ -2324,7 +2364,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
         };
 
-        // SPEC-09 §3.2.3: Deterministic per-(seed, position, purpose) Philox4x32-10 draws!
+        // SPEC-09 §3.2.3: Exact lossless Leviathan-Chen rejection sampling with deterministic Philox4x32-10 draws!
+        //   - Stochastic DFlash2 draft q(·): accept prob = min(1, p(d)/q(d)), residual = norm(max(0, p(x) - q(x))).
+        //   - Point-mass n-gram draft q(d)=1: accept prob = p(d), residual = p with d removed.
+        auto lookup_q = [&](uint32_t r, int32_t tok_id) -> float {
+            if (!has_stochastic_draft) return (tok_id == draft_ids[r]) ? 1.0f : 0.0f;
+            const auto& qd = draft_dists[r];
+            for (uint32_t i = 0; i < qd.count; ++i) {
+                if (qd.ids[i] == tok_id) return qd.probs[i];
+            }
+            return 0.0f;
+        };
         std::vector<std::pair<float, int32_t>> dist;
         for (uint32_t r = 0; r < n_draft_verify; ++r) {
             build_dist(r, dist);
@@ -2334,21 +2384,29 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             for (const auto& pr : dist) {
                 if (pr.second == d) { pd = pr.first; break; }
             }
-            if (ops::philox_u01(params.seed, sample_pos, ops::kPhiloxAccept) < pd) {
+            const float qd = lookup_q(r, d);
+            const float accept_prob = (qd > 0.0f) ? std::min(1.0f, pd / qd) : pd;
+            if (ops::philox_u01(params.seed, sample_pos, ops::kPhiloxAccept) < accept_prob) {
                 ++matched_drafts;
                 cur_recent.push_back(d);
             } else {
-                // Sample from residual (p with d removed, renormalized)
+                // Exact residual distribution: max(0, p(x) - q(x)), renormalized
                 float rem = 0.0f;
-                for (const auto& pr : dist) if (pr.second != d) rem += pr.first;
+                for (const auto& pr : dist) {
+                    const float qx = lookup_q(r, pr.second);
+                    const float diff = pr.first - qx;
+                    if (diff > 0.0f) rem += diff;
+                }
                 if (rem <= 0.0f) {
                     bonus_tok = d;
                 } else {
                     float draw = ops::philox_u01(params.seed, sample_pos, ops::kPhiloxCorrect) * rem;
                     bonus_tok = dist.back().second;
                     for (const auto& pr : dist) {
-                        if (pr.second == d) continue;
-                        draw -= pr.first;
+                        const float qx = lookup_q(r, pr.second);
+                        const float diff = pr.first - qx;
+                        if (diff <= 0.0f) continue;
+                        draw -= diff;
                         if (draw <= 0.0f) { bonus_tok = pr.second; break; }
                     }
                 }

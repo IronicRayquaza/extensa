@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <unordered_map>
@@ -47,6 +48,7 @@ struct StagingUploader {
     SafeTensorsArchive& ar;
     VramArena& vram;
     VramArena& staging;
+    bool dense_bf16{false};
 
     bool load_bf16_raw(const std::string& name, uint16_t*& out_dev, std::string& err) {
         const TensorInfo* t = ar.find(name);
@@ -100,12 +102,17 @@ struct StagingUploader {
         const uint8_t* ptr = ar.tensor_ptr(*t, err);
         if (!ptr) return false;
 
+        out.rows = expected_rows;
+        out.cols = expected_cols;
+        if (dense_bf16) {
+            out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
+            return cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err);
+        }
+
         staging.reset();
         void* tmp_dev = staging.alloc(t->nbytes, 256);
         if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
 
-        out.rows = expected_rows;
-        out.cols = expected_cols;
         out.data = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
         out.row_scales = static_cast<float*>(vram.alloc(out.scale_bytes(), 256));
         return ops::quantize_bf16_to_fp8_rowwise(tmp_dev, out.data, out.row_scales, expected_rows, expected_cols, err);
@@ -150,12 +157,17 @@ struct StagingUploader {
         const uint8_t* ptr = ar.tensor_ptr(*t, err);
         if (!ptr) return false;
 
+        out.rows = expected_rows;
+        out.cols = expected_cols;
+        if (dense_bf16) {
+            out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
+            return cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err);
+        }
+
         staging.reset();
         void* tmp_dev = staging.alloc(t->nbytes, 256);
         if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
 
-        out.rows = expected_rows;
-        out.cols = expected_cols;
         out.blocks = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
         out.row_scales = static_cast<float*>(vram.alloc(out.row_scale_bytes(), 256));
         return ops::quantize_bf16_to_q6_32(tmp_dev, out.blocks, out.row_scales,
@@ -184,7 +196,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
     SafeTensorsArchive ar;
     if (!ar.open(model_dir, err)) return false;
 
-    const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/true, /*q4_kv=*/false);
+    const bool dense_bf16 =
+        (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
+    const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/false);
 
     // 1. Setup PLE io_uring store (Shards 1..5, ZERO RAM copy!)
     {
@@ -270,9 +284,11 @@ bool Qwen4Weights::load(const std::string& model_dir,
     if (!dense_vram.init(plan.dense_vram_bytes, err)) return false;
     {
         VramArena staging;
-        const uint64_t max_bf16_bytes = static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096;
-        if (!staging.init(max_bf16_bytes, err)) return false;
-        StagingUploader up{ar, dense_vram, staging};
+        if (!dense_bf16) {
+            const uint64_t max_bf16_bytes = static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096;
+            if (!staging.init(max_bf16_bytes, err)) return false;
+        }
+        StagingUploader up{ar, dense_vram, staging, dense_bf16};
 
         auto load_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
             if (!up.load_q6_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
@@ -360,7 +376,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
     std::atomic<uint32_t> next_layer{0};
     std::atomic<bool> failed{false};
     std::string thread_err;
-    const uint32_t num_threads = std::min<uint32_t>(8, std::max<uint32_t>(1, std::thread::hardware_concurrency()));
+    const uint32_t num_threads = std::min<uint32_t>(12, std::max<uint32_t>(1, std::thread::hardware_concurrency()));
     std::vector<std::thread> workers;
     workers.reserve(num_threads);
 
@@ -442,7 +458,13 @@ bool Qwen4Weights::load(const std::string& model_dir,
     if (free_now > runtime_reserve + S::kExpertSlotBytes) {
         const uint64_t cache_pool = free_now - runtime_reserve;
         expert_cache_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, S::kTotalExperts));
-        if (!expert_cache_vram.init(static_cast<uint64_t>(expert_cache_slots) * S::kExpertSlotBytes, err)) return false;
+        if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
+            const int v = std::atoi(env_max);
+            if (v >= 0) expert_cache_slots = std::min<uint32_t>(expert_cache_slots, static_cast<uint32_t>(v));
+        }
+        if (expert_cache_slots > 0u) {
+            if (!expert_cache_vram.init(static_cast<uint64_t>(expert_cache_slots) * S::kExpertSlotBytes, err)) return false;
+        }
     }
     return true;
 }

@@ -8,10 +8,11 @@ namespace extensa::ops {
 // Per-row FP8-E4M3 tensor quantized on load from BF16.
 // Original value ≈ float(data[r, c]) * row_scales[r].
 struct Fp8Matrix {
-    uint8_t* data{nullptr};     // [rows, cols] FP8 E4M3 on device
-    float* row_scales{nullptr}; // [rows] F32 scale on device (max_abs / 448.0f)
+    uint8_t* data{nullptr};      // [rows, cols] FP8 E4M3 on device
+    float* row_scales{nullptr};  // [rows] F32 scale on device (max_abs / 448.0f)
     uint32_t rows{0};
     uint32_t cols{0};
+    uint16_t* bf16_ref{nullptr}; // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
 
     uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * cols; }
     uint64_t scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
@@ -77,10 +78,11 @@ bool pack_fp8_to_screen2bit(const Fp8Matrix& src,
 //   [512..767] 32 x uint2  hi_pair (8 exact 32-B sectors: paired K=64 even/odd high-2-bits)
 //   [768..799] 32 x uint8  gs      (1 exact 32-B sector: 32 FP8-E4M3 group scales in [0, 256])
 struct Q6Matrix {
-    uint8_t* blocks{nullptr};   // [rows, (cols / 1024) * 800] sector-aligned Q6Block1024
-    float* row_scales{nullptr}; // [rows] F32 (row_amax / (31.0f * 256.0f))
+    uint8_t* blocks{nullptr};    // [rows, (cols / 1024) * 800] sector-aligned Q6Block1024
+    float* row_scales{nullptr};  // [rows] F32 (row_amax / (31.0f * 256.0f))
     uint32_t rows{0};
     uint32_t cols{0};
+    uint16_t* bf16_ref{nullptr}; // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
 
     uint64_t row_bytes() const { return static_cast<uint64_t>(cols >> 10) * 800ull; }
     uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * row_bytes(); }

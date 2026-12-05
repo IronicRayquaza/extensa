@@ -2,6 +2,7 @@
 """Generate build.ninja for Extensa (C++20 + Blackwell CUDA sm_120a)."""
 import argparse
 import os
+import subprocess
 import sys
 
 CORE_CXX = [
@@ -44,13 +45,56 @@ def detect_cuda_path():
     return "/opt/cuda"
 
 
+def detect_cuda_arch():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip().splitlines()
+        if out:
+            cc = out[0].strip().replace(".", "")
+            if cc in ("120", "121"):
+                return f"{cc}a"
+    except Exception:
+        pass
+    return "120a"
+
+
+def detect_cpu_flags(portable=False):
+    flags = ["-O3"]
+    if not portable:
+        flags.append("-march=native")
+    cpu_features = set()
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    cpu_features.update(line.split(":", 1)[1].split())
+                    break
+    except Exception:
+        pass
+    # AVX2 + FMA + F16C are required for CPU MoE miss kernels (portable across AMD Zen & Intel Haswell+).
+    # AVX-VNNI is auto-enabled only when supported by the host CPU (clean AVX2 fallback otherwise!).
+    for feat, flag in (("avx2", "-mavx2"), ("fma", "-mfma"), ("f16c", "-mf16c")):
+        if not cpu_features or feat in cpu_features:
+            flags.append(flag)
+    if not portable and "avx_vnni" in cpu_features:
+        flags.append("-mavxvnni")
+    return " ".join(flags)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Configure Extensa ninja build")
     ap.add_argument("--models", default="qwen4_moe", help="Comma-separated model modules (default: qwen4_moe)")
-    ap.add_argument("--cuda-arch", default="120a", help="CUDA SM architecture (default: 120a)")
+    ap.add_argument("--cuda-arch", default=None, help="CUDA SM architecture (default: auto-detect, e.g. 120a / 121a)")
     ap.add_argument("--cuda-path", default=detect_cuda_path(), help="CUDA toolkit root")
+    ap.add_argument("--portable", action="store_true", help="Build portable x86_64 AVX2 binary (no -march=native/-mavxvnni)")
     ap.add_argument("--debug", action="store_true", help="Build with debug symbols (-O1 -g)")
     args = ap.parse_args()
+    if args.cuda_arch is None:
+        args.cuda_arch = detect_cuda_arch()
 
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     for m in models:
@@ -64,7 +108,7 @@ def main():
         cxx_sources.extend(MODEL_SOURCES[m]["cxx"])
         cu_sources.extend(MODEL_SOURCES[m]["cu"])
 
-    opt_cxx = "-O1 -g" if args.debug else "-O3 -march=native -mavx2 -mfma -mf16c -mavxvnni -mwaitpkg"
+    opt_cxx = "-O1 -g -mavx2 -mfma -mf16c" if args.debug else detect_cpu_flags(portable=args.portable)
     opt_cu = "-O1 -g" if args.debug else "-O3 --use_fast_math"
     def_flags = " ".join(f"-D{d}" for d in defines)
 
@@ -124,7 +168,7 @@ def main():
 
     with open("build.ninja", "w") as f:
         f.write("\n".join(lines))
-    print(f"Configured build.ninja: models={models}, cuda={args.cuda_path}, arch=sm_{args.cuda_arch}")
+    print(f"Configured build.ninja: models={models}, cuda={args.cuda_path}, arch=sm_{args.cuda_arch}, cxx='{opt_cxx}'")
 
 
 if __name__ == "__main__":

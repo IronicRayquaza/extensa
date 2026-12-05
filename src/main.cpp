@@ -25,9 +25,10 @@ void print_usage() {
         "  extensa inspect   <model_dir> [--ctx N]\n"
         "  extensa tokenize  <model_dir> --prompt TEXT [--prompt-file PATH] [--effort xhigh|high|low|off]\n"
         "  extensa load-test <model_dir> [--ctx N] [--buffered-ple]\n"
-        "  extensa generate  <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--dflash <dflash_dir>]\n"
-        "                    [--spec-window N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N]\n"
-        "                    [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw] [--profile]\n"
+        "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--dflash <dflash_dir>]\n"
+        "                      [--spec-window N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N]\n"
+        "                      [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw] [--profile]\n"
+        "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32 [--ctx N]\n"
         "  extensa serve     <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
         "                    [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
         "                    [--temp F] [--top-p F] [--top-k N] [--ctx N] [--effort low|high|xhigh|off] [--buffered-ple]\n");
@@ -386,6 +387,64 @@ int cmd_generate(const std::string& model_dir,
     return 0;
 }
 
+int cmd_dump_logits(const std::string& model_dir,
+                    const std::string& prompt,
+                    const std::vector<int32_t>& pretokenized_ids,
+                    const std::string& out_path,
+                    uint32_t ctx_tokens,
+                    bool direct_ple) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    std::string err;
+    DeviceInfo dev{};
+    if (!query_device_info(0, dev, err)) {
+        std::fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+    tokenizer::Qwen4Tokenizer tok;
+    if (!tok.load(model_dir, err)) {
+        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<int32_t> ids = !pretokenized_ids.empty() ? pretokenized_ids : tok.encode(prompt, /*allow_special=*/true);
+    if (ids.empty()) {
+        std::fprintf(stderr, "error: 0 tokens\n");
+        return 1;
+    }
+
+    Qwen4Weights w;
+    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
+        std::fprintf(stderr, "load error: %s\n", err.c_str());
+        return 1;
+    }
+    Qwen4Engine eng;
+    if (!eng.init(&w, ctx_tokens, err)) {
+        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
+        return 1;
+    }
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        std::fprintf(stderr, "cannot open --out %s\n", out_path.c_str());
+        return 1;
+    }
+    std::vector<float> row;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
+            std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
+            return 1;
+        }
+        if (!eng.copy_logits_to_host(row, err)) {
+            std::fprintf(stderr, "copy_logits error: %s\n", err.c_str());
+            return 1;
+        }
+        ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
+    }
+    std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each) to %s (slots=%u)\n",
+                 ids.size(), row.size(), out_path.c_str(), w.expert_cache_slots);
+    return 0;
+}
+
 bool load_api_key_file(const std::string& path, std::string& out_key, std::string& err) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
@@ -557,6 +616,7 @@ int main(int argc, char** argv) {
     std::string prompt;
     std::string prompt_file;
     std::string prompt_ids_file;
+    std::string out_path;
     std::string dflash_dir;
     uint32_t spec_window = 8;
     std::string expert_profile;
@@ -580,6 +640,8 @@ int main(int argc, char** argv) {
             prompt_file = argv[++i];
         } else if (a == "--prompt-ids-file" && i + 1 < argc) {
             prompt_ids_file = argv[++i];
+        } else if (a == "--out" && i + 1 < argc) {
+            out_path = argv[++i];
         } else if (a == "--dflash" && i + 1 < argc) {
             dflash_dir = argv[++i];
         } else if (a == "--spec-window" && i + 1 < argc) {
@@ -674,6 +736,13 @@ int main(int argc, char** argv) {
         return cmd_generate(model_dir, dflash_dir, spec_window, expert_profile, prompt, pretokenized_ids, effort,
                             ctx_tokens, max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple,
                             raw_prompt, profile);
+    }
+    if (cmd == "dump-logits") {
+        if ((prompt.empty() && pretokenized_ids.empty()) || out_path.empty()) {
+            std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
+            return 2;
+        }
+        return cmd_dump_logits(model_dir, prompt, pretokenized_ids, out_path, ctx_tokens, direct_ple);
     }
     if (cmd == "serve") {
         const float serve_temp = temp_set ? temperature : 0.7f;

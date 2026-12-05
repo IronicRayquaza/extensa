@@ -4,6 +4,7 @@
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/gemv.hpp"
+#include "extensa/ops/philox.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -118,6 +119,113 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
         prev = best_id;
     }
 }
+
+namespace {
+
+void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
+                                       const float* cand_lp,
+                                       const float* sel_h,
+                                       const uint16_t* pred_cb,
+                                       const uint16_t* succ_cb,
+                                       int32_t anchor_tok,
+                                       int32_t base_pos,
+                                       uint32_t n_pos,
+                                       uint32_t top_k,
+                                       uint32_t rank,
+                                       float temperature,
+                                       float top_p,
+                                       uint64_t seed,
+                                       int32_t* out_tokens,
+                                       float* out_probs,
+                                       DraftPosDist* out_dists) {
+    std::vector<float> ph(rank);
+    const uint32_t eff_k = std::min<uint32_t>(top_k, DraftPosDist::kMaxK);
+    const float inv_t = 1.0f / std::max(temperature, 1e-4f);
+    int32_t prev = anchor_tok;
+
+    for (uint32_t p = 0; p < n_pos; ++p) {
+        const uint16_t* pred_row = pred_cb + static_cast<size_t>(prev) * rank;
+        const float* h_row = sel_h + static_cast<size_t>(p) * rank;
+        for (uint32_t r = 0; r < rank; ++r) {
+            ph[r] = bf16_to_f32_host(pred_row[r]) * h_row[r];
+        }
+
+        std::pair<float, uint32_t> scored[DraftPosDist::kMaxK];
+        for (uint32_t c = 0; c < eff_k; ++c) {
+            const int32_t cid = cand_ids[static_cast<size_t>(p) * top_k + c];
+            const uint16_t* succ_row = succ_cb + static_cast<size_t>(cid) * rank;
+            float dot = 0.0f;
+            for (uint32_t r = 0; r < rank; ++r) {
+                dot += ph[r] * bf16_to_f32_host(succ_row[r]);
+            }
+            const float lp = cand_lp[static_cast<size_t>(p) * top_k + c];
+            scored[c] = {lp + dot, c};
+        }
+        // Simple insertion sort on <=16 elements (faster than introsort & zero GCC false-positive warnings)
+        for (uint32_t i = 1u; i < eff_k; ++i) {
+            const auto key = scored[i];
+            uint32_t j = i;
+            while (j > 0u && scored[j - 1u].first < key.first) {
+                scored[j] = scored[j - 1u];
+                --j;
+            }
+            scored[j] = key;
+        }
+
+        const float max_s = scored[0].first;
+        float probs[DraftPosDist::kMaxK];
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < eff_k; ++i) {
+            probs[i] = std::exp((scored[i].first - max_s) * inv_t);
+            sum += probs[i];
+        }
+        const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(eff_k));
+        for (uint32_t i = 0; i < eff_k; ++i) probs[i] *= inv_sum;
+
+        uint32_t cut = eff_k;
+        if (top_p < 1.0f) {
+            float cum = 0.0f;
+            for (uint32_t i = 0; i < eff_k; ++i) {
+                cum += probs[i];
+                if (cum >= top_p) {
+                    cut = i + 1u;
+                    break;
+                }
+            }
+            float nsum = 0.0f;
+            for (uint32_t i = 0; i < cut; ++i) nsum += probs[i];
+            if (nsum > 0.0f) {
+                for (uint32_t i = 0; i < cut; ++i) probs[i] /= nsum;
+            }
+        }
+
+        auto& dist = out_dists[p];
+        dist.count = cut;
+        for (uint32_t i = 0; i < cut; ++i) {
+            dist.ids[i] = cand_ids[static_cast<size_t>(p) * top_k + scored[i].second];
+            dist.probs[i] = probs[i];
+        }
+
+        const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(p));
+        float draw = ops::philox_u01(seed, sample_pos, ops::kPhiloxDraft);
+        uint32_t pick = cut - 1u;
+        for (uint32_t i = 0; i < cut; ++i) {
+            draw -= probs[i];
+            if (draw <= 0.0f) {
+                pick = i;
+                break;
+            }
+        }
+        const int32_t chosen_id = dist.ids[pick];
+        out_tokens[p] = chosen_id;
+        // Use true full-vocab marginal probability exp(cand_lp) for calibrated adaptive verify window sizing!
+        const float chosen_lp = cand_lp[static_cast<size_t>(p) * top_k + scored[pick].second];
+        if (out_probs) out_probs[p] = std::exp(std::min(0.0f, chosen_lp));
+        prev = chosen_id;
+    }
+}
+
+}  // namespace
 
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
@@ -544,7 +652,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                            void* stream,
                            int32_t* out_draft,
                            std::string& err,
-                           float* out_probs) {
+                           float* out_probs,
+                           DraftPosDist* out_dists,
+                           float draft_temp,
+                           float draft_top_p,
+                           uint64_t draft_seed) {
     if (!loaded_) {
         err = "dflash2: drafter not loaded";
         return false;
@@ -590,7 +702,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         supp_dirty_ = false;
     }
 
-    bool gpu_sel_active = use_gpu_selector_;
+    const bool stochastic = (draft_temp > 0.0f && out_dists != nullptr);
+    bool gpu_sel_active = use_gpu_selector_ && !stochastic;
     if (const char* env_cpu = std::getenv("EXTENSA_CPU_SELECTOR")) {
         if (std::atoi(env_cpu) != 0) gpu_sel_active = false;
     }
@@ -749,9 +862,17 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         const uint16_t* succ_ptr = h_succ_cb_mapped_
             ? static_cast<const uint16_t*>(h_succ_cb_mapped_)
             : host_succ_cb_.data();
-        dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
-                                          pred_ptr, succ_ptr,
-                                          anchor_tok, D1, cfg_.selector_top_k, cfg_.selector_rank, out_draft, out_probs);
+        if (stochastic) {
+            dflash2_sample_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
+                                              pred_ptr, succ_ptr,
+                                              anchor_tok, pos, D1, cfg_.selector_top_k, cfg_.selector_rank,
+                                              draft_temp, draft_top_p, draft_seed,
+                                              out_draft, out_probs, out_dists);
+        } else {
+            dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
+                                              pred_ptr, succ_ptr,
+                                              anchor_tok, D1, cfg_.selector_top_k, cfg_.selector_rank, out_draft, out_probs);
+        }
     }
     return true;
 }

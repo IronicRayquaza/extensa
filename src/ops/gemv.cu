@@ -2404,6 +2404,9 @@ __global__ void nvfp4_grouped_down_accum_kernel(const uint8_t* const* __restrict
 }  // namespace
 
 bool gemv_fp8(const Fp8Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err) {
+    if (w.bf16_ref != nullptr) {
+        return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
+    }
     if ((w.cols & 15u) != 0) {
         err = "gemv_fp8 requires cols % 16 == 0";
         return false;
@@ -3985,6 +3988,9 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
 }
 
 bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err) {
+    if (w.bf16_ref != nullptr) {
+        return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
+    }
     if ((w.cols & 1023u) != 0) {
         err = "gemv_q6 requires cols % 1024 == 0";
         return false;
