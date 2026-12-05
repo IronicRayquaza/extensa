@@ -1,4 +1,5 @@
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/ops/fp_unpack.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -42,7 +43,7 @@ __device__ __forceinline__ float f16_to_f32(uint16_t b) {
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
-    return __half2float(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3));
+    return __half2float(::extensa::ops::fp8_e4m3_to_halfraw(b));
 }
 
 bool check_launch(const char* name, std::string& err) {

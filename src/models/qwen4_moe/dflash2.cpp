@@ -67,7 +67,8 @@ bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std:
         }
     }
     if (out.target_layer_ids.empty() || out.block_size < 2 || out.block_size > 16 ||
-        out.head_dim != 128 || out.conv_kernel_size != 2 || (out.hidden_size % out.conv_group_size) != 0) {
+        out.head_dim != 128 || out.conv_kernel_size != 2 || out.conv_group_size == 0 ||
+        (out.hidden_size % out.conv_group_size) != 0) {
         err = "dflash2: unsupported drafter config parameters";
         return false;
     }

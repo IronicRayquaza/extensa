@@ -1,5 +1,7 @@
-Extensa — Modular 8 GB Blackwell Inference Engine
+Extensa — Modular 8 GB+ Consumer GPU Inference Engine
 Copyright (c) 2026 dialectmaterial
+
+Licensed under the Apache License, Version 2.0.
 
 Architectural ideas and lessons informed by:
 - squid5060 / squid5090 (Apache-2.0) — 8 GB unified expert cache, hybrid AVX-VNNI + PCIe miss splitting, lazy KV & idle-sleep
@@ -7,3 +9,10 @@ Architectural ideas and lessons informed by:
 - FlashInfer / NVIDIA Model Optimizer (Apache-2.0) — SM120 NVFP4 block-scaled numerics
 - Google Research TurboQuant / PolarQuant — Hadamard-rotated low-bit KV compression
 - RadixArk / Qwen Team (Apache-2.0) — Qwen4-35B-A3B model & NVFP4/DFlash2 checkpoints
+
+Third-party components and algorithms used:
+- HuggingFace Transformers (Apache-2.0) — RoPE inv_freq convention and FP64->FP32 frequency table (src/models/qwen4_moe/ops.cu)
+- Philox4x32-10 counter-based RNG — Salmon, Moraes, Dror & Shawul, "Parallel Random Numbers: As Easy as 1, 2, 3" (SC'11) / Random123 (BSD-3-Clause); clean-room implementation (include/extensa/ops/philox.hpp)
+- tiktoken (MIT) — BPE tokenizer model format (src/tokenizer/tiktoken_bpe.cpp)
+- liburing (MIT / LGPL-2.1) — Linux async I/O (include/extensa/core/io_uring_store.hpp)
+- PCRE2 (BSD-3-Clause) — regex pretokenizer

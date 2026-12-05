@@ -1,0 +1,85 @@
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
+#include <cuda_fp4.h>
+#define EXTENSA_HAVE_CUDA_FP4 1
+#else
+#define EXTENSA_HAVE_CUDA_FP4 0
+#endif
+
+#include <cstdint>
+
+namespace extensa::ops {
+
+// Architecture-portable, bit-exact FP8 (E4M3) & FP4 (E2M1) -> FP16 unpackers:
+//   - sm_120a / sm_121a (__CUDA_ARCH__ >= 1000): native Blackwell hardware PTX
+//     (cvt.rn.f16x2.e2m1x2 and cvt.rn.f16x2.e4m3x2 — zero regression).
+//   - sm_89 Ada Lovelace (__CUDA_ARCH__ >= 890): native FP8 hardware PTX
+//     (cvt.rn.f16x2.e4m3x2, PTX 8.1+ / CUDA 12.1+) + branchless register-only
+//     SWAR FP4 e2m1x2 -> f16x2 unpack (zero LUT, zero shared memory).
+//   - sm_86 Ampere (__CUDA_ARCH__ < 890): branchless register-only SWAR unpack
+//     for both e2m1x2 -> f16x2 and e4m3 / e4m3x2 -> f16 / f16x2 using explicit
+//     non-FTZ PTX mul.rn.f16 / mul.rn.f16x2 (immune to --use_fast_math -ftz=true).
+
+__device__ __forceinline__ __half_raw fp8_e4m3_to_halfraw(uint8_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    return __nv_cvt_fp8_to_halfraw(b, __NV_E4M3);
+#else
+    const uint32_t u = static_cast<uint32_t>(b);
+    const uint32_t sgn = (u << 8) & 0x8000u;
+    const uint32_t mag = (u << 7) & 0x3F80u;
+    // E4M3 NaN is 0x7F / 0xFF (mag == 0x3F80). Adding 0x0080 sets bit 14 (0x4000) iff NaN.
+    const uint32_t nan_flag = (mag + 0x0080u) & 0x4000u;
+    // Finite values encode value * 2^-8 (normal or subnormal FP16); NaNs map to canonical 0x7E00.
+    const unsigned short raw = static_cast<unsigned short>(
+        (sgn | mag | nan_flag) & ~((nan_flag << 1) | (nan_flag >> 6) | (nan_flag >> 7)));
+    const unsigned short scale_256 = 0x5C00u;  // exact 2^8 = 256.0 in IEEE-754 binary16
+    unsigned short out;
+    asm("mul.rn.f16 %0, %1, %2;" : "=h"(out) : "h"(raw), "h"(scale_256));
+    __half_raw res;
+    res.x = out;
+    return res;
+#endif
+}
+
+__device__ __forceinline__ __half2_raw fp8x2_e4m3_to_halfraw2(uint16_t pair) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    return __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
+#else
+    const uint32_t u = static_cast<uint32_t>(pair);
+    // Spread low byte into bits [7:0] and high byte into bits [23:16].
+    const uint32_t x = (u & 0x00FFu) | ((u & 0xFF00u) << 8);
+    const uint32_t sgn = (x << 8) & 0x80008000u;
+    const uint32_t mag = (x << 7) & 0x3F803F80u;
+    // SWAR per-lane E4M3 NaN detection (0x7F / 0xFF -> mag == 0x3F80 -> carry into bit 14, no cross-lane carry).
+    const uint32_t nan_flag = (mag + 0x00800080u) & 0x40004000u;
+    const uint32_t raw =
+        (sgn | mag | nan_flag) & ~((nan_flag << 1) | (nan_flag >> 6) | (nan_flag >> 7));
+    uint32_t out;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(raw), "r"(0x5C005C00u));
+    return *reinterpret_cast<const __half2_raw*>(&out);
+#endif
+}
+
+// Low nibble -> .x (even index), high nibble -> .y (odd index).
+__device__ __forceinline__ __half2_raw fp4x2_e2m1_to_halfraw2(uint8_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+    return __nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1);
+#else
+    const uint32_t u = static_cast<uint32_t>(byte);
+    // Spread low nibble to [3:0] and high nibble to [19:16], then place sign at bit 15/31 and mag at [11:9]/[27:25].
+    // Yields exact e2m1 * 2^-14 in IEEE-754 binary16 (subnormal 0x0200 = 2^-15 for mag=1 -> 0.5).
+    const uint32_t x = u | (u << 12);
+    const uint32_t raw = ((x << 12) & 0x80008000u) | ((x << 9) & 0x0E000E00u);
+    uint32_t out;
+    // Explicit non-FTZ mul.rn.f16x2 by 2^14 = 16384.0 (0x7400) normalizes subnormal 0.5 and preserves -0.0.
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(raw), "r"(0x74007400u));
+    return *reinterpret_cast<const __half2_raw*>(&out);
+#endif
+}
+
+}  // namespace extensa::ops

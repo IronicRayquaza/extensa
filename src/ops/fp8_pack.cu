@@ -1,3 +1,4 @@
+#include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/fp8_pack.hpp"
 
 #include <cuda_bf16.h>
@@ -207,7 +208,7 @@ __global__ void fp8_to_screen2bit_kernel(const uint8_t* __restrict__ src_fp8,
     // 1. Compute row RMS of FP8 values
     float sq = 0.0f;
     for (uint32_t c = tid; c < cols; c += 128u) {
-        const float v = __half2float(__nv_cvt_fp8_to_halfraw(row_in[c], __NV_E4M3));
+        const float v = __half2float(fp8_e4m3_to_halfraw(row_in[c]));
         sq = fmaf(v, v, sq);
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -229,7 +230,7 @@ __global__ void fp8_to_screen2bit_kernel(const uint8_t* __restrict__ src_fp8,
         uint8_t q[16];
 #pragma unroll
         for (uint32_t j = 0; j < 16u; ++j) {
-            const float v = __half2float(__nv_cvt_fp8_to_halfraw(row_in[base + j], __NV_E4M3));
+            const float v = __half2float(fp8_e4m3_to_halfraw(row_in[base + j]));
             uint8_t code;
             if (v < -thr) code = 0u;
             else if (v < 0.0f) code = 1u;
@@ -313,7 +314,7 @@ __global__ void bf16_to_q6_32_kernel(const __nv_bfloat16* __restrict__ src,
             if (gamax > 0.0f) {
                 const float gs_raw = fminf(gamax / 31.0f, 448.0f);
                 gs_fp8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(gs_raw, __NV_SATFINITE, __NV_E4M3));
-                const float gs_exact = __half2float(__nv_cvt_fp8_to_halfraw(gs_fp8, __NV_E4M3));
+                const float gs_exact = __half2float(fp8_e4m3_to_halfraw(gs_fp8));
                 if (gs_exact > 0.0f) {
                     const int qi = max(-31, min(31, __float2int_rn(val / gs_exact)));
                     u = static_cast<uint32_t>(qi + 32);

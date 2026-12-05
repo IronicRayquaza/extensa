@@ -49,12 +49,16 @@ Measured on an **NVIDIA GeForce RTX 5060 Laptop GPU** (`sm_120a`, 7.62 GiB usabl
 ## Quickstart
 
 ### Requirements
-- **Linux x86_64** with an **NVIDIA Blackwell GPU** (`sm_120a` / `sm_121a`: RTX 5060 / 5070 / 5080 / 5090 / PRO 5000 / DGX Spark, ≥ 8 GB VRAM)
-- **x86_64 CPU** with `AVX2` + `FMA` + `F16C` (AMD Ryzen & Intel Haswell+; `AVX-VNNI` auto-detected when available; 32 GB+ system RAM recommended)
-- **Build tools:** CUDA Toolkit 13.0+, `g++` (C++20), `ninja`, `liburing-dev`, `libpcre2-dev`, and `python3` (only to generate `build.ninja`)
-- **Model weights:**
-  - Target: [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
-  - Drafter (optional, strongly recommended): [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+- **Linux x86_64** with an **NVIDIA Blackwell GPU** (`sm_120a`: RTX 5060 / 5070 / 5080 / 5090 / PRO 5000, ≥ 8 GB VRAM — primary tested target) or **experimental RTX 30xx/40xx** (`sm_86` / `sm_89`, auto-detected by `configure.py` with bit-exact SWAR FP4/FP8 unpacking)
+- **x86_64 CPU** with `AVX2` + `FMA` + `F16C` (AMD Ryzen & Intel Haswell+; `AVX-VNNI` auto-detected when available; 32 GB+ system RAM recommended for 8–16 GB GPUs)
+- **Build tools:** CUDA Toolkit 13.0+ (12.x+ for `sm_86`/`sm_89`), `g++` (C++20), `ninja`, `liburing`, `libpcre2`, and `python3` (only to generate `build.ninja`)
+  - **Arch / Omarchy:** `sudo pacman -S ninja liburing pcre2`
+  - **Ubuntu / Debian:** `sudo apt install ninja-build liburing-dev libpcre2-dev`
+  - **Fedora:** `sudo dnf install ninja-build liburing-devel pcre2-devel`
+- **Model weights (~46 GB NVMe total):**
+  - Target (`~44 GB`): [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
+  - Drafter (`~2 GB`, optional, strongly recommended): [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+- **Filesystem tip:** Pass `--buffered-ple` if your filesystem does not support `O_DIRECT` (ZFS, overlayfs, tmpfs, or WSL2).
 
 ### 1. Build & Download Weights
 ```bash
@@ -105,7 +109,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
    - **Pinned Host RAM (`~16.9 GiB`):** Maps all 10,240 NVFP4 routed experts + DFlash2's GPU-mapped rank-256 selector codebooks + cold KV overflow pages + multi-chat prefix snapshots (`1.5 GiB` LRU cap).
    - **NVMe SSD (`19.1 GiB`):** Streams the FP8 Per-Layer Embedding (PLE) n-gram table (supporting both F32 & BF16 `weight_scale` checkpoints) via `io_uring O_DIRECT` overlapped inside Layer 0, fronted by an 8 MiB in-RAM direct-mapped PLE cache.
 2. **Sector-Aligned `Q6_32` Dense & Output Head + Full On-GPU Sampling (`argmax` + `top-K` + Repetition Penalty + Philox)**
-   - Quantizes GDN, QSA, PLE, `hc.down`, and `lm_head` on-load from BF16 into sector-aligned `Q6Block1024` (`6.25 bpw`, `1.5×` lower quantization error than row-scaled FP8) — freeing **+297 extra VRAM expert slots** while hitting **358 GB/s** effective bandwidth on `lm_head` (`1.11–1.15 ms`) via zero-shared-memory direct-L1 `float4 → half2 → TC MMA` kernels, paired with on-GPU `apply_repetition_penalty_batch`, 64-tile `argmax_batch_f32`, 64-tile warp-bitonic `topk_batch_f32` (`<= 4 KB` D2H instead of `8 MB`!), and rollback-safe stateless `Philox4x32-10` seeded RNG.
+   - Quantizes GDN, QSA, PLE, `hc.down`, and `lm_head` on-load from BF16 into sector-aligned `Q6Block1024` (`6.25 bpw`, `1.5×` lower quantization error than row-scaled FP8) — freeing **+246 extra VRAM expert slots** while hitting **358 GB/s** L2-assisted effective bandwidth on `lm_head` (`1.11–1.15 ms`) via zero-shared-memory direct-L1 `float4 → half2 → TC MMA` kernels, paired with on-GPU `apply_repetition_penalty_batch`, 64-tile `argmax_batch_f32`, 64-tile warp-bitonic `topk_batch_f32` (`<= 4 KB` D2H instead of `8 MB`!), and rollback-safe stateless `Philox4x32-10` seeded RNG.
 3. **DFlash2 Block-Diffusion Speculative Decoding (Dynamic Supplement + 16-Warp GPU Selector)**
    - Runs `RadixArk/Qwen4-35B-A3B-Dflash2` (Four-over-Six NVFP4 weights + dynamic 512-token per-sequence supplement via `gemv_q6_gather_batch` + 16-warp parallel GPU lazy rank-256 selector inside cached `cudaGraphExec_t`, `~2.0 ms/round`) fed by **layer `L+1`'s learned Hyper-Connection mixed attention inputs** (`+1.4–1.8` extra accepted tokens/round over residual averaging), combined with adaptive verify windows (`W ∈ [3..8]`) and an **O(1) full-history 6-gram + 4-gram suffix hash table** across all 128K committed tokens.
 4. **ReplaySSM Immutable FP32 Gated DeltaNet**
@@ -114,7 +118,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
    - **Decode:** 1-warp order-key router + resident hit experts running through zero-barrier FP16 Tensor Core grouped NVFP4 kernels (`275 GB/s`) overlapped concurrently with **14-thread dynamic work-stealing Bias-12 unsigned-LUT AVX-VNNI** (4-row ILP) executing cache misses on host RAM.
    - **Prefill:** For prompts `≥ 96` tokens, borrows tail expert slots to run a **6-buffer cross-layer overlapped PCIe pipeline** (`21.7 GB/s` effective) into `N=32` grouped NVFP4 Tensor Core MoE, dequant-once dense cuBLAS GEMMs, deduplicated batched PLE, multi-CTA tiled + 4-pass radix sparse QSA indexing (`3.65 ms/10L` at 128K), and zero-barrier 4-head register-shared Split-KV attention (**`1,706–1,845 tok/s`** at 8K–15.6K context), restoring hot slots in `10–27 ms`.
 6. **Elastic Demand-Paged INT8 KV, Host-Paged Cold Spill & Multi-Chat Snapshots**
-   - Allocates lossless INT8 KV + FP16 scales + FP32 MQA indexer blocks in **1,024-token pages** (`11.56 MiB` = 7 tail expert slots) on demand (`0 MiB` static KV reservation), keeps the first 2K attention-sink pages + most recent pages hot in GDDR7 while spilling cold middle pages to GPU-mapped pinned host RAM up to 128K+ (`0.00e+00` parity), and auto-parks multi-chat prefix snapshots in a `1.5 GiB` LRU host cache (`16` entries, ~15–25 ms `A → B → A` switching).
+   - Allocates exact-parity INT8 KV + FP16 scales + FP32 MQA indexer blocks in **1,024-token pages** (`11.56 MiB` = 7 tail expert slots) on demand (`0 MiB` static KV reservation), keeps the first 2K attention-sink pages + most recent pages hot in GDDR7 while spilling cold middle pages to GPU-mapped pinned host RAM up to 128K+ (`0.00e+00` paged/host-spill parity), and auto-parks multi-chat prefix snapshots in a `1.5 GiB` LRU host cache (`16` entries, ~15–25 ms `A → B → A` switching).
 
 ---
 
@@ -152,7 +156,7 @@ Point any OpenAI-compatible client (Open WebUI, Pi, OpenCode, `curl`, Python SDK
 | `--raw` / `--profile` | off | Skip chat template framing / print per-component latency buckets (`generate`) |
 
 ### Environment Overrides
-- `EXTENSA_CPU_THREADS` — Override hybrid AVX-VNNI CPU MoE worker thread count (default: all P+E cores)
+- `EXTENSA_CPU_THREADS` — Override hybrid AVX2/AVX-VNNI CPU MoE worker thread count (default: `14`, clamped to available cores)
 - `EXTENSA_VRAM_KV_PAGES` — Override maximum resident hot VRAM KV page count before spilling cold pages to pinned RAM
 - `EXTENSA_DRAFT_VOCAB` — Override DFlash2 draft head shortlist size (`32768`, `81920`, or `0` for full 248K)
 - `EXTENSA_CPU_SELECTOR` — Set to `1` to force CPU rank-256 DFlash2 candidate selector instead of GPU-mapped selector

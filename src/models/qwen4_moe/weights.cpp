@@ -457,7 +457,10 @@ bool Qwen4Weights::load(const std::string& model_dir,
                                      extra_vram_reserve_bytes;
     if (free_now > runtime_reserve + S::kExpertSlotBytes) {
         const uint64_t cache_pool = free_now - runtime_reserve;
-        expert_cache_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, S::kTotalExperts));
+        // Allow surplus slots above kTotalExperts for elastic KV pages on 24–32 GB+ GPUs (0 expert evictions!).
+        const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
+        const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * 7ull;
+        expert_cache_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, max_pool_slots));
         if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
             const int v = std::atoi(env_max);
             if (v >= 0) expert_cache_slots = std::min<uint32_t>(expert_cache_slots, static_cast<uint32_t>(v));

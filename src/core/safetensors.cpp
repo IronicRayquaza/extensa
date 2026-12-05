@@ -120,7 +120,7 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
             close();
             return false;
         }
-        if (hdr_len == 0 || 8 + hdr_len > static_cast<uint64_t>(st.st_size)) {
+        if (st.st_size < 8 || hdr_len == 0 || hdr_len > static_cast<uint64_t>(st.st_size) - 8ull) {
             err = "corrupt safetensors header length in " + files[si];
             ::close(fd);
             close();
@@ -166,9 +166,12 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
                 close();
                 return false;
             }
-            const uint64_t o0 = static_cast<uint64_t>(off_v->as_array()[0].as_i64());
-            const uint64_t o1 = static_cast<uint64_t>(off_v->as_array()[1].as_i64());
-            if (o1 < o0 || base + o1 > static_cast<uint64_t>(st.st_size)) {
+            const int64_t o0_s = off_v->as_array()[0].as_i64(-1);
+            const int64_t o1_s = off_v->as_array()[1].as_i64(-1);
+            const uint64_t o0 = static_cast<uint64_t>(o0_s);
+            const uint64_t o1 = static_cast<uint64_t>(o1_s);
+            const uint64_t file_sz = static_cast<uint64_t>(st.st_size);
+            if (o0_s < 0 || o1_s < 0 || o1 < o0 || o1 > file_sz - base) {
                 err = "out-of-bounds data_offsets for '" + name + "' in " + files[si];
                 close();
                 return false;
@@ -178,8 +181,16 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
             ti.dtype = parse_dtype(dt_v->as_string_or(""));
             if (sh_v->is_array()) {
                 ti.shape.reserve(sh_v->as_array().size());
+                uint64_t elems = 1;
                 for (const auto& d : sh_v->as_array()) {
-                    ti.shape.push_back(d.as_i64());
+                    const int64_t dim = d.as_i64(-1);
+                    if (dim < 0 || (dim > 0 && elems > (UINT64_MAX / static_cast<uint64_t>(dim)))) {
+                        err = "invalid/overflow tensor shape for '" + name + "' in " + files[si];
+                        close();
+                        return false;
+                    }
+                    elems *= static_cast<uint64_t>(dim);
+                    ti.shape.push_back(dim);
                 }
             }
             ti.shard_index = si;

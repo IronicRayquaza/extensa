@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Generate build.ninja for Extensa (C++20 + Blackwell CUDA sm_120a)."""
+"""Generate build.ninja for Extensa (C++20 + CUDA sm_86/sm_89/sm_120a)."""
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
@@ -39,6 +40,14 @@ MODEL_SOURCES = {
 
 
 def detect_cuda_path():
+    env_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    if env_home and os.path.exists(os.path.join(env_home, "bin", "nvcc")):
+        return env_home
+    nvcc_bin = shutil.which("nvcc")
+    if nvcc_bin:
+        cand = os.path.dirname(os.path.dirname(os.path.realpath(nvcc_bin)))
+        if os.path.exists(os.path.join(cand, "include", "cuda_runtime.h")):
+            return cand
     for candidate in ("/opt/cuda", "/usr/local/cuda"):
         if os.path.exists(os.path.join(candidate, "bin", "nvcc")):
             return candidate
@@ -46,6 +55,7 @@ def detect_cuda_path():
 
 
 def detect_cuda_arch():
+    cc_map = {"8.6": "86", "8.9": "89", "12.0": "120a", "12.1": "121a"}
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
@@ -54,9 +64,9 @@ def detect_cuda_arch():
             timeout=5,
         ).strip().splitlines()
         if out:
-            cc = out[0].strip().replace(".", "")
-            if cc in ("120", "121"):
-                return f"{cc}a"
+            cc = out[0].strip()
+            if cc in cc_map:
+                return cc_map[cc]
     except Exception:
         pass
     return "120a"
@@ -88,7 +98,7 @@ def detect_cpu_flags(portable=False):
 def main():
     ap = argparse.ArgumentParser(description="Configure Extensa ninja build")
     ap.add_argument("--models", default="qwen4_moe", help="Comma-separated model modules (default: qwen4_moe)")
-    ap.add_argument("--cuda-arch", default=None, help="CUDA SM architecture (default: auto-detect, e.g. 120a / 121a)")
+    ap.add_argument("--cuda-arch", default=None, help="CUDA SM architecture: 86 (RTX 30xx), 89 (RTX 40xx), 120a (RTX 50xx), 121a (default: auto)")
     ap.add_argument("--cuda-path", default=detect_cuda_path(), help="CUDA toolkit root")
     ap.add_argument("--portable", action="store_true", help="Build portable x86_64 AVX2 binary (no -march=native/-mavxvnni)")
     ap.add_argument("--debug", action="store_true", help="Build with debug symbols (-O1 -g)")

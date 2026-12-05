@@ -1,8 +1,8 @@
+#include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/gemv.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -21,18 +21,18 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
-    return __half2float(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3));
+    return __half2float(fp8_e4m3_to_halfraw(b));
 }
 
 __device__ __forceinline__ float2 fp8x2_to_f32x2(uint16_t pair) {
-    const __half2 h2 = __half2(__nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3));
+    const __half2 h2 = __half2(fp8x2_e4m3_to_halfraw2(pair));
     return __half22float2(h2);
 }
 
-// Native Blackwell sm_120a hardware instruction: cvt.rn.f16x2.e2m1x2!
+// Native Blackwell sm_120a hardware cvt.rn.f16x2.e2m1x2 (>= sm_100) or branchless SWAR unpack (< sm_100).
 // Low nibble -> .x (even index), high nibble -> .y (odd index).
 __device__ __forceinline__ float2 fp4x2_to_f32x2(uint8_t byte) {
-    const __half2 h2 = __half2(__nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1));
+    const __half2 h2 = __half2(fp4x2_e2m1_to_halfraw2(byte));
     return __half22float2(h2);
 }
 
@@ -389,9 +389,9 @@ __global__ void nvfp4_down_reduce_kernel(const uint8_t* const* __restrict__ slot
     }
 }
 
-// Single-instruction Blackwell hardware FP8-E4M3x2 -> packed FP16x2 (uint32_t) for mma.sync.m16n8k16.f16!
+// Hardware FP8-E4M3x2 -> packed FP16x2 (sm_89+ / sm_120a) or branchless SWAR unpack (sm_86) for mma.sync.m16n8k16.f16.
 __device__ __forceinline__ uint32_t fp8x2_to_f16x2_u32(uint16_t pair) {
-    const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3);
+    const __half2_raw h2 = fp8x2_e4m3_to_halfraw2(pair);
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
 
@@ -1141,9 +1141,9 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     }
 }
 
-// Fast 2-instruction Blackwell FP4x2 -> scaled FP16x2 (uint32_t) for mma.sync.m16n8k16.f16!
+// Fast FP4x2 -> scaled FP16x2 (uint32_t) for mma.sync.m16n8k16.f16 (native sm_120a / SWAR sm_86 & sm_89).
 __device__ __forceinline__ uint32_t fp4x2_scaled_to_f16x2_u32(uint8_t byte, __half2 sc2) {
-    const __half2 h2 = __hmul2(__half2(__nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1)), sc2);
+    const __half2 h2 = __hmul2(__half2(fp4x2_e2m1_to_halfraw2(byte)), sc2);
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
 
@@ -1476,8 +1476,8 @@ nvfp4_grouped_gate_up_f16_tc_kernel(const uint8_t* const* __restrict__ unique_sl
             const uint32_t src_lane = (g << 2) | sub;
             const uint32_t s0_word = __shfl_sync(0xffffffffu, sc0_pack, src_lane);
             const uint32_t s1_word = __shfl_sync(0xffffffffu, sc1_pack, src_lane);
-            const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((s0_word >> (c * 8u)) & 0xFFu, __NV_E4M3)));
-            const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((s1_word >> (c * 8u)) & 0xFFu, __NV_E4M3)));
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((s0_word >> (c * 8u)) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((s1_word >> (c * 8u)) & 0xFFu))));
 
             const uint32_t grp = (k0 >> 4) + c;
             const uint2 u0 = reinterpret_cast<const uint2*>(w_r0)[grp];
@@ -1611,8 +1611,8 @@ nvfp4_grouped_down_accum_f16_tc_kernel(const uint8_t* const* __restrict__ unique
             const uint32_t src_lane = (g << 2) | sub;
             const uint32_t s0_word = __shfl_sync(0xffffffffu, sc0_pack, src_lane);
             const uint32_t s1_word = __shfl_sync(0xffffffffu, sc1_pack, src_lane);
-            const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((s0_word >> (c * 8u)) & 0xFFu, __NV_E4M3)));
-            const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((s1_word >> (c * 8u)) & 0xFFu, __NV_E4M3)));
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((s0_word >> (c * 8u)) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((s1_word >> (c * 8u)) & 0xFFu))));
 
             const uint32_t grp = (k0 >> 4) + c;
             const uint2 u0 = reinterpret_cast<const uint2*>(w_r0)[grp];
@@ -1742,8 +1742,8 @@ nvfp4_grouped_gate_up_f16_tc_n32_kernel(const uint8_t* const* __restrict__ uniqu
             const uint32_t src_lane = (g << 2) | sub;
             const uint32_t s0_word = __shfl_sync(0xffffffffu, sc0_pack, src_lane);
             const uint32_t s1_word = __shfl_sync(0xffffffffu, sc1_pack, src_lane);
-            const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((s0_word >> (c * 8u)) & 0xFFu, __NV_E4M3)));
-            const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((s1_word >> (c * 8u)) & 0xFFu, __NV_E4M3)));
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((s0_word >> (c * 8u)) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((s1_word >> (c * 8u)) & 0xFFu))));
 
             const uint32_t grp = (k0 >> 4) + c;
             const uint2 u0 = reinterpret_cast<const uint2*>(w_r0)[grp];
@@ -1891,8 +1891,8 @@ nvfp4_grouped_down_accum_f16_tc_n32_kernel(const uint8_t* const* __restrict__ un
             const uint32_t src_lane = (g << 2) | sub;
             const uint32_t s0_word = __shfl_sync(0xffffffffu, sc0_pack, src_lane);
             const uint32_t s1_word = __shfl_sync(0xffffffffu, sc1_pack, src_lane);
-            const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((s0_word >> (c * 8u)) & 0xFFu, __NV_E4M3)));
-            const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((s1_word >> (c * 8u)) & 0xFFu, __NV_E4M3)));
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((s0_word >> (c * 8u)) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((s1_word >> (c * 8u)) & 0xFFu))));
 
             const uint32_t grp = (k0 >> 4) + c;
             const uint2 u0 = reinterpret_cast<const uint2*>(w_r0)[grp];
@@ -2032,8 +2032,8 @@ nvfp4_grouped_gate_up_tc_kernel(const uint8_t* const* __restrict__ unique_slots,
             const uint32_t grp = (k0 >> 4) + c;
             const uint2 u0 = reinterpret_cast<const uint2*>(w_r0)[grp];
             const uint2 u1 = reinterpret_cast<const uint2*>(w_r1)[grp];
-            const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(s0_b, __NV_E4M3)));
-            const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(s1_b, __NV_E4M3)));
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(s0_b)));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(s1_b)));
 
             const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_x[stage][g][c * 16u]);
             const uint4 xv0 = sx_ptr[0];
@@ -2177,8 +2177,8 @@ nvfp4_grouped_down_accum_tc_kernel(const uint8_t* const* __restrict__ unique_slo
             const uint32_t grp = (k0 >> 4) + c;
             const uint2 u0 = reinterpret_cast<const uint2*>(w_r0)[grp];
             const uint2 u1 = reinterpret_cast<const uint2*>(w_r1)[grp];
-            const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(s0_b, __NV_E4M3)));
-            const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(s1_b, __NV_E4M3)));
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(s0_b)));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(s1_b)));
 
             const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_x[stage][g][c * 16u]);
             const uint4 xv0 = sx_ptr[0];
@@ -2873,12 +2873,19 @@ __global__ void gemv_nvfp4_warp_kernel(const uint8_t* __restrict__ w_data,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sA, uint32_t sB) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile(
         "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
         "%10, {0, 0}, %11, {0, 0};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sA), "r"(sB));
+#else
+    (void) d;
+    (void) a0; (void) a1; (void) a2; (void) a3;
+    (void) b0; (void) b1; (void) sA; (void) sB;
+    __trap();  // mma.sync kind::mxf4nvf4 requires Blackwell (sm_100+)
+#endif
 }
 
 // Quantize one group of 16 floats (already scaled by inv_row_scale so |v| <= 1440) -> 8 packed NVFP4 bytes + 1 ue4m3 scale.
@@ -2887,6 +2894,7 @@ __global__ void gemv_nvfp4_warp_kernel(const uint8_t* __restrict__ w_data,
                                                                  float inv_row_scale,
                                                                  uint32_t* dst_u32_2,
                                                                  uint8_t& dst_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
     const float4 v0 = reinterpret_cast<const float4*>(src16)[0];
     const float4 v1 = reinterpret_cast<const float4*>(src16)[1];
     const float4 v2 = reinterpret_cast<const float4*>(src16)[2];
@@ -2918,6 +2926,14 @@ __global__ void gemv_nvfp4_warp_kernel(const uint8_t* __restrict__ w_data,
                  | (static_cast<uint32_t>(b2) << 16) | (static_cast<uint32_t>(b3) << 24);
     dst_u32_2[1] = static_cast<uint32_t>(b4) | (static_cast<uint32_t>(b5) << 8)
                  | (static_cast<uint32_t>(b6) << 16) | (static_cast<uint32_t>(b7) << 24);
+#else
+    (void) src16;
+    (void) inv_row_scale;
+    dst_u32_2[0] = 0u;
+    dst_u32_2[1] = 0u;
+    dst_scale = 0u;
+    __trap();  // cvt.rn.satfinite.e2m1x2.f32 requires Blackwell (sm_100+)
+#endif
 }
 
 // Blackwell W4A16 FP16 Tensor Core batched NVFP4 GEMM (exact FP16 activations + Four-over-Six NVFP4 weights!).
@@ -2981,8 +2997,8 @@ gemv_nvfp4_tc_batch8_large_kernel(const uint8_t* __restrict__ w_data,
         const uint32_t grp = (k0 >> 4) + c;
         const uint2 u0 = reinterpret_cast<const uint2*>(w_r0)[grp];
         const uint2 u1 = reinterpret_cast<const uint2*>(w_r1)[grp];
-        const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(s0_b, __NV_E4M3)));
-        const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(s1_b, __NV_E4M3)));
+        const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(s0_b)));
+        const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(s1_b)));
 
         const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_x[stage][g][c * 16u]);
         const uint4 xv0 = sx_ptr[0];
@@ -3069,8 +3085,8 @@ gemv_nvfp4_tc_batch8_small_kernel(const uint8_t* __restrict__ w_data,
         const uint32_t s1_word = *reinterpret_cast<const uint32_t*>(s_r1 + (k0 >> 4));
         const uint8_t s0_b = static_cast<uint8_t>((s0_word >> (c * 8u)) & 0xFFu);
         const uint8_t s1_b = static_cast<uint8_t>((s1_word >> (c * 8u)) & 0xFFu);
-        const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(s0_b, __NV_E4M3)));
-        const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(s1_b, __NV_E4M3)));
+        const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(s0_b)));
+        const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(s1_b)));
 
         uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
         if (g < batch) load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + k0 + c * 16u, xv0, xv1);
@@ -3582,8 +3598,8 @@ __global__ void gemv_q6_warp_kernel(const uint8_t* __restrict__ blocks,
         const uint32_t c = lane & 3u;  // 0..3
         const uint2 hi01 = bp->hi_pair[lane];
         const uint32_t gs_w = reinterpret_cast<const uint32_t*>(bp->gs)[p];
-        const float gs0 = __half2float(__nv_cvt_fp8_to_halfraw((gs_w >> ((c >> 1) * 8u)) & 0xFFu, __NV_E4M3));
-        const float gs1 = __half2float(__nv_cvt_fp8_to_halfraw((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu, __NV_E4M3));
+        const float gs0 = __half2float(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs_w >> ((c >> 1) * 8u)) & 0xFFu)));
+        const float gs1 = __half2float(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs_w >> ((2u + (c >> 1)) * 8u)) & 0xFFu)));
 
         const uint2 lo0 = bp->lo[p * 8u + c];
         const uint32_t xb0 = (blk * 64u + p * 8u + c) * 4u;
@@ -3691,8 +3707,8 @@ gemv_q6_tc_batch8_large_kernel(const uint8_t* __restrict__ blocks,
                 }
                 __syncwarp();
                 const uint32_t sh = (c >> 1) * 8u;
-                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
-                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
                 const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_x[warp][g][c * 16u]);
                 mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, sx_ptr[0], sx_ptr[1]);
             }
@@ -3706,8 +3722,8 @@ gemv_q6_tc_batch8_large_kernel(const uint8_t* __restrict__ blocks,
                 }
                 __syncwarp();
                 const uint32_t sh = (2u + (c >> 1)) * 8u;
-                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
-                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
                 const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_x[warp][g][c * 16u]);
                 mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, sx_ptr[0], sx_ptr[1]);
             }
@@ -3779,8 +3795,8 @@ gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
                 uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
                 if (g < batch) load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u, xv0, xv1);
                 const uint32_t sh = (c >> 1) * 8u;
-                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
-                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
                 mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, xv0, xv1);
             }
             // Odd K=64 sub-tile
@@ -3788,8 +3804,8 @@ gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
                 uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
                 if (g < batch) load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u, xv0, xv1);
                 const uint32_t sh = (2u + (c >> 1)) * 8u;
-                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
-                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
                 mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
             }
         }
@@ -3884,16 +3900,16 @@ gemv_q6_tc_batch8_gather_kernel(const uint8_t* __restrict__ blocks,
                 uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
                 if (g < batch) load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u, xv0, xv1);
                 const uint32_t sh = (c >> 1) * 8u;
-                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
-                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
                 mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, xv0, xv1);
             }
             {
                 uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
                 if (g < batch) load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u, xv0, xv1);
                 const uint32_t sh = (2u + (c >> 1)) * 8u;
-                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
-                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
                 mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
             }
         }
@@ -4257,8 +4273,8 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
                 uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
                 if (g < batch) load_x_f16_16_clamped(xn + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
                 const uint32_t sh = (c >> 1) * 8u;
-                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
-                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
                 mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, xv0, xv1);
             }
             // Odd K=64 sub-tile
@@ -4267,8 +4283,8 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
                 uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
                 if (g < batch) load_x_f16_16_clamped(xn + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
                 const uint32_t sh = (2u + (c >> 1)) * 8u;
-                const __half2 sc0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs0_p >> sh) & 0xFFu, __NV_E4M3)));
-                const __half2 sc1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((gs1_p >> sh) & 0xFFu, __NV_E4M3)));
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
                 mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
             }
         }

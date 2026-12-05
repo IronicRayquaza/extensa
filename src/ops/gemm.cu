@@ -1,9 +1,9 @@
+#include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/gemm.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -13,11 +13,11 @@ namespace extensa::ops {
 namespace {
 
 __device__ __forceinline__ float2 fp8x2_to_f32x2(uint16_t pair) {
-    return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pair, __NV_E4M3)));
+    return __half22float2(__half2(fp8x2_e4m3_to_halfraw2(pair)));
 }
 
 __device__ __forceinline__ float2 fp4x2_to_f32x2(uint8_t byte) {
-    return __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1)));
+    return __half22float2(__half2(fp4x2_e2m1_to_halfraw2(byte)));
 }
 
 // Fast vectorized NVFP4 (group=16 FP8 scales + per-row scale) -> BF16 dequantizer for cuBLAS prefill.
@@ -33,7 +33,7 @@ __global__ void dequant_nvfp4_to_bf16_kernel(const uint8_t* __restrict__ src_dat
     if (idx >= total_g) return;
 
     const uint32_t row = static_cast<uint32_t>(idx / ngroups);
-    const float sc = row_scales[row] * __half2float(__nv_cvt_fp8_to_halfraw(src_gscales[idx], __NV_E4M3));
+    const float sc = row_scales[row] * __half2float(fp8_e4m3_to_halfraw(src_gscales[idx]));
     const uint2 wb = reinterpret_cast<const uint2*>(src_data)[idx];
 
     uint4 out0, out1;
@@ -126,7 +126,7 @@ __global__ void dequant_q6_to_bf16_kernel(const uint8_t* __restrict__ src_blocks
     const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(
         src_blocks + (static_cast<size_t>(row) * nblk + blk) * 800ull);
 
-    const float sc = row_scales[row] * __half2float(__nv_cvt_fp8_to_halfraw(bp->gs[chk >> 1], __NV_E4M3));
+    const float sc = row_scales[row] * __half2float(fp8_e4m3_to_halfraw(bp->gs[chk >> 1]));
     const uint2 lo = bp->lo[chk];
     const uint32_t p = chk >> 3;
     const uint32_t half = (chk >> 2) & 1u;
