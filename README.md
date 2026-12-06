@@ -5,15 +5,15 @@
 [![Stack](https://img.shields.io/badge/C%2B%2B20%20%2B%20CUDA-Zero%20Python%20Runtime-f7a41d)](configure.py)
 [![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20NVFP4%20%2B%20DFlash2-8b5cf6)](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)
 
-### A 35B frontier hybrid MoE model (36 GB weights) — running at 112–128 tok/s interactive (up to 213 tok/s peak) on an 8 GB laptop GPU, up to 128K context.
+### Run a 35B frontier model (36 GB of weights) at 112-128 tok/s on an 8 GB laptop GPU, with up to 128K context.
 
-[`Qwen4-35B-A3B`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) packs **10,240 MoE experts** (`16.9 GiB` even in NVFP4) plus a **19.1 GiB** per-layer n-gram embedding table — over **4× the VRAM** of an 8 GB RTX 5060 Laptop. Most engines either refuse to load it or crawl at ~10 tok/s waiting on CPU offloading.
+[`Qwen4-35B-A3B`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) is over **4× larger** than the 8 GB of VRAM on a laptop RTX 5060: 16.9 GiB of MoE experts (even in NVFP4) plus a 19.1 GiB embedding table. Most inference engines either refuse to load it or crawl at around 10 tok/s while waiting on the CPU.
 
-**Extensa** — named after Descartes' *res extensa*, turning extended silicon, memory hierarchies, and PCIe/NVMe buses into reasoning — is a modular, zero-Python-runtime **C++20 + Blackwell CUDA (`sm_120a`)** inference engine built from first principles for 8 GB+ consumer GPUs. It loads raw Hugging Face safetensors directly with zero offline repacking and turns VRAM, pinned host RAM, AVX-VNNI CPU cores, and NVMe `io_uring` storage into one tightly pipelined engine.
+**Extensa** is a C++20 and CUDA inference engine built from scratch for everyday 8 GB+ consumer GPUs, with no Python runtime and no weight conversion. Named after Descartes' *res extensa*, it coordinates your GPU, system RAM, CPU cores, and NVMe SSD as a single pipeline to run raw Hugging Face safetensors at interactive speed, complete with an OpenAI-compatible server, structured JSON output, and automatic idle sleep.
 
-| **112–128 tok/s interactive** | **1,845 tok/s prefill** | **128K+ context** | **0.019 KLD fidelity** |
+| **112-128 tok/s chat** | **1,845 tok/s prefill** | **128K+ context** | **0.019 KLD fidelity** |
 | :---: | :---: | :---: | :---: |
-| Everyday `T=0.7` chat (`112` Prose · `125` C++20 · `128` chat · `147` GSM8K) & `213` peak JSON | 6-buffer PCIe streaming + `N=32` TC MoE + dequant-once (`1,706–1,845 tok/s` @ 8K–15K, `50×+`) | Elastic demand-paged INT8 KV + VRAM pooled index + Radix Prefix Cache (`3.65 ms/10L`) | Mean vs raw BF16 dense (`0.0009` median, `100%` top-5, `0 MiB` idle-sleep) |
+| Everyday chat at `T=0.7` (up to 213 tok/s on code and JSON) | Over 50× faster prompt processing than `llama.cpp` on the same GPU | Demand-paged KV cache with shared prefix reuse across chats | Nearly identical to raw BF16 weights (`0.0009` median KLD), `0 MiB` VRAM when idle |
 
 ![extensa Qwen4-35B-A3B RTX 5060 Laptop 8 GB Benchmarks](assets/benchmark-5060.png)
 
