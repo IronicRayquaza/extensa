@@ -118,6 +118,27 @@ __global__ void dyn_conv2_kernel(const float* __restrict__ x,
     out[static_cast<size_t>(t) * H + c] = acc;
 }
 
+// Precomputed FP64-derived FP32 RoPE inverse frequencies for DFlash2 (theta = 1e7, head_dim = 128).
+// Eliminates 92,160 1/64-rate FP64 pow/cos/sin calls per draft round!
+__constant__ float kDflashRopeInvFreq128[64] = {
+    1.000000000e+00f, 7.773650302e-01f, 6.042963902e-01f, 4.697588817e-01f,
+    3.651741273e-01f, 2.838735965e-01f, 2.206734069e-01f, 1.715437896e-01f,
+    1.333521432e-01f, 1.036632928e-01f, 8.058421878e-02f, 6.264335367e-02f,
+    4.869675252e-02f, 3.785515249e-02f, 2.942727176e-02f, 2.287573200e-02f,
+    1.778279410e-02f, 1.382372227e-02f, 1.074607828e-02f, 8.353625470e-03f,
+    6.493816316e-03f, 5.048065717e-03f, 3.924189758e-03f, 3.050527890e-03f,
+    2.371373706e-03f, 1.843422992e-03f, 1.433012570e-03f, 1.113973860e-03f,
+    8.659643234e-04f, 6.731703824e-04f, 5.232991147e-04f, 4.067944321e-04f,
+    3.162277660e-04f, 2.458244069e-04f, 1.910952975e-04f, 1.485508017e-04f,
+    1.154781985e-04f, 8.976871324e-05f, 6.978305849e-05f, 5.424690937e-05f,
+    4.216965034e-05f, 3.278121151e-05f, 2.548296748e-05f, 1.980956779e-05f,
+    1.539926526e-05f, 1.197085030e-05f, 9.305720409e-06f, 7.233941627e-06f,
+    5.623413252e-06f, 4.371444813e-06f, 3.398208329e-06f, 2.641648320e-06f,
+    2.053525026e-06f, 1.596338544e-06f, 1.240937761e-06f, 9.646616199e-07f,
+    7.498942093e-07f, 5.829415347e-07f, 4.531583638e-07f, 3.522694651e-07f,
+    2.738419634e-07f, 2.128751662e-07f, 1.654817100e-07f, 1.286396945e-07f,
+};
+
 // Grid: (n_q + n_kv, T), Block: 128 (head_dim == 128).
 // Handles full head_dim NeoX half-split RoPE (pairs d and d + 64) + RMSNorm (no +1) + ring store.
 __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
@@ -172,10 +193,16 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
 
     // NeoX half-split RoPE over ALL head_dim dims: pair p = d % half with p + half
     const uint32_t p = (d < half) ? d : (d - half);
-    const double inv_freq = pow(rope_theta, -2.0 * static_cast<double>(p) / static_cast<double>(head_dim));
-    const double angle = static_cast<double>(pos) * inv_freq;
-    const float c = static_cast<float>(cos(angle));
-    const float s = static_cast<float>(sin(angle));
+    float c, s;
+    if (head_dim == 128u && rope_theta == 1e7) {
+        const float angle = static_cast<float>(pos) * kDflashRopeInvFreq128[p];
+        sincosf(angle, &s, &c);
+    } else {
+        const double inv_freq = pow(rope_theta, -2.0 * static_cast<double>(p) / static_cast<double>(head_dim));
+        const double angle = static_cast<double>(pos) * inv_freq;
+        c = static_cast<float>(cos(angle));
+        s = static_cast<float>(sin(angle));
+    }
 
     const float x0 = s_vec[p];
     const float x1 = s_vec[p + half];
@@ -308,12 +335,13 @@ __global__ void sliding_window_gqa_q4_kernel(const float* __restrict__ q,
     const uint32_t lane = tid & 31u;  // 0..31
 
     const uint32_t kv_h = h0 / (n_q / n_kv);
-    const float scale = rsqrtf(static_cast<float>(head_dim));
+    const float scale_log2 = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
     float4 qv[4];
 #pragma unroll
     for (uint32_t i = 0u; i < 4u; ++i) {
         const float* qh = q + (static_cast<size_t>(t) * n_q + (h0 + i)) * head_dim;
-        qv[i] = reinterpret_cast<const float4*>(qh)[lane];
+        float4 q_raw = reinterpret_cast<const float4*>(qh)[lane];
+        qv[i] = make_float4(q_raw.x * scale_log2, q_raw.y * scale_log2, q_raw.z * scale_log2, q_raw.w * scale_log2);
     }
 
     const int32_t pos0 = (pos0_dev != nullptr) ? *pos0_dev : pos0_val;
@@ -325,9 +353,11 @@ __global__ void sliding_window_gqa_q4_kernel(const float* __restrict__ q,
     float w_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
 
+    uint32_t cell = static_cast<uint32_t>(lo + static_cast<int32_t>(warp)) % ring_cap;
     for (int32_t p = lo + static_cast<int32_t>(warp); p < hi; p += 4) {
-        const uint32_t cell = static_cast<uint32_t>(p) % ring_cap;
         const size_t base_off = (static_cast<size_t>(cell) * n_kv + kv_h) * head_dim;
+        cell += 4u;
+        if (cell >= ring_cap) cell -= ring_cap;
         const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
         const float2 k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.x));
         const float2 k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.y));
@@ -339,10 +369,10 @@ __global__ void sliding_window_gqa_q4_kernel(const float* __restrict__ q,
 #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) {
             float dot = qv[i].x * k01.x + qv[i].y * k01.y + qv[i].z * k23.x + qv[i].w * k23.y;
-            dot = warp_sum(dot) * scale;
+            dot = warp_sum(dot);
             const float new_max = fmaxf(w_max[i], dot);
-            const float corr = expf(w_max[i] - new_max);
-            const float wgt = expf(dot - new_max);
+            const float corr = exp2f(w_max[i] - new_max);
+            const float wgt = exp2f(dot - new_max);
             w_sum[i] = w_sum[i] * corr + wgt;
             acc[i][0] = acc[i][0] * corr + wgt * v01.x;
             acc[i][1] = acc[i][1] * corr + wgt * v01.y;
@@ -374,7 +404,7 @@ __global__ void sliding_window_gqa_q4_kernel(const float* __restrict__ q,
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
             if (s_sum[w] > 0.0f) {
-                const float f = expf(s_max[w] - g_max);
+                const float f = exp2f(s_max[w] - g_max);
                 g_sum += s_sum[w] * f;
                 g_val += s_acc[w][tid] * f;
             }
@@ -382,6 +412,135 @@ __global__ void sliding_window_gqa_q4_kernel(const float* __restrict__ q,
         out[(static_cast<size_t>(t) * n_q + (h0 + i)) * head_dim + tid] = (g_sum > 0.0f) ? (g_val / g_sum) : 0.0f;
         if (i < 3u) __syncthreads();
     }
+}
+
+// Stage 3 Split-KV=2 SWA (Grid (n_q/4, T, 2) = 64 CTAs on 26 SMs -> eliminates 46% wave-2 idle!)
+__global__ void sliding_window_gqa_q4_split2_kernel(const float* __restrict__ q,
+                                                    const uint16_t* __restrict__ ring_k,
+                                                    const uint16_t* __restrict__ ring_v,
+                                                    float* __restrict__ scratch,
+                                                    uint32_t T,
+                                                    int32_t pos0_val,
+                                                    const int32_t* __restrict__ pos0_dev,
+                                                    uint32_t window,
+                                                    uint32_t ring_cap,
+                                                    bool causal,
+                                                    uint32_t n_q,
+                                                    uint32_t n_kv,
+                                                    uint32_t head_dim) {
+    const uint32_t h0 = blockIdx.x * 4u;
+    const uint32_t t = blockIdx.y;
+    const uint32_t split = blockIdx.z;  // 0 or 1
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t kv_h = h0 / (n_q / n_kv);
+    const float scale_log2 = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
+    float4 qv[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const float* qh = q + (static_cast<size_t>(t) * n_q + (h0 + i)) * head_dim;
+        float4 q_raw = reinterpret_cast<const float4*>(qh)[lane];
+        qv[i] = make_float4(q_raw.x * scale_log2, q_raw.y * scale_log2, q_raw.z * scale_log2, q_raw.w * scale_log2);
+    }
+
+    const int32_t pos0 = (pos0_dev != nullptr) ? *pos0_dev : pos0_val;
+    const int32_t p_q = pos0 + static_cast<int32_t>(t);
+    const int32_t lo_all = (p_q + 1 > static_cast<int32_t>(window)) ? (p_q + 1 - static_cast<int32_t>(window)) : 0;
+    const int32_t hi_all = causal ? (p_q + 1) : (pos0 + static_cast<int32_t>(T));
+    const int32_t mid = lo_all + ((hi_all - lo_all) >> 1);
+    const int32_t lo = (split == 0u) ? lo_all : mid;
+    const int32_t hi = (split == 0u) ? mid : hi_all;
+
+    float w_max[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+    float w_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+
+    uint32_t cell = static_cast<uint32_t>(lo + static_cast<int32_t>(warp)) % ring_cap;
+    for (int32_t p = lo + static_cast<int32_t>(warp); p < hi; p += 4) {
+        const size_t base_off = (static_cast<size_t>(cell) * n_kv + kv_h) * head_dim;
+        cell += 4u;
+        if (cell >= ring_cap) cell -= ring_cap;
+        const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
+        const float2 k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.x));
+        const float2 k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.y));
+        const uint2 vb = reinterpret_cast<const uint2*>(ring_v + base_off)[lane];
+        const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.x));
+        const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.y));
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            float dot = qv[i].x * k01.x + qv[i].y * k01.y + qv[i].z * k23.x + qv[i].w * k23.y;
+            dot = warp_sum(dot);
+            const float new_max = fmaxf(w_max[i], dot);
+            const float corr = exp2f(w_max[i] - new_max);
+            const float wgt = exp2f(dot - new_max);
+            w_sum[i] = w_sum[i] * corr + wgt;
+            acc[i][0] = acc[i][0] * corr + wgt * v01.x;
+            acc[i][1] = acc[i][1] * corr + wgt * v01.y;
+            acc[i][2] = acc[i][2] * corr + wgt * v23.x;
+            acc[i][3] = acc[i][3] * corr + wgt * v23.y;
+            w_max[i] = new_max;
+        }
+    }
+
+    __shared__ float s_max[4];
+    __shared__ float s_sum[4];
+    __shared__ float s_acc[4][128];
+
+    // Layout per (t, h, split): 130 floats = [m, l, o[0..127]]
+    constexpr size_t kStride = 130u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (lane == 0u) {
+            s_max[warp] = w_max[i];
+            s_sum[warp] = w_sum[i];
+        }
+        s_acc[warp][lane * 4u + 0u] = acc[i][0];
+        s_acc[warp][lane * 4u + 1u] = acc[i][1];
+        s_acc[warp][lane * 4u + 2u] = acc[i][2];
+        s_acc[warp][lane * 4u + 3u] = acc[i][3];
+        __syncthreads();
+
+        const float g_max = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+        float g_sum = 0.0f;
+        float g_val = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (s_sum[w] > 0.0f) {
+                const float f = exp2f(s_max[w] - g_max);
+                g_sum += s_sum[w] * f;
+                g_val += s_acc[w][tid] * f;
+            }
+        }
+        float* dst = scratch + ((static_cast<size_t>(t) * n_q + (h0 + i)) * 2u + split) * kStride;
+        if (tid == 0u) {
+            dst[0] = g_max;
+            dst[1] = g_sum;
+        }
+        dst[2u + tid] = g_val;
+        if (i < 3u) __syncthreads();
+    }
+}
+
+__global__ void sliding_window_gqa_q4_merge2_kernel(const float* __restrict__ scratch,
+                                                    float* __restrict__ out,
+                                                    uint32_t n_q,
+                                                    uint32_t head_dim) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    constexpr size_t kStride = 130u;
+    const float* p0 = scratch + ((static_cast<size_t>(t) * n_q + h) * 2u + 0u) * kStride;
+    const float* p1 = p0 + kStride;
+    const float m0 = p0[0], l0 = p0[1];
+    const float m1 = p1[0], l1 = p1[1];
+    const float g_max = fmaxf(m0, m1);
+    const float f0 = (l0 > 0.0f) ? exp2f(m0 - g_max) : 0.0f;
+    const float f1 = (l1 > 0.0f) ? exp2f(m1 - g_max) : 0.0f;
+    const float g_sum = l0 * f0 + l1 * f1;
+    const float g_val = p0[2u + tid] * f0 + p1[2u + tid] * f1;
+    out[(static_cast<size_t>(t) * n_q + h) * head_dim + tid] = (g_sum > 0.0f) ? (g_val / g_sum) : 0.0f;
 }
 
 constexpr uint32_t kTopkChunk = 2048u;
@@ -1008,20 +1167,30 @@ bool sliding_window_gqa(const float* q_dev,
                         uint32_t head_dim,
                         void* stream,
                         std::string& err,
-                        const int32_t* pos0_dev) {
+                        const int32_t* pos0_dev,
+                        float* split_scratch_dev) {
     if (head_dim != 128u) {
         err = "sliding_window_gqa currently requires head_dim == 128";
         return false;
     }
     const uint32_t gqa_ratio = (n_kv > 0u) ? (n_q / n_kv) : 0u;
+    auto cs = static_cast<cudaStream_t>(stream);
     if ((n_q & 3u) == 0u && (gqa_ratio & 3u) == 0u && gqa_ratio >= 4u) {
+        if (split_scratch_dev != nullptr && window >= 512u) {
+            const dim3 grid(n_q >> 2, T, 2u);
+            sliding_window_gqa_q4_split2_kernel<<<grid, 128u, 0, cs>>>(
+                q_dev, ring_k, ring_v, split_scratch_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
+            if (!check_launch("sliding_window_gqa_q4_split2", err)) return false;
+            sliding_window_gqa_q4_merge2_kernel<<<dim3(n_q, T), 128u, 0, cs>>>(split_scratch_dev, out_dev, n_q, head_dim);
+            return check_launch("sliding_window_gqa_q4_merge2", err);
+        }
         const dim3 grid(n_q >> 2, T);
-        sliding_window_gqa_q4_kernel<<<grid, 128u, 0, static_cast<cudaStream_t>(stream)>>>(
+        sliding_window_gqa_q4_kernel<<<grid, 128u, 0, cs>>>(
             q_dev, ring_k, ring_v, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
         return check_launch("sliding_window_gqa_q4", err);
     }
     const dim3 grid(n_q, T);
-    sliding_window_gqa_kernel<<<grid, 128u, 0, static_cast<cudaStream_t>(stream)>>>(
+    sliding_window_gqa_kernel<<<grid, 128u, 0, cs>>>(
         q_dev, ring_k, ring_v, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
     return check_launch("sliding_window_gqa", err);
 }

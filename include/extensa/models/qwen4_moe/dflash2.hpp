@@ -359,7 +359,8 @@ bool sliding_window_gqa(const float* q_dev,
                         uint32_t head_dim,
                         void* stream,
                         std::string& err,
-                        const int32_t* pos0_dev = nullptr);
+                        const int32_t* pos0_dev = nullptr,
+                        float* split_scratch_dev = nullptr);
 
 // Exact 2-stage shared-memory log-softmax + top-K (id, log_prob) selection across vocab logits.
 // Scratch size required: topk_logprobs_scratch_floats(rows, vocab, top_k) floats.

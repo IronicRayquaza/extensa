@@ -833,7 +833,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
                                                          B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
-                                                         stream, err, d_anchor_pos_)) {
+                                                         stream, err, d_anchor_pos_, d_logits_buf)) {
                     return false;
                 }
                 if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
@@ -847,9 +847,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (!ops::gemv_fp8_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
                 if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
                     return false;
-                if (!ops::gemv_nvfp4_batch(L.gate, d_bh_, d_gate_, B, stream, err)) return false;
-                if (!ops::gemv_nvfp4_batch(L.up, d_bh_, d_up_, B, stream, err)) return false;
-                if (!kernels::swiglu(d_gate_, d_up_, d_mlp_h_, B * cfg_.intermediate_size, stream, err)) return false;
+                if (!ops::gemv_nvfp4_gate_up_swiglu_batch(L.gate, L.up, d_bh_, d_mlp_h_, B, stream, err)) return false;
                 if (!ops::gemv_nvfp4_batch(L.down, d_mlp_h_, d_tmp_, B, stream, err)) return false;
                 if (!dflash2_kernels::dyn_conv2(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_f + 2u * H,
                                                 d_bh_, B, H, cfg_.conv_group_size, stream, err)) {

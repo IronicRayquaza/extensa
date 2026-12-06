@@ -210,7 +210,8 @@ bool gdn_recurrent_window(float* state_dev,
                           const float* z_dev = nullptr,
                           const float* gamma_dev = nullptr,
                           float eps = 1e-6f,
-                          bool write_state = true);
+                          bool write_state = true,
+                          float* raw_out_scratch_dev = nullptr);
 
 // Single-launch 4-CTA/head ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP32 GDN states!
 // Grid: (4 * h_v, num_gdn_layers) = 3,840 blocks of (32, 4) threads -> 100% coalesced 128B warp loads/stores,
@@ -429,7 +430,8 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     std::string& err,
                                     const int32_t* selected_cells_batch = nullptr,
                                     int32_t budget = 0,
-                                    QsaKvView kv = {});
+                                    QsaKvView kv = {},
+                                    float* split_scratch_dev = nullptr);
 
 // MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,

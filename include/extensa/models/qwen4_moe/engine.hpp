@@ -172,7 +172,11 @@ private:
                        bool compute_last_logits,
                        std::string& err,
                        bool verify_mode = false,
-                       bool greedy_verify = false);
+                       bool greedy_verify = false,
+                       int32_t* verify_argmax_out_dev = nullptr,
+                       int32_t* verify_topk_ids_dev = nullptr,
+                       float* verify_topk_vals_dev = nullptr,
+                       uint32_t verify_topk_k = 0);
     bool forward_prefill_gpu(const int32_t* token_ids,
                              uint32_t batch,
                              bool compute_last_logits,

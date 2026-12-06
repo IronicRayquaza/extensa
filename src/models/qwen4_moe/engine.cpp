@@ -1293,8 +1293,9 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             prof_start();
             if (!ops::gemv_q6(lw.gdn_qkv, d_mixed_, d_gdn_qkv_in_, stream_, err)) return false;
             if (!ops::gemv_q6(lw.gdn_z, d_mixed_, d_gdn_z_, stream_, err)) return false;
-            if (!ops::gemv_bf16(lw.gdn_in_a, d_mixed_, d_gdn_alpha_, S::kGdnValHeads, S::kHiddenSize, stream_, err)) return false;
-            if (!ops::gemv_bf16(lw.gdn_in_b, d_mixed_, d_gdn_beta_in_, S::kGdnValHeads, S::kHiddenSize, stream_, err)) return false;
+            if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b, d_mixed_, d_gdn_alpha_, d_gdn_beta_in_,
+                                           1u, S::kGdnValHeads, S::kHiddenSize, stream_, err))
+                return false;
             if (!kernels::gdn_conv_silu(d_gdn_conv_hist_[gdn_idx], d_gdn_qkv_in_, lw.gdn_conv1d, d_gdn_qkv_, S::kGdnQkvDim, stream_, err))
                 return false;
             float* d_q = d_gdn_qkv_;
@@ -1307,7 +1308,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
             if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], d_gdn_qkv_, d_gdn_gate_, d_gdn_beta_,
                                                d_gdn_out_, 1u, S::kGdnQkvDim, S::kGdnKeyDim,
                                                S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
-                                               d_gdn_z_, lw.gdn_norm, eps)) {
+                                               d_gdn_z_, lw.gdn_norm, eps, /*write_state=*/true, d_b_hc_gate_)) {
                 return false;
             }
             if (!ops::gemv_q6(lw.gdn_out, d_gdn_out_, d_block_out_, stream_, err)) return false;
@@ -1791,7 +1792,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                 bool compute_last_logits,
                                 std::string& err,
                                 bool verify_mode,
-                                bool greedy_verify) {
+                                bool greedy_verify,
+                                int32_t* verify_argmax_out_dev,
+                                int32_t* verify_topk_ids_dev,
+                                float* verify_topk_vals_dev,
+                                uint32_t verify_topk_k) {
     using S = Qwen4A3BShape;
     if (batch == 0) return true;
     if (batch == 1 && !verify_mode) return forward_token(token_ids[0], compute_last_logits, err);
@@ -1919,8 +1924,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             prof_start();
             if (!q6_proj(lw.gdn_qkv, d_b_mixed_, d_b_tmp8192_)) return false;
             if (!q6_proj(lw.gdn_z, d_b_mixed_, d_b_tmp4096_)) return false;
-            if (!bf16_proj(lw.gdn_in_a, d_b_mixed_, d_b_small_a_, S::kGdnValHeads, S::kHiddenSize)) return false;
-            if (!bf16_proj(lw.gdn_in_b, d_b_mixed_, d_b_small_b_, S::kGdnValHeads, S::kHiddenSize)) return false;
+            if (batch <= 8u) {
+                if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b, d_b_mixed_, d_b_small_a_, d_b_small_b_,
+                                               batch, S::kGdnValHeads, S::kHiddenSize, stream_, err)) {
+                    return false;
+                }
+            } else {
+                if (!bf16_proj(lw.gdn_in_a, d_b_mixed_, d_b_small_a_, S::kGdnValHeads, S::kHiddenSize)) return false;
+                if (!bf16_proj(lw.gdn_in_b, d_b_mixed_, d_b_small_b_, S::kGdnValHeads, S::kHiddenSize)) return false;
+            }
 
             // Batched conv+silu (+ inline verify conv_hist snapshots!) + batched preprocess + coalesced fused GDN window!
             float* qkv_base = verify_mode
@@ -1949,10 +1961,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
             // ReplaySSM immutable FP32 verify: read d_gdn_state_[g] without writing back during verify_mode
             // (zero GDDR7 write traffic + eliminates 60 MiB snapshot; exact commit happens once after accept!).
+            // Stage 3B: 4-CTA/head (128 CTAs) eliminates 26-SM wave tail using free d_b_hc_gate_ as raw output scratch.
             if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], qkv_base, gate_base, beta_base, d_b_tmp4096_,
                                                batch, S::kGdnQkvDim, S::kGdnKeyDim,
                                                S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
-                                               d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode)) {
+                                               d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode,
+                                               d_b_hc_gate_)) {
                 return false;
             }
             if (!q6_proj(lw.gdn_out, d_b_tmp4096_, d_b_block_out_)) return false;
@@ -1988,11 +2002,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
             const int32_t budget = static_cast<int32_t>(w_->config.indexer_budget);
             if (base_pos + static_cast<int32_t>(batch) <= budget) {
-                // Fast batched causal GQA across all `batch` tokens in ONE 96-block launch!
+                // Fast batched causal GQA across all `batch` tokens (Stage 3B: Split-KV=2 via free d_b_xn_!).
                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
                                                              d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
-                                                             S::kQsaHeadDim, stream_, err, nullptr, 0, kv)) {
+                                                             S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
+                                                             d_b_xn_)) {
                     return false;
                 }
             } else if (batch <= kMaxVerifyWindow) {
@@ -2009,7 +2024,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                              d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                              S::kQsaHeadDim, stream_, err,
-                                                             d_idx_cells_, budget, kv)) {
+                                                             d_idx_cells_, budget, kv,
+                                                             d_b_xn_)) {
                     return false;
                 }
             } else {
@@ -2093,11 +2109,25 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     }
 
     if (verify_mode) {
-        // Compute exact FP8 logits for ALL `batch` verify rows in ONE lm_head weight read!
+        // Compute exact Q6_32 lm_head for ALL `batch` verify rows in ONE weight read!
+        // Stage 3C: Persistent 104-CTA fused argmax / top-K eliminates the 7.95 MB FP32 logits write+read when !has_rep_pen!
         (void) greedy_verify;
         prof_start();
         if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, err, attn_xn_ready)) return false;
-        if (!ops::gemv_q6_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
+        if (verify_argmax_out_dev != nullptr && batch <= 8u) {
+            if (!ops::gemv_q6_lmhead_argmax_batch(w_->lm_head, d_b_mixed_, batch, d_b_tmp8192_,
+                                                  verify_argmax_out_dev, stream_, err)) {
+                return false;
+            }
+        } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
+                   verify_topk_k > 0u && verify_topk_k <= 64u && batch <= 8u) {
+            if (!ops::gemv_q6_lmhead_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k, d_b_tmp8192_,
+                                                verify_topk_ids_dev, verify_topk_vals_dev, stream_, err)) {
+                return false;
+            }
+        } else {
+            if (!ops::gemv_q6_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
+        }
         prof_end(stats_.prof_lm_head_ms);
     } else {
         if (drafter_) {
@@ -2333,9 +2363,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const size_t base_hist_size = history_tokens_.size();
 
     // 3. Exact V-token target verification pass (single lm_head weight read for all V rows!)
+    // Stage 3C: Persistent 208-CTA 4-warp Split-K fused lm_head argmax eliminates 7.95 MB logits write+read on greedy!
+    // (Fused top-K kept tested in gemv.cu; on T>0, gemv_q6_batch + topk_batch_f32 at 1.14 ms beats persistent top-K's 8KB smem!)
     const bool is_greedy = (params.temperature <= 0.0f && !has_rep_pen);
+    const bool use_fused_lmhead_argmax = is_greedy && (V <= 8u);
+    const bool use_fused_lmhead_topk = false;
     const auto t_v0 = Clock::now();
-    if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy)) return false;
+    if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy,
+                       use_fused_lmhead_argmax ? d_verify_argmax_ids_ : nullptr,
+                       nullptr, nullptr, 0u)) {
+        return false;
+    }
 
     // SPEC-09 §3.2: Apply repetition penalty directly on GPU when unique recent tokens fit in scratch (<= 16,384)!
     // Eliminates the 8 MB pageable logits D2H even when repetition_penalty != 1.0f!
@@ -2386,9 +2424,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     int32_t bonus_tok = -1;
 
     if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
-        // SPEC-09 C3: Multi-CTA batched GPU argmax across all SMs (25 us total + 32-byte D2H!)
-        if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_, stream_, err)) {
-            return false;
+        if (!use_fused_lmhead_argmax) {
+            // SPEC-09 C3: Multi-CTA batched GPU argmax across all SMs (25 us total + 32-byte D2H!)
+            if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_, stream_, err)) {
+                return false;
+            }
         }
         if (!cuda_copy_d2h_async(h_verify_argmax_ids_, d_verify_argmax_ids_, V * sizeof(int32_t), stream_, err))
             return false;
@@ -2414,12 +2454,14 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                                     (!has_stochastic_draft || gpu_stoch_used);
 
         if (use_gpu_accept) {
-            // Stage 2: 100% GPU-resident target top-K + exact Block/Token Verification (96 B pinned D2H, ZERO bounce copies!)
+            // Stage 2+3C: 100% GPU-resident target top-K + exact Block/Token Verification (96 B pinned D2H, ZERO bounce copies!)
             auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
             auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
-            if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
-                                         stream_, err)) {
-                return false;
+            if (!use_fused_lmhead_topk) {
+                if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
+                                             stream_, err)) {
+                    return false;
+                }
             }
             if (n_draft_verify > 0u) {
                 std::memcpy(h_verify_draft_ids_, draft_ids, n_draft_verify * sizeof(int32_t));
@@ -2475,9 +2517,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             if (use_gpu_topk) {
                 auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
                 auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
-                if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
-                                             stream_, err)) {
-                    return false;
+                if (!use_fused_lmhead_topk) {
+                    if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
+                                                 stream_, err)) {
+                        return false;
+                    }
                 }
                 gpu_top_ids.resize(static_cast<size_t>(V) * eff_k);
                 gpu_top_vals.resize(static_cast<size_t>(V) * eff_k);

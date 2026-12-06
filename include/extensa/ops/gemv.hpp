@@ -32,6 +32,16 @@ bool gemv_nvfp4_batch(const Nvfp4Matrix& w,
                       void* stream,
                       std::string& err);
 
+// Fused NVFP4 (4/6) Gate + Up + SwiGLU for 1 <= batch (DFlash2 MLP: eliminates 10 launches + 3.84 MB traffic/round):
+//   out[b, r] = silu(W_gate[r] @ x[b]) * (W_up[r] @ x[b])
+bool gemv_nvfp4_gate_up_swiglu_batch(const Nvfp4Matrix& gate_w,
+                                     const Nvfp4Matrix& up_w,
+                                     const float* x_dev,
+                                     float* out_dev,
+                                     uint32_t batch,
+                                     void* stream,
+                                     std::string& err);
+
 // Q6_32 (6-bit uniform signed [-31..+31], group=32 FP8 scales, per-row F32 scale) Blackwell TC GEMV:
 //   y[b, rows] = (q6(W) * fp8(group_scales) * row_scales) @ x[b, cols]
 // Requires cols % 64 == 0.
@@ -54,6 +64,28 @@ bool gemv_q6_gather_batch(const Q6Matrix& w,
                           uint32_t batch,
                           void* stream,
                           std::string& err);
+
+// Zero-loop 16-rows/CTA fused Q6_32 lm_head + exact argmax (1 <= batch <= 8, 16x less DRAM traffic than FP32 logits!).
+// `scratch_dev` needs >= ceil(rows / 16) * batch * 8 bytes (~970 KB for 248K vocab, batch=8).
+bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
+                                 const float* x_dev,
+                                 uint32_t batch,
+                                 void* scratch_dev,
+                                 int32_t* out_ids_dev,
+                                 void* stream,
+                                 std::string& err);
+
+// Persistent 104-CTA fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64, zero logits round-trip!).
+// `scratch_dev` needs >= batch * cols * 2 + 104 * batch * top_k * 8 bytes (~458 KB for batch=8, top_k=64, cols=2048).
+bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
+                               const float* x_dev,
+                               uint32_t batch,
+                               uint32_t top_k,
+                               void* scratch_dev,
+                               int32_t* out_ids_dev,
+                               float* out_vals_dev,
+                               void* stream,
+                               std::string& err);
 
 // 2-bit screened exact-FP8-rescored lm_head operations (for 248K vocab in ~0.45 ms!):
 // Scratch buffer size needed in bytes for up to `max_batch <= 8` tokens.
@@ -131,6 +163,21 @@ bool gemv_bf16_batch(const uint16_t* w_bf16_dev,
                      uint32_t cols,
                      void* stream,
                      std::string& err);
+
+// Non-atomic paired BF16 GEMV for dual small-row matrices (e.g. gdn_in_a + gdn_in_b [32, 2048] -> 64 CTAs):
+//   y_a[b, rows] = w_a[rows, cols] @ x[b, cols]
+//   y_b[b, rows] = w_b[rows, cols] @ x[b, cols]
+// Eliminates cudaMemsetAsync + split-K atomics and halves launch overhead.
+bool gemv_bf16_pair_batch(const uint16_t* w_a_bf16_dev,
+                          const uint16_t* w_b_bf16_dev,
+                          const float* x_dev,
+                          float* y_a_dev,
+                          float* y_b_dev,
+                          uint32_t batch,
+                          uint32_t rows,
+                          uint32_t cols,
+                          void* stream,
+                          std::string& err);
 
 // Fused top-K NVFP4 routed experts (ModelOpt raw safetensors packed slot layout):
 //   inter_dev[k, r] = silu(gate_k[r] @ x) * (up_k[r] @ x)    for k=0..topk-1, r=0..inter_dim-1
