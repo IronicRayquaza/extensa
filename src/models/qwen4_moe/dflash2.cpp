@@ -459,25 +459,27 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
         if (!ar.read_tensor(*t_succ, host_succ_cb_.data(), err)) return false;
     }
 
-    // 2. Allocate compact NVFP4 (4/6) + FP8 weight VRAM arena (~165 MiB, saves ~96 MiB = +56 target expert slots!)
-    const uint64_t fc_bytes = static_cast<uint64_t>(H) * (H * NT);
+    // 2. Allocate compact NVFP4 (4/6) + Q6_32 weight VRAM arena (~152 MiB, Stage 4 Q4+R3 saves ~9.5 MiB!)
+    const uint64_t fc_elems = static_cast<uint64_t>(H) * (H * NT);
+    const uint64_t fc_q6_bytes = (fc_elems * 25ull) / 32ull;
+    const uint64_t sel_q6_bytes = (static_cast<uint64_t>(cfg_.selector_rank) * H * 25ull) / 32ull;
     const uint64_t per_layer_nvfp4_params = static_cast<uint64_t>(AQ) * H + static_cast<uint64_t>(H) * AQ + 3ull * FF * H;
     const uint64_t per_layer_nvfp4_bytes = (per_layer_nvfp4_params >> 1) + (per_layer_nvfp4_params >> 4);
-    const uint64_t per_layer_fp8 = 2ull * KV * H + 2ull * conv_out * H;
-    const uint64_t weights_cap = fc_bytes + static_cast<uint64_t>(cfg_.selector_rank) * H +
-                                 cfg_.num_hidden_layers * (per_layer_nvfp4_bytes + per_layer_fp8) + (3ull << 20);
+    const uint64_t per_layer_q6 = ((2ull * KV * H + 2ull * conv_out * H) * 25ull) / 32ull;
+    const uint64_t weights_cap = fc_q6_bytes + sel_q6_bytes +
+                                 cfg_.num_hidden_layers * (per_layer_nvfp4_bytes + per_layer_q6) + (1280ull << 10);
     if (!weights_vram_.init(weights_cap, err)) return false;
 
     {
         VramArena staging;
-        const uint64_t max_bf16 = std::max<uint64_t>(fc_bytes * 2u, static_cast<uint64_t>(FF) * H * 2u) + 4096u;
+        const uint64_t max_bf16 = std::max<uint64_t>(fc_elems * 2u, static_cast<uint64_t>(FF) * H * 2u) + 4096u;
         if (!staging.init(max_bf16, err)) return false;
 
-        auto load_fp8 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Fp8Matrix& out) -> bool {
+        auto load_q6 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Q6Matrix& out) -> bool {
             const TensorInfo* t = ar.find(name);
             if (!t || t->dtype != DType::BF16 || t->shape.size() != 2 ||
                 static_cast<uint32_t>(t->shape[0]) != rows || static_cast<uint32_t>(t->shape[1]) != cols) {
-                err = "dflash2: missing/mismatch FP8 tensor " + name;
+                err = "dflash2: missing/mismatch Q6 tensor " + name;
                 return false;
             }
             const uint8_t* ptr = ar.tensor_ptr(*t, err);
@@ -487,9 +489,9 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
             if (!cuda_copy_h2d(tmp, ptr, t->nbytes, err)) return false;
             out.rows = rows;
             out.cols = cols;
-            out.data = static_cast<uint8_t*>(weights_vram_.alloc(out.data_bytes(), 256));
-            out.row_scales = static_cast<float*>(weights_vram_.alloc(out.scale_bytes(), 256));
-            return ops::quantize_bf16_to_fp8_rowwise(tmp, out.data, out.row_scales, rows, cols, err);
+            out.blocks = static_cast<uint8_t*>(weights_vram_.alloc(out.data_bytes(), 256));
+            out.row_scales = static_cast<float*>(weights_vram_.alloc(out.row_scale_bytes(), 256));
+            return ops::quantize_bf16_to_q6_32(tmp, out.blocks, out.row_scales, rows, cols, err);
         };
 
         auto load_nvfp4 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Nvfp4Matrix& out) -> bool {
@@ -532,8 +534,8 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
             return cuda_copy_h2d(out_dev, host.data(), expected_elems * sizeof(float), err);
         };
 
-        if (!load_fp8("fc.weight", H, H * NT, fc_)) return false;
-        if (!load_fp8("candidate_selector.hidden_projection.weight", cfg_.selector_rank, H, sel_h_)) return false;
+        if (!load_q6("fc.weight", H, H * NT, fc_)) return false;
+        if (!load_q6("candidate_selector.hidden_projection.weight", cfg_.selector_rank, H, sel_h_)) return false;
         if (!load_f32("hidden_norm.weight", H, hidden_norm_)) return false;
         if (!load_f32("norm.weight", H, norm_)) return false;
 
@@ -542,14 +544,14 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
             const std::string p = "layers." + std::to_string(l) + ".";
             auto& L = layers_[l];
             if (!load_nvfp4(p + "self_attn.q_proj.weight", AQ, H, L.q)) return false;
-            if (!load_fp8(p + "self_attn.k_proj.weight", KV, H, L.k)) return false;
-            if (!load_fp8(p + "self_attn.v_proj.weight", KV, H, L.v)) return false;
+            if (!load_q6(p + "self_attn.k_proj.weight", KV, H, L.k)) return false;
+            if (!load_q6(p + "self_attn.v_proj.weight", KV, H, L.v)) return false;
             if (!load_nvfp4(p + "self_attn.o_proj.weight", H, AQ, L.o)) return false;
             if (!load_nvfp4(p + "mlp.gate_proj.weight", FF, H, L.gate)) return false;
             if (!load_nvfp4(p + "mlp.up_proj.weight", FF, H, L.up)) return false;
             if (!load_nvfp4(p + "mlp.down_proj.weight", H, FF, L.down)) return false;
-            if (!load_fp8(p + "attention_conv.kernel_projection.weight", conv_out, H, L.conv_a)) return false;
-            if (!load_fp8(p + "mlp_conv.kernel_projection.weight", conv_out, H, L.conv_f)) return false;
+            if (!load_q6(p + "attention_conv.kernel_projection.weight", conv_out, H, L.conv_a)) return false;
+            if (!load_q6(p + "mlp_conv.kernel_projection.weight", conv_out, H, L.conv_f)) return false;
             if (!load_f32(p + "input_layernorm.weight", H, L.input_ln)) return false;
             if (!load_f32(p + "post_attention_layernorm.weight", H, L.post_ln)) return false;
             if (!load_f32(p + "self_attn.q_norm.weight", cfg_.head_dim, L.q_norm)) return false;
@@ -565,7 +567,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     ring_cap_ = cfg_.sliding_window + 64u;
     const uint64_t ring_plane = static_cast<uint64_t>(ring_cap_) * KV * sizeof(uint16_t);
     const uint64_t ring_bytes = static_cast<uint64_t>(cfg_.num_hidden_layers) * 2u * align_up(ring_plane, 256);
-    const uint64_t runtime_cap = ring_bytes + (5ull << 20);
+    const uint64_t runtime_cap = ring_bytes + (3840ull << 10);
     if (!runtime_vram_.init(runtime_cap, err)) return false;
 
     d_ring_base_ = runtime_vram_.base();
@@ -673,14 +675,14 @@ bool DFlash2Drafter::commit_from_taps(const float* taps_dev, uint32_t count, int
     }
     const uint32_t H = cfg_.hidden_size;
 
-    if (!ops::gemv_fp8_batch(fc_, taps_dev, d_ctx_raw_, count, stream, err)) return false;
+    if (!ops::gemv_q6_batch(fc_, taps_dev, d_ctx_raw_, count, stream, err)) return false;
     if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, count, H, cfg_.rms_norm_eps, stream, err))
         return false;
 
     for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
         const auto& L = layers_[l];
-        if (!ops::gemv_fp8_batch(L.k, d_ctx_, d_kb_, count, stream, err)) return false;
-        if (!ops::gemv_fp8_batch(L.v, d_ctx_, d_vb_, count, stream, err)) return false;
+        if (!ops::gemv_q6_batch(L.k, d_ctx_, d_kb_, count, stream, err)) return false;
+        if (!ops::gemv_q6_batch(L.v, d_ctx_, d_vb_, count, stream, err)) return false;
         if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kb_, d_vb_, nullptr, L.k_norm, nullptr,
                                                  d_ring_k_[l], d_ring_v_[l], count, pos0, ring_cap_,
                                                  0, cfg_.num_key_value_heads, cfg_.head_dim,
@@ -817,13 +819,13 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const auto& L = layers_[l];
 
                 if (!dflash2_kernels::rmsnorm_rows(d_x_, L.input_ln, d_xn_, B, H, cfg_.rms_norm_eps, stream, err)) return false;
-                if (!ops::gemv_fp8_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
+                if (!ops::gemv_q6_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
                 if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err))
                     return false;
 
                 if (!ops::gemv_nvfp4_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
-                if (!ops::gemv_fp8_batch(L.k, d_bh_, d_kb_, B, stream, err)) return false;
-                if (!ops::gemv_fp8_batch(L.v, d_bh_, d_vb_, B, stream, err)) return false;
+                if (!ops::gemv_q6_batch(L.k, d_bh_, d_kb_, B, stream, err)) return false;
+                if (!ops::gemv_q6_batch(L.v, d_bh_, d_vb_, B, stream, err)) return false;
                 if (!dflash2_kernels::qk_rope_ring_write(d_q_, d_kb_, d_vb_, L.q_norm, L.k_norm, d_qo_,
                                                          d_ring_k_[l], d_ring_v_[l], B, 0, ring_cap_,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
@@ -844,7 +846,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (!dflash2_kernels::add_inplace(d_x_, d_bh_, B * H, stream, err)) return false;
 
                 if (!dflash2_kernels::rmsnorm_rows(d_x_, L.post_ln, d_xn_, B, H, cfg_.rms_norm_eps, stream, err)) return false;
-                if (!ops::gemv_fp8_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
+                if (!ops::gemv_q6_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
                 if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
                     return false;
                 if (!ops::gemv_nvfp4_gate_up_swiglu_batch(L.gate, L.up, d_bh_, d_mlp_h_, B, stream, err)) return false;
@@ -882,7 +884,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
             }
-            if (!ops::gemv_fp8_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+            if (!ops::gemv_q6_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
 
             // 4. GPU Lazy Rank-256 Selector (reads 60.9 KB over PCIe, D2Hs only 128 B!) or CPU fallback
             if (gpu_sel_active) {

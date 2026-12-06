@@ -34,14 +34,14 @@ struct DFlash2Config {
 
 struct DFlash2LayerWeights {
     ops::Nvfp4Matrix q;      // Four-over-Six NVFP4 [2048, 2048]
-    ops::Fp8Matrix k;        // FP8 [256, 2048] (tiny, attention-sensitive)
-    ops::Fp8Matrix v;        // FP8 [256, 2048]
+    ops::Q6Matrix k;         // Q6_32 [256, 2048] (lower MSE than FP8, -22% VRAM!)
+    ops::Q6Matrix v;         // Q6_32 [256, 2048]
     ops::Nvfp4Matrix o;      // Four-over-Six NVFP4 [2048, 2048]
     ops::Nvfp4Matrix gate;   // Four-over-Six NVFP4 [6144, 2048]
     ops::Nvfp4Matrix up;     // Four-over-Six NVFP4 [6144, 2048]
     ops::Nvfp4Matrix down;   // Four-over-Six NVFP4 [2048, 6144]
-    ops::Fp8Matrix conv_a;   // FP8 [4 * groups, hidden]
-    ops::Fp8Matrix conv_f;   // FP8 [4 * groups, hidden]
+    ops::Q6Matrix conv_a;    // Q6_32 [4 * groups, hidden]
+    ops::Q6Matrix conv_f;    // Q6_32 [4 * groups, hidden]
     float* input_ln{nullptr};
     float* post_ln{nullptr};
     float* q_norm{nullptr};
@@ -186,8 +186,8 @@ private:
     VramArena weights_vram_;
     VramArena runtime_vram_;
 
-    ops::Fp8Matrix fc_;
-    ops::Fp8Matrix sel_h_;
+    ops::Q6Matrix fc_;
+    ops::Q6Matrix sel_h_;
     float* hidden_norm_{nullptr};
     float* norm_{nullptr};
     std::vector<DFlash2LayerWeights> layers_;

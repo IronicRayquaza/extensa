@@ -196,7 +196,20 @@ bool BlasContext::init(void* stream, std::string& err) {
         err = "cublasSetStream failed: status " + std::to_string(static_cast<int>(st));
         return false;
     }
+    // Stage 4 R7: Disable cuBLAS's persistent 32 MiB default workspace; forward_prefill_gpu binds
+    // a borrowed 32 MiB tail-slot workspace via set_workspace() only during GPU prefill!
+    (void) cublasSetWorkspace(h, nullptr, 0);
     handle_ = static_cast<void*>(h);
+    return true;
+}
+
+bool BlasContext::set_workspace(void* ws_dev, uint64_t bytes, std::string& err) {
+    if (!handle_) return true;
+    cublasStatus_t st = cublasSetWorkspace(static_cast<cublasHandle_t>(handle_), ws_dev, static_cast<size_t>(bytes));
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        err = "cublasSetWorkspace failed: status " + std::to_string(static_cast<int>(st));
+        return false;
+    }
     return true;
 }
 

@@ -17,6 +17,7 @@ public:
     BlasContext& operator=(const BlasContext&) = delete;
 
     bool init(void* stream, std::string& err);
+    bool set_workspace(void* ws_dev, uint64_t bytes, std::string& err);
     void release();
 
     // Y[B, rows] = X[B, cols] @ (W_fp8[rows, cols] * row_scales[rows])^T

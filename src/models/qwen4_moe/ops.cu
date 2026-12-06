@@ -282,7 +282,8 @@ __global__ void ple_dilated_conv_residual_window_kernel(float* __restrict__ hist
                                                         uint32_t batch,
                                                         uint8_t* __restrict__ snap_base,
                                                         uint64_t snap_stride_bytes,
-                                                        uint64_t ple_small_off_bytes) {
+                                                        uint64_t ple_small_off_bytes,
+                                                        bool write_hist) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hc_dim) return;
     float* h = hist + static_cast<size_t>(c) * 9u;
@@ -304,6 +305,23 @@ __global__ void ple_dilated_conv_residual_window_kernel(float* __restrict__ hist
             sh[0] = r0; sh[1] = r1; sh[2] = r2; sh[3] = r3; sh[4] = r4;
             sh[5] = r5; sh[6] = r6; sh[7] = r7; sh[8] = r8;
         }
+    }
+    if (write_hist) {
+        h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4; h[5] = r5; h[6] = r6; h[7] = r7; h[8] = r8;
+    }
+}
+
+__global__ void ple_commit_hist_window_kernel(float* __restrict__ hist,
+                                              const float* __restrict__ verify_ple_norm,
+                                              uint32_t accepted,
+                                              uint32_t hc_dim) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= hc_dim) return;
+    float* h = hist + static_cast<size_t>(c) * 9u;
+    float r0 = h[0], r1 = h[1], r2 = h[2], r3 = h[3], r4 = h[4], r5 = h[5], r6 = h[6], r7 = h[7], r8 = h[8];
+    for (uint32_t t = 0u; t < accepted; ++t) {
+        const float cur = verify_ple_norm[static_cast<size_t>(t) * hc_dim + c];
+        r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
     }
     h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4; h[5] = r5; h[6] = r6; h[7] = r7; h[8] = r8;
 }
@@ -333,7 +351,8 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
                                             uint32_t channels,
                                             uint8_t* __restrict__ snap_base,
                                             uint64_t snap_stride_bytes,
-                                            uint64_t conv_small_off_bytes) {
+                                            uint64_t conv_small_off_bytes,
+                                            bool write_hist) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float* h = hist + static_cast<size_t>(c) * 3u;
@@ -356,6 +375,31 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
             sh[1] = h1;
             sh[2] = h2;
         }
+    }
+    if (write_hist) {
+        h[0] = h0;
+        h[1] = h1;
+        h[2] = h2;
+    }
+}
+
+__global__ void gdn_commit_conv_hist_all_layers_kernel(float* __restrict__ hist_base,
+                                                       uint64_t hist_layer_stride_floats,
+                                                       const float* __restrict__ verify_conv_in,
+                                                       uint32_t max_window,
+                                                       uint32_t accepted,
+                                                       uint32_t channels) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t g = blockIdx.y;
+    if (c >= channels) return;
+    float* h = hist_base + static_cast<size_t>(g) * hist_layer_stride_floats + static_cast<size_t>(c) * 3u;
+    const float* in_layer = verify_conv_in + static_cast<size_t>(g) * max_window * channels;
+    float h0 = h[0], h1 = h[1], h2 = h[2];
+    for (uint32_t t = 0u; t < accepted; ++t) {
+        const float v = in_layer[static_cast<size_t>(t) * channels + c];
+        h0 = h1;
+        h1 = h2;
+        h2 = v;
     }
     h[0] = h0;
     h[1] = h1;
@@ -3019,12 +3063,21 @@ bool ple_dilated_conv_residual(float* hist_dev, const float* norm_dev, const flo
 bool ple_dilated_conv_residual_window(float* hist_dev, const float* norm_dev, const float* conv_w_dev,
                                       const float* gated_dev, float* R_dev, uint32_t hc_dim, uint32_t batch,
                                       void* stream, std::string& err,
-                                      uint8_t* snap_base_dev, uint64_t snap_stride_bytes, uint64_t ple_small_off_bytes) {
+                                      uint8_t* snap_base_dev, uint64_t snap_stride_bytes, uint64_t ple_small_off_bytes,
+                                      bool write_hist) {
     if (batch == 0u) return true;
     ple_dilated_conv_residual_window_kernel<<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         hist_dev, norm_dev, conv_w_dev, gated_dev, R_dev, hc_dim, batch,
-        snap_base_dev, snap_stride_bytes, ple_small_off_bytes);
+        snap_base_dev, snap_stride_bytes, ple_small_off_bytes, write_hist);
     return check_launch("ple_dilated_conv_residual_window", err);
+}
+
+bool ple_commit_hist_window(float* hist_dev, const float* verify_ple_norm_dev,
+                            uint32_t accepted, uint32_t hc_dim, void* stream, std::string& err) {
+    if (accepted == 0u) return true;
+    ple_commit_hist_window_kernel<<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        hist_dev, verify_ple_norm_dev, accepted, hc_dim);
+    return check_launch("ple_commit_hist_window", err);
 }
 
 bool gdn_conv_silu(float* hist_dev, const float* qkv_in_dev, const float* conv_w_dev,
@@ -3044,12 +3097,29 @@ bool gdn_conv_silu_window(float* hist_dev,
                           uint64_t snap_stride_bytes,
                           uint64_t conv_small_off_bytes,
                           void* stream,
-                          std::string& err) {
+                          std::string& err,
+                          bool write_hist) {
     if (batch == 0) return true;
     gdn_conv_silu_window_kernel<<<(channels + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev, batch, channels,
-        snap_base_dev, snap_stride_bytes, conv_small_off_bytes);
+        snap_base_dev, snap_stride_bytes, conv_small_off_bytes, write_hist);
     return check_launch("gdn_conv_silu_window", err);
+}
+
+bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
+                                     uint64_t hist_layer_stride_floats,
+                                     const float* verify_conv_in_dev,
+                                     uint32_t num_gdn_layers,
+                                     uint32_t max_window,
+                                     uint32_t accepted,
+                                     uint32_t channels,
+                                     void* stream,
+                                     std::string& err) {
+    if (accepted == 0u || num_gdn_layers == 0u) return true;
+    const dim3 grid((channels + 255u) / 256u, num_gdn_layers);
+    gdn_commit_conv_hist_all_layers_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        hist_base_dev, hist_layer_stride_floats, verify_conv_in_dev, max_window, accepted, channels);
+    return check_launch("gdn_commit_conv_hist_all_layers", err);
 }
 
 bool gdn_preprocess(float* q_dev, float* k_dev, const float* alpha_dev, const float* beta_in_dev,

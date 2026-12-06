@@ -94,7 +94,11 @@ public:
     // (immutable FP32 GDN verify eliminates the 60 MiB GDN snapshot -> +35 extra target expert slots!).
     static constexpr uint64_t kDFlashVerifyReserveBytes = 44ull << 20;
 
-    bool init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err, DFlash2Drafter* drafter = nullptr);
+    bool init(Qwen4Weights* weights,
+              uint32_t max_ctx,
+              std::string& err,
+              DFlash2Drafter* drafter = nullptr,
+              uint64_t vram_headroom_mib = 64);
     void release();
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
@@ -244,6 +248,8 @@ private:
     void* ev_gpu_done_{nullptr};
     void* ev_pre_h2d_{nullptr};
     void* ev_combine_done_{nullptr};
+    void* ev_promo_wait_{nullptr};
+    void* ev_promo_batch_done_{nullptr};
     bool profile_{false};
     uint32_t spec_window_{8};
     uint32_t draft_oov_rej_{0};
@@ -264,16 +270,17 @@ private:
     uint64_t state_zero_bytes_{0};
     uint64_t gdn_state_total_bytes_{0};
     uint64_t small_state_bytes_{0};
-    uint64_t small_snap_stride_bytes_{0};
+    uint64_t gdn_conv_layer_stride_floats_{0};
+    uint64_t idx_tail_total_bytes_{0};
+    uint64_t idx_tail_snap_stride_bytes_{0};
     uint8_t* d_state_base_{nullptr};
     uint8_t* d_small_state_base_{nullptr};
+    uint8_t* d_idx_tail_base_{nullptr};
     std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_state_{};
     std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_conv_hist_{};
-    std::array<uint64_t, Qwen4A3BShape::kNumGdnLayers> gdn_conv_small_off_{};
     float* d_ple_hist_{nullptr};
-    uint64_t ple_hist_small_off_{0};
     std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail_{};
-    std::array<uint64_t, Qwen4A3BShape::kNumQsaLayers> idx_tail_small_off_{};
+    std::array<uint64_t, Qwen4A3BShape::kNumQsaLayers> idx_tail_off_{};
     // Phase 8 Elastic Demand-Paged INT8 KV + FP32 MQA Indexer (1,024 tokens/page = 7 tail expert slots or mapped host RAM)
     struct KvPageMeta {
         bool in_vram{false};
@@ -346,32 +353,34 @@ private:
     float* d_logits_{nullptr};
     int32_t* d_argmax_id_{nullptr};
 
-    // DFlash2 verify rollback buffers (allocated only when drafter != nullptr; NO 60 MiB GDN snap!)
+    // DFlash2 verify rollback buffers (Stage 4 R4: immutable GDN state + immutable GDN conv + immutable PLE hist!)
     static constexpr uint32_t kMaxVerifyWindow = 8;
     static constexpr uint32_t kMaxDraftRows = 16;  // >= DFlash2 block_size-1 upper bound (dflash2.cpp:69)
     uint64_t gdn_state_layer_stride_floats_{0};
-    std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_small_snaps_{};
-    float* d_verify_gdn_qkv_{nullptr};   // [30, 8, 8192]
-    float* d_verify_gdn_gate_{nullptr};  // [30, 8, 32]
-    float* d_verify_gdn_beta_{nullptr};  // [30, 8, 32]
+    std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_idx_tail_snaps_{};
+    float* d_verify_gdn_conv_in_{nullptr};  // [30, 8, 8192] raw pre-conv QKV inputs (7.5 MiB)
+    float* d_verify_ple_norm_{nullptr};     // [8, 8192] raw pre-conv PLE norm inputs (0.25 MiB)
+    float* d_verify_gdn_qkv_{nullptr};      // [30, 8, 8192]
+    float* d_verify_gdn_gate_{nullptr};     // [30, 8, 32]
+    float* d_verify_gdn_beta_{nullptr};     // [30, 8, 32]
     int32_t* d_verify_argmax_ids_{nullptr};
     kernels::VerifyAcceptResult* d_verify_res_{nullptr};
     int32_t* d_verify_draft_ids_{nullptr};
     int32_t* d_pen_ids_{nullptr};
     uint32_t* d_pen_counts_{nullptr};
 
-    // Grouped GPU MoE scratch (for prefill B<=32 & verify B<=8)
-    float* d_b_moe_inter_{nullptr};         // [32 * 8, 512]
+    // Grouped GPU MoE scratch (Stage 4 R2+R5: kMaxPrefillBatch 32->16, d_w_bf16_scratch_ borrowed during GPU prefill!)
+    float* d_b_moe_inter_{nullptr};         // [16 * 8, 512]
     const uint8_t** d_g_unique_slots_{nullptr};
     uint32_t* d_g_unique_off_{nullptr};
     uint32_t* d_g_unique_cnt_{nullptr};
     uint32_t* d_g_pair_tok_{nullptr};
     float* d_g_pair_w_{nullptr};
 
-    // Batched prefill scratch (allocated inside runtime_vram_, up to kMaxPrefillBatch=32 tokens)
-    static constexpr uint32_t kMaxPrefillBatch = 32;
-    uint16_t* d_w_bf16_scratch_{nullptr};  // 32 MiB (8192 x 2048 BF16) for cuBLAS FP8->BF16 Tensor Core GEMM
-    uint16_t* d_x_bf16_scratch_{nullptr};  // 32 x 8192 BF16
+    // Batched chunk/verify scratch (allocated inside runtime_vram_, up to kMaxPrefillBatch=16 tokens)
+    static constexpr uint32_t kMaxPrefillBatch = 16;
+    static constexpr uint32_t kMaxDecodeChunk = 8;
+    uint16_t* d_x_bf16_scratch_{nullptr};  // 16 x 8192 BF16 (also reused for NVFP4 x_f16)
     uint16_t* d_b_emb_bf16_{nullptr};      // 32 x 2048 BF16
     uint8_t* d_b_ple_fp8_{nullptr};        // 32 x 2048 FP8
     float* d_b_R_{nullptr};                // 32 x 8192
@@ -438,16 +447,38 @@ private:
     std::array<PromoSlot, kPromoRing> promo_ring_{};
     std::vector<int32_t> expert_to_slot_;
     std::vector<int32_t> slot_to_expert_;
-    std::vector<uint8_t> slot_ref_bit_;
-    std::vector<uint8_t> miss_seen_bit_;  // 2-hit admission filter once cache is full (stops cold memcpy thrash!)
-    std::vector<float> expert_lrfu_;      // Aging LRFU priority score per expert (decayed by 0.96x every 32 steps)
+    std::vector<uint8_t> miss_seen_bit_;   // 2-hit admission filter once cache is full
+    std::vector<float> expert_lrfu_;       // Stage 4 C3/C4: unique-round exposed-criticality LRFU score
     std::vector<double> expert_session_hits_;  // Cumulative session hits for warm-profile learning
-    std::array<float, Qwen4A3BShape::kNumLayers> layer_cpu_ewma_{};
-    std::array<float, Qwen4A3BShape::kNumLayers> layer_cpu_weight_{};
-    uint64_t layer_crit_rounds_{0};
+    double lrfu_inv_decay_{1.0};           // Stage 4 C1: O(1) lazy global decay multiplier
     uint64_t lrfu_step_counter_{0};
     uint32_t free_slot_cursor_{0};
-    uint32_t clock_hand_{0};
+    uint32_t rounds_since_prefill_{0};
+
+    // Stage 4 C1: O(log N) L1-resident indexed binary min-heap over resident VRAM slots
+    std::vector<uint32_t> heap_slot_;
+    std::vector<int32_t> slot_heap_pos_;
+    void heap_clear();
+    void heap_rebuild();
+    void heap_sift_up(size_t pos);
+    void heap_sift_down(size_t pos);
+    void heap_push(uint32_t slot);
+    void heap_remove(uint32_t slot);
+    void heap_update(uint32_t slot);
+    int32_t heap_pop_min();
+    float heap_min_score() const;
+    void maybe_rescale_lrfu();
+
+    // Stage 4 C5: Idle-DDR5 inter-round promotion burst (overlaps lm_head + DFlash2 draft!)
+    struct PendingPromo {
+        uint32_t vram_slot{0};
+        uint32_t expert_gid{0};
+    };
+    std::vector<uint32_t> promo_queue_;
+    std::vector<uint8_t> promo_queued_bit_;
+    std::vector<PendingPromo> pending_round_promos_;
+    bool drain_round_promotions(bool blocking, std::string& err);
+    bool flush_round_promotions(std::string& err);
 
     // Direct-mapped in-RAM PLE row cache (65,536 rows x 128 B = 8 MiB)
     static constexpr uint32_t kPleCacheEntries = 65536;

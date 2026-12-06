@@ -114,7 +114,16 @@ bool ple_dilated_conv_residual_window(float* hist_dev,
                                       std::string& err,
                                       uint8_t* snap_base_dev = nullptr,
                                       uint64_t snap_stride_bytes = 0,
-                                      uint64_t ple_small_off_bytes = 0);
+                                      uint64_t ple_small_off_bytes = 0,
+                                      bool write_hist = true);
+
+// Stage 4 R4: Commit `accepted` pre-conv norm rows into immutable PLE 9-slot history in 1 launch (~1 us).
+bool ple_commit_hist_window(float* hist_dev,
+                            const float* verify_ple_norm_dev,
+                            uint32_t accepted,
+                            uint32_t hc_dim,
+                            void* stream,
+                            std::string& err);
 
 // GDN 4-tap causal conv1d + SiLU + 3-step history update.
 // hist_dev layout: [channels, 3] (channel-major, oldest to newest).
@@ -139,7 +148,19 @@ bool gdn_conv_silu_window(float* hist_dev,
                           uint64_t snap_stride_bytes,
                           uint64_t conv_small_off_bytes,
                           void* stream,
-                          std::string& err);
+                          std::string& err,
+                          bool write_hist = true);
+
+// Stage 4 R4: Commit `accepted` pre-conv QKV rows into ALL 30 immutable GDN 3-slot conv histories in 1 launch (~3 us).
+bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
+                                     uint64_t hist_layer_stride_floats,
+                                     const float* verify_conv_in_dev,
+                                     uint32_t num_gdn_layers,
+                                     uint32_t max_window,
+                                     uint32_t accepted,
+                                     uint32_t channels,
+                                     void* stream,
+                                     std::string& err);
 
 // GDN preprocess: L2-norm Q [h_k, d] and K [h_k, d], beta = sigmoid(beta), gate = softplus(alpha + dt_bias) * a_negexp.
 bool gdn_preprocess(float* q_dev,

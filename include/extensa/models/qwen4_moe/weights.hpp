@@ -118,7 +118,14 @@ struct Qwen4Weights {
               uint32_t ctx_tokens,
               bool direct_io_ple,
               std::string& err,
-              uint64_t extra_vram_reserve_bytes = 0);
+              uint64_t extra_vram_reserve_bytes = 0,
+              bool defer_expert_cache = false);
+
+    // Stage 4 R1: Allocate Unified VRAM Expert Cache AFTER runtime_vram_ and blas_ are allocated,
+    // using live free VRAM minus `headroom_bytes` (default 64 MiB) instead of a blind 414 MiB pre-reserve!
+    bool allocate_expert_cache(uint32_t ctx_tokens,
+                               uint64_t headroom_bytes,
+                               std::string& err);
 };
 
 }  // namespace extensa::models::qwen4_moe

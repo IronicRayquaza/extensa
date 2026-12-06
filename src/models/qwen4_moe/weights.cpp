@@ -183,7 +183,8 @@ bool Qwen4Weights::load(const std::string& model_dir,
                         uint32_t ctx_tokens,
                         bool direct_io_ple,
                         std::string& err,
-                        uint64_t extra_vram_reserve_bytes) {
+                        uint64_t extra_vram_reserve_bytes,
+                        bool defer_expert_cache) {
     using S = Qwen4A3BShape;
     using Clock = std::chrono::steady_clock;
 
@@ -494,24 +495,48 @@ bool Qwen4Weights::load(const std::string& model_dir,
     experts_load_sec = std::chrono::duration<double>(Clock::now() - t_exp0).count();
 
     // 5. Dynamically size and allocate the Unified VRAM Expert Cache from live free VRAM.
+    // Stage 4 R1: When `defer_expert_cache == true`, Qwen4Engine::init() calls allocate_expert_cache()
+    // AFTER runtime_vram_ and blas_ are allocated, reclaiming ~162+ MiB of blind reserve slack!
+    if (!defer_expert_cache) {
+        const uint64_t runtime_reserve = plan.gdn_state_vram_bytes + plan.qsa_kv_vram_bytes +
+                                         plan.workspace_vram_bytes + plan.headroom_vram_bytes +
+                                         extra_vram_reserve_bytes;
+        if (!allocate_expert_cache(ctx_tokens, runtime_reserve, err)) return false;
+    }
+    return true;
+}
+
+bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
+                                         uint64_t headroom_bytes,
+                                         std::string& err) {
+    using S = Qwen4A3BShape;
+    expert_cache_slots = 0;
     uint64_t free_now = 0, total_now = 0;
     if (!query_vram_usage(free_now, total_now, err)) return false;
-    const uint64_t runtime_reserve = plan.gdn_state_vram_bytes + plan.qsa_kv_vram_bytes +
-                                     plan.workspace_vram_bytes + plan.headroom_vram_bytes +
-                                     extra_vram_reserve_bytes;
-    if (free_now > runtime_reserve + S::kExpertSlotBytes) {
-        const uint64_t cache_pool = free_now - runtime_reserve;
-        // Allow surplus slots above kTotalExperts for elastic KV pages on 24–32 GB+ GPUs (0 expert evictions!).
-        const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
-        const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * 7ull;
-        expert_cache_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, max_pool_slots));
-        if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
-            const int v = std::atoi(env_max);
-            if (v >= 0) expert_cache_slots = std::min<uint32_t>(expert_cache_slots, static_cast<uint32_t>(v));
+    if (free_now <= headroom_bytes + S::kExpertSlotBytes) {
+        return true;
+    }
+    const uint64_t cache_pool = free_now - headroom_bytes;
+    // Allow surplus slots above kTotalExperts for elastic KV pages on 24-32 GB+ GPUs (0 expert evictions!).
+    const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
+    const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * 7ull;
+    uint32_t target_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / S::kExpertSlotBytes, max_pool_slots));
+    if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
+        const int v = std::atoi(env_max);
+        if (v >= 0) target_slots = std::min<uint32_t>(target_slots, static_cast<uint32_t>(v));
+    }
+    // Retry with small step-down (-4 slots) if fragmented cudaMalloc declines the exact boundary
+    while (target_slots > 0u) {
+        std::string aerr;
+        if (expert_cache_vram.init(static_cast<uint64_t>(target_slots) * S::kExpertSlotBytes, aerr)) {
+            expert_cache_slots = target_slots;
+            return true;
         }
-        if (expert_cache_slots > 0u) {
-            if (!expert_cache_vram.init(static_cast<uint64_t>(expert_cache_slots) * S::kExpertSlotBytes, err)) return false;
+        if (target_slots <= 8u) {
+            err = aerr;
+            return false;
         }
+        target_slots -= 4u;
     }
     return true;
 }

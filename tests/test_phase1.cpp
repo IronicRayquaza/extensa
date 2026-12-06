@@ -2432,6 +2432,145 @@ void test_stage3_serial_gpu_kernels() {
     }
 }
 
+void test_stage4_r4_immutable_conv_ple_and_blas_ws() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    std::string err;
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(32ull << 20, err), err.c_str());
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    // 1. R4 GDN immutable conv verify + gdn_commit_conv_hist_all_layers exact parity across accepted=1..8
+    {
+        constexpr uint32_t kLayers = 4u, kW = 8u, kC = 1024u;
+        const uint64_t stride_f = kC * 3u;
+        std::vector<float> h_hist0(kLayers * stride_f);
+        std::vector<float> h_in(kLayers * kW * kC);
+        std::vector<float> h_w(kC * 4u);
+        for (float& v : h_hist0) v = nd(rng);
+        for (float& v : h_in) v = nd(rng);
+        for (float& v : h_w) v = nd(rng);
+
+        auto* d_hist_ref = static_cast<float*>(arena.alloc(h_hist0.size() * 4ull, 256));
+        auto* d_hist_imm = static_cast<float*>(arena.alloc(h_hist0.size() * 4ull, 256));
+        auto* d_in = static_cast<float*>(arena.alloc(h_in.size() * 4ull, 256));
+        auto* d_w = static_cast<float*>(arena.alloc(h_w.size() * 4ull, 256));
+        auto* d_out_ref = static_cast<float*>(arena.alloc(kW * kC * 4ull, 256));
+        auto* d_out_imm = static_cast<float*>(arena.alloc(kW * kC * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_in, h_in.data(), h_in.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w, h_w.data(), h_w.size() * 4ull, err), err.c_str());
+
+        for (uint32_t acc = 1u; acc <= kW; ++acc) {
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist0.data(), h_hist0.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_imm, h_hist0.data(), h_hist0.size() * 4ull, err), err.c_str());
+            for (uint32_t l = 0u; l < kLayers; ++l) {
+                const float* in_l = d_in + static_cast<size_t>(l) * kW * kC;
+                // Reference: mutable window of `acc` tokens
+                EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_window(d_hist_ref + l * stride_f, in_l, d_w, d_out_ref,
+                                                                 acc, kC, nullptr, 0, 0, nullptr, err, true),
+                                   err.c_str());
+                // Immutable verify window of full kW=8 tokens (must leave d_hist_imm untouched!)
+                EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_window(d_hist_imm + l * stride_f, in_l, d_w, d_out_imm,
+                                                                 kW, kC, nullptr, 0, 0, nullptr, err, false),
+                                   err.c_str());
+                std::vector<float> o_ref(acc * kC), o_imm(acc * kC);
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(o_ref.data(), d_out_ref, o_ref.size() * 4ull, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(o_imm.data(), d_out_imm, o_imm.size() * 4ull, err), err.c_str());
+                for (size_t i = 0; i < o_ref.size(); ++i) {
+                    EXTENSA_ASSERT(o_ref[i] == o_imm[i]);
+                }
+            }
+            // Verify d_hist_imm was untouched before commit
+            std::vector<float> h_chk(h_hist0.size());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_chk.data(), d_hist_imm, h_chk.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT(h_chk == h_hist0);
+            // Commit `acc` tokens across all layers in 1 launch
+            EXTENSA_ASSERT_MSG(kernels::gdn_commit_conv_hist_all_layers(
+                                   d_hist_imm, stride_f, d_in, kLayers, kW, acc, kC, nullptr, err),
+                               err.c_str());
+            std::vector<float> hr(h_hist0.size()), hi(h_hist0.size());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(hr.data(), d_hist_ref, hr.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(hi.data(), d_hist_imm, hi.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT(hr == hi);
+        }
+        std::printf("[PASS] stage4_r4_gdn_immutable_conv_commit (accepted=1..8, 0.00e+00 bit-exact)\n");
+    }
+
+    // 2. R4 PLE immutable conv verify + ple_commit_hist_window exact parity across accepted=1..8
+    {
+        constexpr uint32_t kW = 8u, kC = 1024u;
+        std::vector<float> h_hist0(kC * 9u), h_norm(kW * kC), h_w(kC * 4u), h_gated(kW * kC), h_R(kW * kC);
+        for (float& v : h_hist0) v = nd(rng);
+        for (float& v : h_norm) v = nd(rng);
+        for (float& v : h_w) v = nd(rng);
+        for (float& v : h_gated) v = nd(rng);
+        for (float& v : h_R) v = nd(rng);
+
+        auto* d_hist_ref = static_cast<float*>(arena.alloc(h_hist0.size() * 4ull, 256));
+        auto* d_hist_imm = static_cast<float*>(arena.alloc(h_hist0.size() * 4ull, 256));
+        auto* d_norm = static_cast<float*>(arena.alloc(h_norm.size() * 4ull, 256));
+        auto* d_w = static_cast<float*>(arena.alloc(h_w.size() * 4ull, 256));
+        auto* d_gated = static_cast<float*>(arena.alloc(h_gated.size() * 4ull, 256));
+        auto* d_R_ref = static_cast<float*>(arena.alloc(h_R.size() * 4ull, 256));
+        auto* d_R_imm = static_cast<float*>(arena.alloc(h_R.size() * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_norm, h_norm.data(), h_norm.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w, h_w.data(), h_w.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gated, h_gated.data(), h_gated.size() * 4ull, err), err.c_str());
+
+        for (uint32_t acc = 1u; acc <= kW; ++acc) {
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist0.data(), h_hist0.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_imm, h_hist0.data(), h_hist0.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_ref, h_R.data(), h_R.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_imm, h_R.data(), h_R.size() * 4ull, err), err.c_str());
+
+            EXTENSA_ASSERT_MSG(kernels::ple_dilated_conv_residual_window(
+                                   d_hist_ref, d_norm, d_w, d_gated, d_R_ref, kC, acc, nullptr, err,
+                                   nullptr, 0, 0, true),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::ple_dilated_conv_residual_window(
+                                   d_hist_imm, d_norm, d_w, d_gated, d_R_imm, kC, kW, nullptr, err,
+                                   nullptr, 0, 0, false),
+                               err.c_str());
+            std::vector<float> r_ref(acc * kC), r_imm(acc * kC), h_chk(h_hist0.size());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(r_ref.data(), d_R_ref, r_ref.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(r_imm.data(), d_R_imm, r_imm.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_chk.data(), d_hist_imm, h_chk.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT(r_ref == r_imm);
+            EXTENSA_ASSERT(h_chk == h_hist0);
+
+            EXTENSA_ASSERT_MSG(kernels::ple_commit_hist_window(d_hist_imm, d_norm, acc, kC, nullptr, err), err.c_str());
+            std::vector<float> hr(h_hist0.size()), hi(h_hist0.size());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(hr.data(), d_hist_ref, hr.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(hi.data(), d_hist_imm, hi.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT(hr == hi);
+        }
+        std::printf("[PASS] stage4_r4_ple_immutable_conv_commit (accepted=1..8, 0.00e+00 bit-exact)\n");
+    }
+
+    // 3. R7 BlasContext external borrowed workspace bind + GEMM + detach
+    {
+        ops::BlasContext blas;
+        EXTENSA_ASSERT_MSG(blas.init(nullptr, err), err.c_str());
+        void* d_ws = arena.alloc(4ull << 20, 256);
+        EXTENSA_ASSERT_MSG(blas.set_workspace(d_ws, 4ull << 20, err), err.c_str());
+        constexpr uint32_t B = 16u, R = 64u, C = 128u;
+        std::vector<uint16_t> h_w(R * C), h_x(B * C);
+        for (auto& v : h_w) v = f32_to_bf16(nd(rng));
+        for (auto& v : h_x) v = f32_to_bf16(nd(rng));
+        auto* d_w = static_cast<uint16_t*>(arena.alloc(h_w.size() * 2ull, 256));
+        auto* d_x = static_cast<uint16_t*>(arena.alloc(h_x.size() * 2ull, 256));
+        auto* d_y = static_cast<float*>(arena.alloc(B * R * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w, h_w.data(), h_w.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_bf16_raw(d_w, d_x, d_y, B, R, C, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.set_workspace(nullptr, 0, err), err.c_str());
+        std::printf("[PASS] stage4_r7_blas_borrowed_workspace (bind/gemm/detach clean)\n");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2441,6 +2580,7 @@ int main() {
     test_stage1_fixes();
     test_stage2_stochastic_gpu_and_block_verify();
     test_stage3_serial_gpu_kernels();
+    test_stage4_r4_immutable_conv_ple_and_blas_ws();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
     test_phase6_kernels();

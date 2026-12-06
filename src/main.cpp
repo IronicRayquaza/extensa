@@ -27,11 +27,11 @@ void print_usage() {
         "  extensa load-test <model_dir> [--ctx N] [--buffered-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--dflash <dflash_dir>]\n"
         "                      [--spec-window N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N]\n"
-        "                      [--effort xhigh|high|low|off] [--ctx N] [--buffered-ple] [--raw] [--profile]\n"
+        "                      [--effort xhigh|high|low|off] [--ctx N] [--vram-headroom MiB] [--buffered-ple] [--raw] [--profile]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32 [--ctx N]\n"
         "  extensa serve     <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
         "                    [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
-        "                    [--temp F] [--top-p F] [--top-k N] [--ctx N] [--effort low|high|xhigh|off] [--buffered-ple]\n");
+        "                    [--temp F] [--top-p F] [--top-k N] [--ctx N] [--vram-headroom MiB] [--effort low|high|xhigh|off] [--buffered-ple]\n");
 }
 
 int cmd_inspect(const std::string& model_dir, uint32_t ctx_tokens) {
@@ -193,7 +193,8 @@ int cmd_generate(const std::string& model_dir,
                  uint64_t seed,
                  bool direct_ple,
                  bool raw_prompt,
-                 bool profile) {
+                 bool profile,
+                 uint64_t vram_headroom_mib) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -241,13 +242,12 @@ int cmd_generate(const std::string& model_dir,
     std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
                  model_dir.c_str(), ctx_tokens, prompt_ids.size());
     Qwen4Weights w;
-    const uint64_t extra_vram = drafter.is_loaded() ? Qwen4Engine::kDFlashVerifyReserveBytes : 0ull;
-    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, extra_vram)) {
+    if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr)) {
+    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
@@ -519,7 +519,8 @@ int cmd_serve(const std::string& model_dir,
               int32_t default_top_k,
               const std::string& effort,
               uint32_t ctx_tokens,
-              bool direct_ple) {
+              bool direct_ple,
+              uint64_t vram_headroom_mib) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -558,13 +559,13 @@ int cmd_serve(const std::string& model_dir,
 
         std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
         auto w = std::make_unique<Qwen4Weights>();
-        const uint64_t extra_vram = (drafter && drafter->is_loaded()) ? Qwen4Engine::kDFlashVerifyReserveBytes : 0ull;
-        if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, extra_vram)) {
+        if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
             drafter.reset();
             return nullptr;
         }
         auto eng = std::make_unique<Qwen4Engine>();
-        if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr)) {
+        if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr,
+                       vram_headroom_mib)) {
             w.reset();
             drafter.reset();
             return nullptr;
@@ -668,6 +669,7 @@ int main(int argc, char** argv) {
     bool direct_ple = true;
     bool raw_prompt = false;
     bool profile = false;
+    uint64_t vram_headroom_mib = 64;
 
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -712,6 +714,8 @@ int main(int argc, char** argv) {
             api_key_file = argv[++i];
         } else if (a == "--idle-sleep" && i + 1 < argc) {
             idle_sleep_sec = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (a == "--vram-headroom" && i + 1 < argc) {
+            vram_headroom_mib = static_cast<uint64_t>(std::stoull(argv[++i]));
         } else if (a == "--buffered-ple") {
             direct_ple = false;
         } else if (a == "--raw") {
@@ -774,7 +778,7 @@ int main(int argc, char** argv) {
         }
         return cmd_generate(model_dir, dflash_dir, spec_window, expert_profile, prompt, pretokenized_ids, effort,
                             ctx_tokens, max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple,
-                            raw_prompt, profile);
+                            raw_prompt, profile, vram_headroom_mib);
     }
     if (cmd == "dump-logits") {
         if ((prompt.empty() && pretokenized_ids.empty()) || out_path.empty()) {
@@ -786,7 +790,7 @@ int main(int argc, char** argv) {
     if (cmd == "serve") {
         const float serve_temp = temp_set ? temperature : 0.7f;
         return cmd_serve(model_dir, dflash_dir, spec_window, expert_profile, host, port, model_name, api_key_file,
-                         idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens, direct_ple);
+                         idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens, direct_ple, vram_headroom_mib);
     }
 
     print_usage();
