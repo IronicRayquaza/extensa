@@ -288,9 +288,16 @@ struct QsaKvView {
     static constexpr uint64_t kLayerStride = 1212416ull;
     static constexpr uint64_t kPageBytes = 10ull * kLayerStride;    // 12,124,160 B
     static constexpr uint32_t kSlotsPerPage = 7u;                   // 7 * 1,769,728 = 12,388,096 B
+    // Stage 6B (SPEC-16 12A): Compact VRAM-resident pooled indexer page layout for spilled cold KV pages!
+    // 10 layers * 256 blocks * 128 f32 = 1,310,720 B (1.25 MiB/page); 4 pages = 5.0 MiB <= 3 expert slots (5.06 MiB)!
+    static constexpr uint64_t kIdxLayerStride = 131072ull;          // 256 * 128 * 4 B
+    static constexpr uint64_t kIdxPageBytes = 10ull * kIdxLayerStride;  // 1,310,720 B
+    static constexpr uint32_t kIdxPagesPerChunk = 4u;
+    static constexpr uint32_t kIdxSlotsPerChunk = 3u;
 
     uint8_t* const* pages{nullptr};
     uint32_t layer_idx{0};
+    uint8_t* const* idx_pages{nullptr};  // Non-null entry -> compact VRAM pooled-k page for spilled host KV page!
 };
 
 // QSA prep: extract Q from q_full [h_q, 2, head_dim], RMSNorm Q & K, apply partial RoPE (n_rot=64),

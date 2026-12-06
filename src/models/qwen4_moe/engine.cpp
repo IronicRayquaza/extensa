@@ -153,15 +153,16 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         idx_tail_total;
     const uint64_t total_state_bytes = gdn_state_total + small_state_total;
     const uint64_t idx_scores_bytes =
-        align_up(static_cast<uint64_t>(kMaxVerifyWindow) * (max_blocks + 1024u) * sizeof(float), 256);
-    // Stage 4 R4: Immutable conv/PLE verify replay saves 13.9 MiB vs 7x full small-state snapshots!
+        align_up(static_cast<uint64_t>(kMaxLogitsRows) * (max_blocks + 1024u) * sizeof(float), 256);
+    // Stage 4 R4 + Stage 6A: Immutable conv/PLE verify replay allows V=16 without 46.6 MiB snapshot blowup,
+    // and SAM V=9..16 uses fused argmax so d_logits_ stays capped at kMaxLogitsRows=8 rows!
     const uint64_t verify_extra_bytes = drafter_ ? (
         (kMaxVerifyWindow - 1u) * align_up(idx_tail_total, 256) +
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
         align_up(static_cast<uint64_t>(kMaxVerifyWindow) * S::kHcStreamDim * sizeof(float), 256) +
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
         2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads * sizeof(float), 256) +
-        align_up(static_cast<uint64_t>(kMaxVerifyWindow) * S::kVocabSize * sizeof(float), 256) +
+        align_up(static_cast<uint64_t>(kMaxLogitsRows) * S::kVocabSize * sizeof(float), 256) +
         (512ull << 10)) : align_up(static_cast<uint64_t>(S::kVocabSize) * sizeof(float), 256);
     // Stage 4 R2+R3+R5: Exact scratch sizing (no permanent 32 MiB d_w_bf16_scratch_, B=16 d_b_* -> ~4.6 MiB used, 6.5 MiB cap)
     const uint64_t scratch_bytes = (6656ull << 10) + idx_scores_bytes + verify_extra_bytes;
@@ -206,9 +207,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         if (!w_->allocate_expert_cache(max_ctx_, hm_mib << 20, err)) return false;
     }
 
-    // 2b. Elastic Demand-Paged QSA KV + Indexer page table (0 MiB static KV; borrows 7 tail expert slots per 1K page!)
+    // 2b. Elastic Demand-Paged QSA KV + Stage 6B VRAM-resident pooled-indexer page tables
     d_kv_page_ptrs_ = static_cast<uint8_t**>(runtime_vram_.alloc(static_cast<uint64_t>(max_kv_pages_) * sizeof(uint8_t*), 256));
+    d_idx_page_ptrs_ = static_cast<uint8_t**>(runtime_vram_.alloc(static_cast<uint64_t>(max_kv_pages_) * sizeof(uint8_t*), 256));
     kv_pages_.assign(max_kv_pages_, KvPageMeta{});
+    free_idx_vram_pool_.clear();
     allocated_kv_pages_ = 0;
     vram_kv_pages_ = 0;
     active_expert_slots_ = w_->expert_cache_slots;
@@ -267,7 +270,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_qsa_q_ = alloc_f32(S::kQsaQDim);
     d_qsa_attn_ = alloc_f32(S::kQsaQDim);
     d_idx_qk_ = alloc_f32(S::kIdxProjOut);
-    d_idx_scores_ = alloc_f32(static_cast<uint64_t>(kMaxVerifyWindow) * (max_blocks + 1024u));
+    d_idx_scores_ = alloc_f32(static_cast<uint64_t>(kMaxLogitsRows) * (max_blocks + 1024u));
     d_idx_cells_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxVerifyWindow) * (S::kIdxBudget + 16u) * sizeof(int32_t), 256));
 
     d_router_logits_ = alloc_f32(S::kNumExperts);
@@ -284,7 +287,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_cpu_moe_out_ = alloc_f32(S::kHiddenSize);
     d_miss_staging_ = nullptr;
 
-    d_logits_ = alloc_f32(static_cast<uint64_t>(drafter_ ? kMaxVerifyWindow : 1u) * S::kVocabSize);
+    d_logits_ = alloc_f32(static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize);
     d_argmax_id_ = static_cast<int32_t*>(runtime_vram_.alloc(sizeof(int32_t), 256));
 
     // Grouped GPU MoE scratch (B <= 16, topk=8 -> max 128 pairs).
@@ -391,7 +394,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 64 B
     h_verify_draft_ids_ = reinterpret_cast<int32_t*>(hb + 61568);                       // 64 B
     h_kv_page_ptrs_ = reinterpret_cast<uint8_t**>(hb + 61696);                          // up to 480 page ptrs (3840 B)
-    h_b_ple_fp8_ = hb + 65536;                                                          // 64 KB
+    h_b_ple_fp8_ = hb + 65536;                                                          // 32 KB (16 * 2048)
+    h_idx_page_ptrs_ = reinterpret_cast<uint8_t**>(hb + 102400);                        // up to 480 idx ptrs (3840 B)
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
     h_b_mixed_ = reinterpret_cast<float*>(hb + 262144);                                 // 256 KB
     h_b_cpu_out_ = reinterpret_cast<float*>(hb + 524288);                               // 256 KB
@@ -432,9 +436,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         heap_rebuild();
     }
 
-    // 5b. Initialize O(1) full-history 6-gram + 4-gram suffix hash tables (512 KB total)
-    ngram6_pos_.assign(kNgramHashSize, -1);
-    ngram4_pos_.assign(kNgramHashSize, -1);
+    // 5b. Initialize Stage 6A Zero-VRAM O(1) Online Suffix Automaton (SAM)
+    ngram_clear();
 
     // 6. Initialize direct-mapped in-RAM PLE row cache (8 MiB)
     ple_cache_tags_.assign(kPleCacheEntries, UINT64_MAX);
@@ -468,6 +471,35 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
     }
 
     uint8_t* cache_base = w_->expert_cache_vram.base();
+    // Stage 6B (SPEC-16 12A): Demand-paged compact VRAM pooled-indexer page allocator (3 slots -> 4 x 1.25 MiB pages!).
+    // Only carves VRAM when a cold KV page spills past vram_kv_page_cap_, keeping 100% of 128K-256K indexer scans in GDDR7!
+    auto alloc_vram_idx_page = [&]() -> uint8_t* {
+        if (!free_idx_vram_pool_.empty()) {
+            uint8_t* ptr = free_idx_vram_pool_.back();
+            free_idx_vram_pool_.pop_back();
+            return ptr;
+        }
+        const uint32_t min_keep = (w_->expert_cache_slots >= 2600u) ? 2400u : 64u;
+        if (active_expert_slots_ < min_keep + KV::kIdxSlotsPerChunk) return nullptr;
+        const uint32_t new_active = active_expert_slots_ - KV::kIdxSlotsPerChunk;
+        for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
+            heap_remove(s);
+            const int32_t old_gid = slot_to_expert_[s];
+            if (old_gid >= 0) {
+                expert_to_slot_[old_gid] = -1;
+                slot_to_expert_[s] = -1;
+                device_expert_map_dirty_ = true;
+            }
+        }
+        active_expert_slots_ = new_active;
+        if (free_slot_cursor_ > active_expert_slots_) free_slot_cursor_ = active_expert_slots_;
+        uint8_t* chunk_base = cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes;
+        for (uint32_t k = KV::kIdxPagesPerChunk - 1u; k >= 1u; --k) {
+            free_idx_vram_pool_.push_back(chunk_base + static_cast<uint64_t>(k) * KV::kIdxPageBytes);
+        }
+        return chunk_base;
+    };
+
     while (allocated_kv_pages_ < needed_pages) {
         const uint32_t p = allocated_kv_pages_;
         if (vram_kv_pages_ < vram_kv_page_cap_ && active_expert_slots_ >= KV::kSlotsPerPage + 16u) {
@@ -485,12 +517,14 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
             if (free_slot_cursor_ > active_expert_slots_) free_slot_cursor_ = active_expert_slots_;
 
             uint8_t* dev_p = cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes;
-            kv_pages_[p] = KvPageMeta{true, vram_kv_pages_, nullptr, dev_p};
+            kv_pages_[p] = KvPageMeta{true, vram_kv_pages_, nullptr, dev_p, nullptr};
             ++vram_kv_pages_;
             h_kv_page_ptrs_[p] = dev_p;
+            h_idx_page_ptrs_[p] = nullptr;
         } else {
             // Sliding hot VRAM KV window: spill the oldest non-sink VRAM page (preserving pages 0..1 = first 2K
-            // attention sinks + most recent tokens in GDDR7!) to GPU-mapped pinned host RAM and reuse its VRAM slab!
+            // attention sinks + most recent tokens in GDDR7!) to GPU-mapped pinned host RAM and reuse its VRAM slab,
+            // while keeping its 1.25 MiB pooled QSA indexer keys resident in GDDR7 VRAM (SPEC-16 12A)!
             int32_t cold = -1;
             const uint32_t start_idx = (vram_kv_page_cap_ > 2u) ? 2u : 0u;
             for (uint32_t i = start_idx; i < allocated_kv_pages_; ++i) {
@@ -517,6 +551,18 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
                     free_host_kv_pool_.emplace_back(host_p, host_dev_p);
                     return false;
                 }
+                uint8_t* idx_vp = alloc_vram_idx_page();
+                if (idx_vp != nullptr) {
+                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                        const uint8_t* src_idx = kv_pages_[cold].dev_ptr +
+                                                 static_cast<size_t>(ql) * KV::kLayerStride + KV::kIdxPoolOff;
+                        uint8_t* dst_idx = idx_vp + static_cast<size_t>(ql) * KV::kIdxLayerStride;
+                        if (!cuda_copy_d2d_async(dst_idx, src_idx, KV::kIdxLayerStride, stream_, err)) {
+                            free_host_kv_pool_.emplace_back(host_p, host_dev_p);
+                            return false;
+                        }
+                    }
+                }
                 if (!cuda_copy_d2h_async(host_p, kv_pages_[cold].dev_ptr, KV::kPageBytes, stream_, err) ||
                     !cuda_stream_sync(stream_, err)) {
                     free_host_kv_pool_.emplace_back(host_p, host_dev_p);
@@ -524,18 +570,26 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
                 }
                 uint8_t* reused_vram = kv_pages_[cold].dev_ptr;
                 const uint32_t reused_slab = kv_pages_[cold].vram_slab;
-                kv_pages_[cold] = KvPageMeta{false, 0u, host_p, host_dev_p};
+                kv_pages_[cold] = KvPageMeta{false, 0u, host_p, host_dev_p, idx_vp};
                 h_kv_page_ptrs_[cold] = host_dev_p;
-                kv_pages_[p] = KvPageMeta{true, reused_slab, nullptr, reused_vram};
+                h_idx_page_ptrs_[cold] = idx_vp;
+                kv_pages_[p] = KvPageMeta{true, reused_slab, nullptr, reused_vram, nullptr};
                 h_kv_page_ptrs_[p] = reused_vram;
+                h_idx_page_ptrs_[p] = nullptr;
             } else {
-                kv_pages_[p] = KvPageMeta{false, 0u, host_p, host_dev_p};
+                uint8_t* idx_vp = alloc_vram_idx_page();
+                kv_pages_[p] = KvPageMeta{false, 0u, host_p, host_dev_p, idx_vp};
                 h_kv_page_ptrs_[p] = host_dev_p;
+                h_idx_page_ptrs_[p] = idx_vp;
             }
         }
         ++allocated_kv_pages_;
     }
 
+    if (!cuda_copy_h2d_async(d_idx_page_ptrs_, h_idx_page_ptrs_,
+                             static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err)) {
+        return false;
+    }
     return cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
                                static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err);
 }
@@ -550,58 +604,137 @@ bool Qwen4Engine::release_kv_pages(std::string& err) {
         }
         kv_pages_[i] = KvPageMeta{};
         h_kv_page_ptrs_[i] = nullptr;
+        h_idx_page_ptrs_[i] = nullptr;
     }
+    free_idx_vram_pool_.clear();
     allocated_kv_pages_ = 0;
     vram_kv_pages_ = 0;
     active_expert_slots_ = w_->expert_cache_slots;
+    device_expert_map_dirty_ = true;
     heap_rebuild();
     return true;
 }
 
-namespace {
-inline uint32_t hash_ngram4_key(int32_t a, int32_t b, int32_t c, int32_t d, uint32_t mask) {
-    uint64_t h = static_cast<uint32_t>(a);
-    h = (h * 0x9E3779B97F4A7C15ull) ^ static_cast<uint32_t>(b);
-    h = (h * 0xBF58476D1CE4E5B9ull) ^ static_cast<uint32_t>(c);
-    h = (h * 0x94D049BB133111EBull) ^ static_cast<uint32_t>(d);
-    h ^= h >> 30;
-    return static_cast<uint32_t>(h) & mask;
+int32_t Qwen4Engine::sam_find_edge(int32_t state, int32_t tok) const {
+    const auto& st = sam_nodes_[static_cast<size_t>(state)];
+    if (st.k0 == tok) return st.v0;
+    if (st.k1 == tok) return st.v1;
+    if (st.overflow >= 0) {
+        for (const auto& kv : sam_overflow_[static_cast<size_t>(st.overflow)]) {
+            if (kv.first == tok) return kv.second;
+        }
+    }
+    return -1;
 }
-inline uint32_t hash_ngram6_key(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e, int32_t f, uint32_t mask) {
-    uint64_t h = hash_ngram4_key(a, b, c, d, 0xFFFFFFFFu);
-    h = (h * 0x9E3779B97F4A7C15ull) ^ static_cast<uint32_t>(e);
-    h = (h * 0xBF58476D1CE4E5B9ull) ^ static_cast<uint32_t>(f);
-    h ^= h >> 30;
-    return static_cast<uint32_t>(h) & mask;
+
+void Qwen4Engine::sam_set_edge(int32_t state, int32_t tok, int32_t dst) {
+    auto& st = sam_nodes_[static_cast<size_t>(state)];
+    if (st.k0 == tok || st.k0 < 0) {
+        st.k0 = tok;
+        st.v0 = dst;
+        return;
+    }
+    if (st.k1 == tok || st.k1 < 0) {
+        st.k1 = tok;
+        st.v1 = dst;
+        return;
+    }
+    if (st.overflow < 0) {
+        st.overflow = static_cast<int32_t>(sam_overflow_.size());
+        sam_overflow_.emplace_back();
+    }
+    auto& ov = sam_overflow_[static_cast<size_t>(st.overflow)];
+    for (auto& kv : ov) {
+        if (kv.first == tok) {
+            kv.second = dst;
+            return;
+        }
+    }
+    ov.emplace_back(tok, dst);
 }
-}  // namespace
+
+void Qwen4Engine::sam_extend(int32_t tok, int32_t pos) {
+    const int32_t cur = static_cast<int32_t>(sam_nodes_.size());
+    sam_nodes_.emplace_back();
+    sam_nodes_[static_cast<size_t>(cur)].len = sam_nodes_[static_cast<size_t>(sam_last_)].len + 1;
+    sam_nodes_[static_cast<size_t>(cur)].last_pos = pos;
+
+    int32_t p = sam_last_;
+    while (p >= 0 && sam_find_edge(p, tok) < 0) {
+        sam_set_edge(p, tok, cur);
+        p = sam_nodes_[static_cast<size_t>(p)].link;
+    }
+    if (p < 0) {
+        sam_nodes_[static_cast<size_t>(cur)].link = 0;
+    } else {
+        const int32_t q = sam_find_edge(p, tok);
+        if (sam_nodes_[static_cast<size_t>(p)].len + 1 == sam_nodes_[static_cast<size_t>(q)].len) {
+            sam_nodes_[static_cast<size_t>(cur)].link = q;
+        } else {
+            const int32_t clone = static_cast<int32_t>(sam_nodes_.size());
+            SamState cl = sam_nodes_[static_cast<size_t>(q)];
+            cl.len = sam_nodes_[static_cast<size_t>(p)].len + 1;
+            if (cl.overflow >= 0) {
+                const int32_t new_ov = static_cast<int32_t>(sam_overflow_.size());
+                sam_overflow_.push_back(sam_overflow_[static_cast<size_t>(cl.overflow)]);
+                cl.overflow = new_ov;
+            }
+            sam_nodes_.push_back(cl);
+            while (p >= 0 && sam_find_edge(p, tok) == q) {
+                sam_set_edge(p, tok, clone);
+                p = sam_nodes_[static_cast<size_t>(p)].link;
+            }
+            sam_nodes_[static_cast<size_t>(q)].link = clone;
+            sam_nodes_[static_cast<size_t>(cur)].link = clone;
+        }
+    }
+    // Propagate most-recent occurrence `pos` up the top 16 suffix links (O(1) bounded) so recency stays fresh!
+    int32_t up = sam_nodes_[static_cast<size_t>(cur)].link;
+    for (int hop = 0; hop < 16 && up > 0; ++hop) {
+        auto& ust = sam_nodes_[static_cast<size_t>(up)];
+        if (ust.last_pos == pos) break;
+        ust.last_pos = pos;
+        up = ust.link;
+    }
+    sam_last_ = cur;
+}
+
+bool Qwen4Engine::sam_query_longest_suffix(int32_t anchor_tok, int32_t& out_match_pos, uint32_t& out_match_len) const {
+    out_match_pos = -1;
+    out_match_len = 0u;
+    if (sam_nodes_.size() <= 1u) return false;
+    int32_t q = sam_last_;
+    while (q >= 0) {
+        const int32_t nxt = sam_find_edge(q, anchor_tok);
+        if (nxt >= 0) {
+            const auto& ns = sam_nodes_[static_cast<size_t>(nxt)];
+            out_match_pos = ns.last_pos;
+            out_match_len = static_cast<uint32_t>(sam_nodes_[static_cast<size_t>(q)].len + 1);
+            return (out_match_pos >= 0 && out_match_len > 0u);
+        }
+        q = sam_nodes_[static_cast<size_t>(q)].link;
+    }
+    return false;
+}
 
 void Qwen4Engine::ngram_clear() {
-    std::fill(ngram6_pos_.begin(), ngram6_pos_.end(), -1);
-    std::fill(ngram4_pos_.begin(), ngram4_pos_.end(), -1);
+    sam_nodes_.clear();
+    sam_overflow_.clear();
+    sam_nodes_.emplace_back();  // root state 0: link=-1, len=0
+    sam_last_ = 0;
 }
 
 void Qwen4Engine::ngram_index_range(size_t begin_idx, size_t end_idx) {
-    if (ngram6_pos_.empty()) return;
-    constexpr uint32_t kMask = kNgramHashSize - 1u;
+    if (sam_nodes_.empty()) ngram_clear();
     const size_t n = std::min(end_idx, history_tokens_.size());
     for (size_t i = begin_idx; i < n; ++i) {
-        if (i >= 3u) {
-            const uint32_t h4 = hash_ngram4_key(history_tokens_[i - 3u], history_tokens_[i - 2u],
-                                                history_tokens_[i - 1u], history_tokens_[i], kMask);
-            ngram4_pos_[h4] = static_cast<int32_t>(i);
-        }
-        if (i >= 5u) {
-            const uint32_t h6 = hash_ngram6_key(history_tokens_[i - 5u], history_tokens_[i - 4u],
-                                                history_tokens_[i - 3u], history_tokens_[i - 2u],
-                                                history_tokens_[i - 1u], history_tokens_[i], kMask);
-            ngram6_pos_[h6] = static_cast<int32_t>(i);
-        }
+        sam_extend(history_tokens_[i], static_cast<int32_t>(i));
     }
 }
 
 void Qwen4Engine::ngram_rebuild() {
     ngram_clear();
+    sam_nodes_.reserve(history_tokens_.size() * 2u + 16u);
     ngram_index_range(0u, history_tokens_.size());
 }
 
@@ -757,6 +890,14 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
                 return false;
         } else if (kv_pages_[p].host_ptr) {
             std::memcpy(kv_pages_[p].host_ptr, cp.kv_page_data[p].data(), KV::kPageBytes);
+            if (kv_pages_[p].idx_vram_ptr != nullptr) {
+                for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
+                    const uint8_t* src_idx = cp.kv_page_data[p].data() +
+                                             static_cast<size_t>(ql) * KV::kLayerStride + KV::kIdxPoolOff;
+                    uint8_t* dst_idx = kv_pages_[p].idx_vram_ptr + static_cast<size_t>(ql) * KV::kIdxLayerStride;
+                    if (!cuda_copy_h2d_async(dst_idx, src_idx, KV::kIdxLayerStride, stream_, err)) return false;
+                }
+            }
         }
     }
     return cuda_stream_sync(stream_, err);
@@ -1732,7 +1873,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     static const bool force_midround = (std::getenv("EXTENSA_MIDROUND_PROMO") != nullptr &&
                                         std::atoi(std::getenv("EXTENSA_MIDROUND_PROMO")) != 0);
     const bool use_device_plan = (!disable_dev_plan && !force_midround && verify_mode && !all_vram &&
-                                  batch <= 8u && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
+                                  batch <= kMaxVerifyWindow && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
                                   free_slot_cursor_ >= n_slots && !device_expert_map_dirty_);
 
     // 2. Batched Shared Expert (overlaps with router D2H & CPU classification!)
@@ -2181,19 +2322,6 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
         return true;
     };
-    auto bf16_proj = [&](const uint16_t* m, const float* x, float* y, uint32_t rows, uint32_t cols) -> bool {
-        if (batch <= 8u) {
-            return ops::gemv_bf16_batch(m, x, y, batch, rows, cols, stream_, err);
-        }
-        for (uint32_t off = 0u; off < batch; off += 8u) {
-            const uint32_t b = std::min<uint32_t>(8u, batch - off);
-            if (!ops::gemv_bf16_batch(m, x + static_cast<size_t>(off) * cols,
-                                      y + static_cast<size_t>(off) * rows, b, rows, cols, stream_, err)) {
-                return false;
-            }
-        }
-        return true;
-    };
 
     // 1. Compute all PLE row IDs & gather embeddings into persistent pinned host buffers
     std::vector<uint64_t> ple_rows(batch * S::kPleNumHeads);
@@ -2292,14 +2420,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 : d_b_tmp8192_;
             if (!q6_proj(lw.gdn_qkv, d_b_mixed_, gdn_conv_in)) return false;
             if (!q6_proj(lw.gdn_z, d_b_mixed_, d_b_tmp4096_)) return false;
-            if (batch <= 8u) {
-                if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b, d_b_mixed_, d_b_small_a_, d_b_small_b_,
-                                               batch, S::kGdnValHeads, S::kHiddenSize, stream_, err)) {
+            for (uint32_t off = 0u; off < batch; off += 8u) {
+                const uint32_t b = std::min<uint32_t>(8u, batch - off);
+                if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b,
+                                               d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                               d_b_small_a_ + static_cast<size_t>(off) * S::kGdnValHeads,
+                                               d_b_small_b_ + static_cast<size_t>(off) * S::kGdnValHeads,
+                                               b, S::kGdnValHeads, S::kHiddenSize, stream_, err)) {
                     return false;
                 }
-            } else {
-                if (!bf16_proj(lw.gdn_in_a, d_b_mixed_, d_b_small_a_, S::kGdnValHeads, S::kHiddenSize)) return false;
-                if (!bf16_proj(lw.gdn_in_b, d_b_mixed_, d_b_small_b_, S::kGdnValHeads, S::kHiddenSize)) return false;
             }
 
             // Stage 4 R4: Immutable GDN conv history during verify_mode (pre-conv QKV saved in d_verify_gdn_conv_in_,
@@ -2370,16 +2499,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
             const int32_t budget = static_cast<int32_t>(w_->config.indexer_budget);
             if (base_pos + static_cast<int32_t>(batch) <= budget) {
-                // Fast batched causal GQA across all `batch` tokens (Stage 3B: Split-KV=2 via free d_b_xn_!).
+                // Fast batched causal GQA across all `batch` tokens (Stage 3B: Split-KV=2 via free d_b_xn_ for B<=8!).
                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
                                                              d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                              S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
-                                                             d_b_xn_)) {
+                                                             (batch <= 8u) ? d_b_xn_ : nullptr)) {
                     return false;
                 }
             } else if (batch <= kMaxVerifyWindow) {
-                // Fast batched sparse QSA (> 2048 context): 2 launches instead of 4*batch launches!
+                // Fast batched sparse QSA (> 2048 context): 2 launches per 8 tokens (Stage 6A supports V up to 16!)
                 const uint32_t scores_stride = (static_cast<uint32_t>(base_pos) + batch) / S::kIdxCompressRatio + 16u;
                 if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                         d_idx_scores_, scores_stride, d_idx_cells_,
@@ -2393,7 +2522,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                              S::kQsaHeadDim, stream_, err,
                                                              d_idx_cells_, budget, kv,
-                                                             d_b_xn_)) {
+                                                             (batch <= 8u) ? d_b_xn_ : nullptr)) {
                     return false;
                 }
             } else {
@@ -2488,13 +2617,17 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         (void) greedy_verify;
         prof_start();
         if (!run_hyper_conn_read_batch(w_->final_hc_mixer, batch, /*has_inject=*/false, err, attn_xn_ready)) return false;
-        if (verify_argmax_out_dev != nullptr && batch <= 8u) {
-            if (!ops::gemv_q6_lmhead_argmax_batch(w_->lm_head, d_b_mixed_, batch, d_b_tmp8192_,
-                                                  verify_argmax_out_dev, stream_, err)) {
-                return false;
+        if (verify_argmax_out_dev != nullptr && batch <= kMaxVerifyWindow) {
+            for (uint32_t off = 0u; off < batch; off += 8u) {
+                const uint32_t b = std::min<uint32_t>(8u, batch - off);
+                if (!ops::gemv_q6_lmhead_argmax_batch(w_->lm_head,
+                                                      d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                      b, d_b_tmp8192_, verify_argmax_out_dev + off, stream_, err)) {
+                    return false;
+                }
             }
         } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
-                   verify_topk_k > 0u && verify_topk_k <= 64u && batch <= 8u) {
+                   verify_topk_k > 0u && verify_topk_k <= 64u && batch <= kMaxLogitsRows) {
             if (!ops::gemv_q6_lmhead_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k, d_b_tmp8192_,
                                                 verify_topk_ids_dev, verify_topk_vals_dev, stream_, err)) {
                 return false;
@@ -2575,60 +2708,45 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t rem_ctx = static_cast<uint32_t>(max_ctx_ - static_cast<uint32_t>(pos_));
     const uint32_t max_V = std::min<uint32_t>({B, max_new_tokens, rem_ctx});
 
-    // 1. O(1) Full-History 6-gram + 4-gram Suffix Hash Lookup across ALL committed context (up to 128K!):
-    //    Gives 0.00 ms drafts on verbatim code, RAG quotes, repeated spans, and long-context editing!
-    int32_t draft_ids[16]{};
-    float draft_probs[16]{};
+    // 1. Stage 6A: Zero-VRAM O(1) Online Suffix Automaton (SAM) lookup across ALL committed context (up to 256K)!
+    //    On greedy (T=0, !has_rep_pen), finds the EXACT longest repeated suffix of arbitrary length and verifies
+    //    up to V=16 tokens in ONE pass (0.00 ms draft!) for verbatim code, JSON, math, and RAG editing!
+    //    On T>0 or rep_penalty != 1.0, always delegates to lossless DFlash2 stochastic verification.
+    int32_t draft_ids[kMaxVerifyWindow]{};
+    float draft_probs[kMaxVerifyWindow]{};
     uint32_t V = max_V;
     bool ngram_hit = false;
-    if (max_V >= 4u && history_tokens_.size() >= 12u) {
+    const bool has_rep_pen = (params.repetition_penalty != 1.0f);
+    if (params.temperature <= 0.0f && !has_rep_pen && max_V >= 4u && history_tokens_.size() >= 12u) {
         const size_t n = history_tokens_.size();
-        constexpr uint32_t kMask = kNgramHashSize - 1u;
-        const int32_t t1 = history_tokens_[n - 1];
-        const int32_t t2 = history_tokens_[n - 2];
-        const int32_t t3 = history_tokens_[n - 3];
-        const int32_t t4 = history_tokens_[n - 4];
-        const int32_t t5 = history_tokens_[n - 5];
-
-        auto try_extract = [&](int32_t match_pos, uint32_t min_take) -> bool {
-            if (match_pos < 0) return false;
+        int32_t match_pos = -1;
+        uint32_t match_len = 0u;
+        if (sam_query_longest_suffix(anchor_tok, match_pos, match_len) && match_pos >= 0) {
             const size_t i = static_cast<size_t>(match_pos);
-            if (i + min_take >= n) return false;
-            const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(max_V - 1u, n - 1u - i));
-            if (avail < min_take) return false;
-            uint32_t take = 0;
-            for (uint32_t k = 0; k < avail; ++k) {
-                const int32_t cand = history_tokens_[i + 1u + k];
-                if (cand == S::kEosTokenId || cand == S::kEotTokenId) break;
-                draft_ids[take++] = cand;
+            uint32_t sam_cap = 0u;
+            uint32_t min_take = 0u;
+            if (match_len >= 8u) {
+                sam_cap = std::min<uint32_t>({kMaxVerifyWindow, max_new_tokens, rem_ctx});  // strong match -> up to V=16!
+                min_take = 3u;
+            } else if (match_len >= 6u) {
+                sam_cap = std::min<uint32_t>({max_V, max_new_tokens, rem_ctx});             // 6-7 gram -> V<=8 (0.00ms draft!)
+                min_take = 3u;
+            } else if (match_len >= 4u && n >= 256u) {
+                sam_cap = std::min<uint32_t>({max_V, max_new_tokens, rem_ctx});             // 4-5 gram on long ctx -> V<=8
+                min_take = 4u;
             }
-            if (take >= min_take) {
-                V = take + 1u;
-                return true;
-            }
-            return false;
-        };
-
-        // 1a. Exact 6-gram O(1) probe across full history
-        const int32_t p6 = ngram6_pos_[hash_ngram6_key(t5, t4, t3, t2, t1, anchor_tok, kMask)];
-        if (p6 >= 5 && static_cast<size_t>(p6) + 3u < n &&
-            history_tokens_[p6] == anchor_tok &&
-            history_tokens_[p6 - 1] == t1 &&
-            history_tokens_[p6 - 2] == t2 &&
-            history_tokens_[p6 - 3] == t3 &&
-            history_tokens_[p6 - 4] == t4 &&
-            history_tokens_[p6 - 5] == t5) {
-            ngram_hit = try_extract(p6, 3u);
-        }
-        // 1b. Exact 4-gram O(1) probe on long-context (>= 256 tok), requiring >= 4 continuation tokens
-        if (!ngram_hit && max_V >= 5u && n >= 256u) {
-            const int32_t p4 = ngram4_pos_[hash_ngram4_key(t3, t2, t1, anchor_tok, kMask)];
-            if (p4 >= 3 && static_cast<size_t>(p4) + 6u < n &&
-                history_tokens_[p4] == anchor_tok &&
-                history_tokens_[p4 - 1] == t1 &&
-                history_tokens_[p4 - 2] == t2 &&
-                history_tokens_[p4 - 3] == t3) {
-                ngram_hit = try_extract(p4, 4u);
+            if (sam_cap >= min_take + 1u && i + min_take < n) {
+                const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(sam_cap - 1u, n - 1u - i));
+                uint32_t take = 0u;
+                for (uint32_t k = 0u; k < avail; ++k) {
+                    const int32_t cand = history_tokens_[i + 1u + k];
+                    if (cand == S::kEosTokenId || cand == S::kEotTokenId) break;
+                    draft_ids[take++] = cand;
+                }
+                if (take >= min_take) {
+                    V = take + 1u;
+                    ngram_hit = true;
+                }
             }
         }
     }
@@ -2636,7 +2754,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     DraftPosDist draft_dists[kMaxDraftRows]{};
     bool has_stochastic_draft = false;
     bool gpu_stoch_used = false;
-    const bool has_rep_pen = (params.repetition_penalty != 1.0f);
 
     // Pre-prepare sorted unique recent-token penalty counts ONCE for both draft q alignment and target p!
     std::vector<int32_t> base_pen_ids;
@@ -2740,7 +2857,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // Stage 3C: Persistent 208-CTA 4-warp Split-K fused lm_head argmax eliminates 7.95 MB logits write+read on greedy!
     // (Fused top-K kept tested in gemv.cu; on T>0, gemv_q6_batch + topk_batch_f32 at 1.14 ms beats persistent top-K's 8KB smem!)
     const bool is_greedy = (params.temperature <= 0.0f && !has_rep_pen);
-    const bool use_fused_lmhead_argmax = is_greedy && (V <= 8u);
+    const bool use_fused_lmhead_argmax = is_greedy && (V <= kMaxVerifyWindow);
     const bool use_fused_lmhead_topk = false;
     const auto t_v0 = Clock::now();
     if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy,

@@ -2775,6 +2775,155 @@ void test_stage5_cpu_moe_and_device_plan() {
     }
 }
 
+void test_stage6_sam_v16_and_vram_idx_pool() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using KV = kernels::QsaKvView;
+    std::string err;
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+    std::mt19937 rng(6666u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    // 1. Stage 6A: V=16 immutable GDN conv & PLE commits across accepted in {1, 5, 9, 12, 16} (0.00e+00 bit-exact!)
+    {
+        constexpr uint32_t kLayers = 2u, kW = 16u, kC = 512u;
+        const uint64_t gdn_stride = kC * 3u;
+        std::vector<float> h_gh0(kLayers * gdn_stride), h_gin(kLayers * kW * kC), h_gw(kC * 4u);
+        std::vector<float> h_ph0(kC * 9u), h_pn(kW * kC), h_pw(kC * 4u), h_pg(kW * kC), h_pR(kW * kC);
+        for (float& v : h_gh0) v = nd(rng);
+        for (float& v : h_gin) v = nd(rng);
+        for (float& v : h_gw) v = nd(rng);
+        for (float& v : h_ph0) v = nd(rng);
+        for (float& v : h_pn) v = nd(rng);
+        for (float& v : h_pw) v = nd(rng);
+        for (float& v : h_pg) v = nd(rng);
+        for (float& v : h_pR) v = nd(rng);
+
+        auto* d_gh_ref = static_cast<float*>(arena.alloc(h_gh0.size() * 4ull, 256));
+        auto* d_gh_imm = static_cast<float*>(arena.alloc(h_gh0.size() * 4ull, 256));
+        auto* d_gin = static_cast<float*>(arena.alloc(h_gin.size() * 4ull, 256));
+        auto* d_gw = static_cast<float*>(arena.alloc(h_gw.size() * 4ull, 256));
+        auto* d_gout = static_cast<float*>(arena.alloc(kW * kC * 4ull, 256));
+        auto* d_ph_ref = static_cast<float*>(arena.alloc(h_ph0.size() * 4ull, 256));
+        auto* d_ph_imm = static_cast<float*>(arena.alloc(h_ph0.size() * 4ull, 256));
+        auto* d_pn = static_cast<float*>(arena.alloc(h_pn.size() * 4ull, 256));
+        auto* d_pw = static_cast<float*>(arena.alloc(h_pw.size() * 4ull, 256));
+        auto* d_pg = static_cast<float*>(arena.alloc(h_pg.size() * 4ull, 256));
+        auto* d_pR = static_cast<float*>(arena.alloc(h_pR.size() * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gin, h_gin.data(), h_gin.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gw, h_gw.data(), h_gw.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pn, h_pn.data(), h_pn.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw, h_pw.data(), h_pw.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pg, h_pg.data(), h_pg.size() * 4ull, err), err.c_str());
+
+        for (uint32_t acc : {1u, 5u, 9u, 12u, 16u}) {
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gh_ref, h_gh0.data(), h_gh0.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gh_imm, h_gh0.data(), h_gh0.size() * 4ull, err), err.c_str());
+            for (uint32_t l = 0; l < kLayers; ++l) {
+                const float* in_l = d_gin + static_cast<size_t>(l) * kW * kC;
+                EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_window(d_gh_ref + l * gdn_stride, in_l, d_gw, d_gout,
+                                                                 acc, kC, nullptr, 0, 0, nullptr, err, true),
+                                   err.c_str());
+                EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_window(d_gh_imm + l * gdn_stride, in_l, d_gw, d_gout,
+                                                                 kW, kC, nullptr, 0, 0, nullptr, err, false),
+                                   err.c_str());
+            }
+            EXTENSA_ASSERT_MSG(kernels::gdn_commit_conv_hist_all_layers(
+                                   d_gh_imm, gdn_stride, d_gin, kLayers, kW, acc, kC, nullptr, err),
+                               err.c_str());
+            std::vector<float> gr(h_gh0.size()), gi(h_gh0.size());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(gr.data(), d_gh_ref, gr.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(gi.data(), d_gh_imm, gi.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT(gr == gi);
+
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ph_ref, h_ph0.data(), h_ph0.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ph_imm, h_ph0.data(), h_ph0.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pR, h_pR.data(), h_pR.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::ple_dilated_conv_residual_window(
+                                   d_ph_ref, d_pn, d_pw, d_pg, d_pR, kC, acc, nullptr, err, nullptr, 0, 0, true),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::ple_dilated_conv_residual_window(
+                                   d_ph_imm, d_pn, d_pw, d_pg, d_pR, kC, kW, nullptr, err, nullptr, 0, 0, false),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::ple_commit_hist_window(d_ph_imm, d_pn, acc, kC, nullptr, err), err.c_str());
+            std::vector<float> pr(h_ph0.size()), pi(h_ph0.size());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(pr.data(), d_ph_ref, pr.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(pi.data(), d_ph_imm, pi.size() * 4ull, err), err.c_str());
+            EXTENSA_ASSERT(pr == pi);
+        }
+        std::printf("[PASS] stage6a_v16_immutable_conv_ple_commit (V=16, acc in {1,5,9,12,16}, 0.00e+00)\n");
+    }
+
+    // 2. Stage 6B (SPEC-16 12A): Compact VRAM idx_pages parity for BOTH B=16 window and B=1 single-token select!
+    {
+        constexpr uint32_t kPages = 4u, kLayer = 3u, kIdxH = 4u, kIdxD = 128u, kRot = 64u;
+        constexpr uint32_t kBlocks = kPages * 256u;  // 1024 blocks = 4096 tokens > budget=2048
+        constexpr int32_t kBasePos = 4080;
+        constexpr uint32_t kBatch = 16u;
+        constexpr int32_t kBudget = 2048;
+
+        std::vector<float> h_flat_pk(kBlocks * kIdxD);
+        for (float& v : h_flat_pk) v = nd(rng);
+        std::vector<float> h_qk(kBatch * 640u), h_qln(kIdxD);
+        for (float& v : h_qk) v = nd(rng);
+        for (float& v : h_qln) v = 1.0f + 0.1f * nd(rng);
+
+        auto* d_flat_pk = static_cast<float*>(arena.alloc(h_flat_pk.size() * 4ull, 256));
+        auto* d_qk = static_cast<float*>(arena.alloc(h_qk.size() * 4ull, 256));
+        auto* d_qln = static_cast<float*>(arena.alloc(h_qln.size() * 4ull, 256));
+        auto* d_scores = static_cast<float*>(arena.alloc(8ull * (kBlocks + 64u) * 4ull, 256));
+        auto* d_cells_ref = static_cast<int32_t*>(arena.alloc(kBatch * kBudget * 4ull, 256));
+        auto* d_cells_vram = static_cast<int32_t*>(arena.alloc(kBatch * kBudget * 4ull, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_flat_pk, h_flat_pk.data(), h_flat_pk.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qk, h_qk.data(), h_qk.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qln, h_qln.data(), h_qln.size() * 4ull, err), err.c_str());
+
+        // Allocate 4 compact VRAM idx_pages (simulating spilled cold KV pages!)
+        uint8_t* h_dummy_kv[kPages]{};
+        uint8_t* h_idx_p[kPages]{};
+        for (uint32_t p = 0; p < kPages; ++p) {
+            h_dummy_kv[p] = reinterpret_cast<uint8_t*>(0x1000);  // never dereferenced when idx_pages[p] != nullptr!
+            h_idx_p[p] = static_cast<uint8_t*>(arena.alloc(KV::kIdxPageBytes, 256));
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(h_idx_p[p] + kLayer * KV::kIdxLayerStride,
+                                             h_flat_pk.data() + p * 256u * kIdxD,
+                                             KV::kIdxLayerStride, err),
+                               err.c_str());
+        }
+        auto* d_kv_ptrs = static_cast<uint8_t**>(arena.alloc(kPages * sizeof(uint8_t*), 256));
+        auto* d_idx_ptrs = static_cast<uint8_t**>(arena.alloc(kPages * sizeof(uint8_t*), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_kv_ptrs, h_dummy_kv, sizeof(h_dummy_kv), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_idx_ptrs, h_idx_p, sizeof(h_idx_p), err), err.c_str());
+        KV kv_vram_idx{d_kv_ptrs, kLayer, d_idx_ptrs};
+
+        const uint32_t s_stride = kBlocks + 16u;
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
+                               d_qk, 640u, d_qln, d_flat_pk, d_scores, s_stride, d_cells_ref,
+                               kBasePos, kBatch, kBudget, kIdxH, kIdxD, kRot, 1e-6f, 1e6, nullptr, err, {}),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
+                               d_qk, 640u, d_qln, nullptr, d_scores, s_stride, d_cells_vram,
+                               kBasePos, kBatch, kBudget, kIdxH, kIdxD, kRot, 1e-6f, 1e6, nullptr, err, kv_vram_idx),
+                           err.c_str());
+        std::vector<int32_t> cref(kBatch * kBudget), cvram(kBatch * kBudget);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(cref.data(), d_cells_ref, cref.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(cvram.data(), d_cells_vram, cvram.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT(cref == cvram);
+
+        // Also test single-token qsa_indexer_select routed through tiled+radix with kv_vram_idx!
+        EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select(
+                               d_qk, d_qln, nullptr, d_scores, d_cells_vram,
+                               kBasePos, kBudget, kIdxH, kIdxD, kRot, 1e-6f, 1e6, nullptr, err, kv_vram_idx),
+                           err.c_str());
+        std::vector<int32_t> c1(kBudget);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(c1.data(), d_cells_vram, c1.size() * 4ull, err), err.c_str());
+        for (int32_t i = 0; i < kBudget; ++i) EXTENSA_ASSERT(c1[i] == cref[i]);
+
+        std::printf("[PASS] stage6b_vram_idx_pool_and_b16_select (B=16 & B=1, 100%% exact cell IDs)\n");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2786,6 +2935,7 @@ int main() {
     test_stage3_serial_gpu_kernels();
     test_stage4_r4_immutable_conv_ple_and_blas_ws();
     test_stage5_cpu_moe_and_device_plan();
+    test_stage6_sam_v16_and_vram_idx_pool();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
     test_phase6_kernels();

@@ -201,19 +201,32 @@ private:
     int32_t prev_tok2_{-1};
     std::vector<int32_t> history_tokens_;
 
-    // Phase 9B O(1) full-history 6-gram + 4-gram suffix lookup tables (512 KB total, covers full 128K context!)
-    static constexpr uint32_t kNgramHashSize = 65536;
-    std::vector<int32_t> ngram6_pos_;
-    std::vector<int32_t> ngram4_pos_;
+    // Stage 6A: Zero-VRAM O(1) Online Suffix Automaton (SAM) over full committed history (up to 256K tokens!)
+    // Finds the EXACT longest repeated suffix of arbitrary length (not just 4/6-gram!) in O(1) amortized time!
+    struct SamState {
+        int32_t link{-1};
+        int32_t len{0};
+        int32_t last_pos{-1};
+        int32_t k0{-1}, v0{-1};
+        int32_t k1{-1}, v1{-1};
+        int32_t overflow{-1};
+    };
+    std::vector<SamState> sam_nodes_;
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> sam_overflow_;
+    int32_t sam_last_{0};
+    int32_t sam_find_edge(int32_t state, int32_t tok) const;
+    void sam_set_edge(int32_t state, int32_t tok, int32_t dst);
+    void sam_extend(int32_t tok, int32_t pos);
+    bool sam_query_longest_suffix(int32_t anchor_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
     void ngram_clear();
     void ngram_index_range(size_t begin_idx, size_t end_idx);
     void ngram_rebuild();
 
-    // Phase 8 Elastic Demand-Paged KV + Host-Paged Cold KV helpers
+    // Phase 8 Elastic Demand-Paged KV + Stage 6B (SPEC-16 12A) VRAM-Resident Pooled QSA Indexer
     bool ensure_kv_pages(uint32_t needed_tokens, std::string& err);
     bool release_kv_pages(std::string& err);
     kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
-        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer};
+        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_};
     }
 
     // Multi-chat LRU host RAM recurrent + KV + indexer + DFlash2 prefix checkpoints (~15-25 ms restore!)
@@ -281,12 +294,13 @@ private:
     float* d_ple_hist_{nullptr};
     std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail_{};
     std::array<uint64_t, Qwen4A3BShape::kNumQsaLayers> idx_tail_off_{};
-    // Phase 8 Elastic Demand-Paged INT8 KV + FP32 MQA Indexer (1,024 tokens/page = 7 tail expert slots or mapped host RAM)
+    // Phase 8 Elastic Demand-Paged INT8 KV + Stage 6B VRAM-Resident Pooled QSA Indexer
     struct KvPageMeta {
         bool in_vram{false};
         uint32_t vram_slab{0};    // 0-based slab index from top of expert_cache_vram
         void* host_ptr{nullptr};  // non-null when backed by GPU-mapped pinned host RAM
         uint8_t* dev_ptr{nullptr};
+        uint8_t* idx_vram_ptr{nullptr};  // non-null compact 1.25 MiB VRAM pooled-k page when KV page spilled!
     };
     uint32_t max_kv_pages_{0};
     uint32_t allocated_kv_pages_{0};
@@ -295,8 +309,11 @@ private:
     uint32_t active_expert_slots_{0};
     uint8_t** d_kv_page_ptrs_{nullptr};
     uint8_t** h_kv_page_ptrs_{nullptr};
+    uint8_t** d_idx_page_ptrs_{nullptr};
+    uint8_t** h_idx_page_ptrs_{nullptr};
     std::vector<KvPageMeta> kv_pages_;
     std::vector<std::pair<void*, uint8_t*>> free_host_kv_pool_;
+    std::vector<uint8_t*> free_idx_vram_pool_;
 
     // Scratch activation buffers
     uint16_t* d_emb_bf16_{nullptr};
@@ -353,8 +370,9 @@ private:
     float* d_logits_{nullptr};
     int32_t* d_argmax_id_{nullptr};
 
-    // DFlash2 verify rollback buffers (Stage 4 R4: immutable GDN state + immutable GDN conv + immutable PLE hist!)
-    static constexpr uint32_t kMaxVerifyWindow = 8;
+    // DFlash2 + Stage 6A SAM verify rollback buffers (Stage 4 R4 immutable GDN state/conv/PLE -> V=16 fits cleanly!)
+    static constexpr uint32_t kMaxVerifyWindow = 16;
+    static constexpr uint32_t kMaxLogitsRows = 8;  // SAM V=9..16 uses fused argmax (never touches d_logits_!)
     static constexpr uint32_t kMaxDraftRows = 16;  // >= DFlash2 block_size-1 upper bound (dflash2.cpp:69)
     uint64_t gdn_state_layer_stride_floats_{0};
     std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_idx_tail_snaps_{};

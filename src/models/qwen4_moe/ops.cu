@@ -870,6 +870,24 @@ __device__ __forceinline__ const uint8_t* kv_layer_page_ro(QsaKvView kv, uint32_
 __device__ __forceinline__ uint8_t* kv_layer_page_rw(QsaKvView kv, uint32_t page_id) {
     return kv.pages[page_id] + static_cast<size_t>(kv.layer_idx) * QsaKvView::kLayerStride;
 }
+__device__ __forceinline__ const float* kv_layer_idx_pool_ro(QsaKvView kv, uint32_t page_id) {
+    if (kv.idx_pages != nullptr) {
+        const uint8_t* ip = kv.idx_pages[page_id];
+        if (ip != nullptr) {
+            return reinterpret_cast<const float*>(ip + static_cast<size_t>(kv.layer_idx) * QsaKvView::kIdxLayerStride);
+        }
+    }
+    return reinterpret_cast<const float*>(kv_layer_page_ro(kv, page_id) + QsaKvView::kIdxPoolOff);
+}
+__device__ __forceinline__ float* kv_layer_idx_pool_rw(QsaKvView kv, uint32_t page_id) {
+    if (kv.idx_pages != nullptr) {
+        uint8_t* ip = kv.idx_pages[page_id];
+        if (ip != nullptr) {
+            return reinterpret_cast<float*>(ip + static_cast<size_t>(kv.layer_idx) * QsaKvView::kIdxLayerStride);
+        }
+    }
+    return reinterpret_cast<float*>(kv_layer_page_rw(kv, page_id) + QsaKvView::kIdxPoolOff);
+}
 
 // Grid: (h_q + h_kv + h_kv), Block: 256.
 // Blocks 0..h_q-1: Q extract + RMSNorm + partial RoPE -> q_out[h, d].
@@ -1106,8 +1124,7 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                 y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
             }
             if (kv.pages != nullptr) {
-                uint8_t* pg = kv_layer_page_rw(kv, b >> QsaKvView::kPageIdxShift);
-                float* pk = reinterpret_cast<float*>(pg + QsaKvView::kIdxPoolOff);
+                float* pk = kv_layer_idx_pool_rw(kv, b >> QsaKvView::kPageIdxShift);
                 pk[static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim + d] = y;
             } else {
                 pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
@@ -1175,8 +1192,7 @@ __global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
         y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
     }
     if (kv.pages != nullptr) {
-        uint8_t* pg = kv_layer_page_rw(kv, b >> QsaKvView::kPageIdxShift);
-        float* pk = reinterpret_cast<float*>(pg + QsaKvView::kIdxPoolOff);
+        float* pk = kv_layer_idx_pool_rw(kv, b >> QsaKvView::kPageIdxShift);
         pk[static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim + d] = y;
     } else {
         pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
@@ -1201,7 +1217,7 @@ __global__ void qsa_indexer_score_kernel(const float* __restrict__ q_raw,
     const uint32_t wid = threadIdx.x >> 5;  // 0..3 = indexer query head
     const uint32_t lane = threadIdx.x & 31u;
     const float* pk = (kv.pages != nullptr)
-        ? (reinterpret_cast<const float*>(kv_layer_page_ro(kv, b >> QsaKvView::kPageIdxShift) + QsaKvView::kIdxPoolOff) +
+        ? (kv_layer_idx_pool_ro(kv, b >> QsaKvView::kPageIdxShift) +
            static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim)
         : (pooled_k + static_cast<size_t>(b) * idx_dim);
     const float* qh = q_raw + static_cast<size_t>(wid) * idx_dim;  // already normed+rotated!
@@ -1519,7 +1535,7 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
     const uint32_t stride_b = gridDim.x * 8u;
     for (uint32_t b = blockIdx.x * 8u + wid; b < max_blocks; b += stride_b) {
         const float* pk = (kv.pages != nullptr)
-            ? (reinterpret_cast<const float*>(kv_layer_page_ro(kv, b >> QsaKvView::kPageIdxShift) + QsaKvView::kIdxPoolOff) +
+            ? (kv_layer_idx_pool_ro(kv, b >> QsaKvView::kPageIdxShift) +
                static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim)
             : (pooled_k + static_cast<size_t>(b) * idx_dim);
         const float kv0 = pk[lane];
@@ -1663,7 +1679,7 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
     // 2. Score all `n_blocks` pooled keys across 8 warps (reads pooled_k ONCE per block for all 4 Q heads!)
     for (uint32_t b = wid; b < n_blocks; b += 8u) {
         const float* pk = (kv.pages != nullptr)
-            ? (reinterpret_cast<const float*>(kv_layer_page_ro(kv, b >> QsaKvView::kPageIdxShift) + QsaKvView::kIdxPoolOff) +
+            ? (kv_layer_idx_pool_ro(kv, b >> QsaKvView::kPageIdxShift) +
                static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim)
             : (pooled_k + static_cast<size_t>(b) * idx_dim);
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -3267,6 +3283,13 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
                         int32_t* out_cells_dev, int32_t pos, int32_t budget,
                         uint32_t idx_heads, uint32_t idx_dim, uint32_t n_rot,
                         float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv) {
+    // Stage 6B: Route single-token sparse decode through the fast tiled + radix-compact path!
+    if (idx_heads <= 4u && idx_dim == 128u && pos + 1 > budget) {
+        const uint32_t n_blocks = static_cast<uint32_t>(pos + 1) >> 2;
+        return qsa_indexer_select_window(idx_q_raw_dev, idx_heads * idx_dim, idx_q_ln_dev, idx_pooled_k_dev,
+                                         block_scores_dev, n_blocks + 16u, out_cells_dev, pos, 1u, budget,
+                                         idx_heads, idx_dim, n_rot, eps, rope_theta, stream, err, kv);
+    }
     const uint32_t seq_len = static_cast<uint32_t>(pos + 1);
     const uint32_t n_blocks = seq_len >> 2;
     const uint32_t tail_len = seq_len & 3u;
@@ -3353,17 +3376,23 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
-    if (batch <= 8u && idx_heads <= 4u && idx_dim == 128u) {
-        const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch)) >> 2;
-        const uint32_t n_tiles = std::max<uint32_t>(1u, std::min<uint32_t>(128u, (max_blocks + 7u) >> 3));
-        qsa_indexer_score_tiled_window_kernel<<<n_tiles, 256u, 0, cs>>>(
-            idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
-            block_scores_batch_dev, scores_stride, base_pos, batch, budget,
-            idx_heads, idx_dim, n_rot, eps, theta_scale, kv);
-        if (!check_launch("qsa_indexer_score_tiled_window", err)) return false;
-        qsa_indexer_radix_compact_window_kernel<<<batch, 256u, 0, cs>>>(
-            block_scores_batch_dev, scores_stride, out_cells_batch_dev, base_pos, budget);
-        return check_launch("qsa_indexer_radix_compact_window", err);
+    if (batch <= 16u && idx_heads <= 4u && idx_dim == 128u) {
+        for (uint32_t off = 0u; off < batch; off += 8u) {
+            const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+            const int32_t cur_base = base_pos + static_cast<int32_t>(off);
+            const uint32_t max_blocks = static_cast<uint32_t>(cur_base + static_cast<int32_t>(b)) >> 2;
+            const uint32_t n_tiles = std::max<uint32_t>(1u, std::min<uint32_t>(128u, (max_blocks + 7u) >> 3));
+            qsa_indexer_score_tiled_window_kernel<<<n_tiles, 256u, 0, cs>>>(
+                idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
+                block_scores_batch_dev, scores_stride, cur_base, b, budget,
+                idx_heads, idx_dim, n_rot, eps, theta_scale, kv);
+            if (!check_launch("qsa_indexer_score_tiled_window", err)) return false;
+            qsa_indexer_radix_compact_window_kernel<<<b, 256u, 0, cs>>>(
+                block_scores_batch_dev, scores_stride,
+                out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget), cur_base, budget);
+            if (!check_launch("qsa_indexer_radix_compact_window", err)) return false;
+        }
+        return true;
     }
     qsa_indexer_select_window_kernel<<<batch, 256u, 0, cs>>>(
         idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
