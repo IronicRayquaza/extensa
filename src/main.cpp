@@ -1,3 +1,4 @@
+#include "extensa/core/json.hpp"
 #include "extensa/core/memory.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
@@ -5,6 +6,7 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <chrono>
@@ -28,6 +30,7 @@ void print_usage() {
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--dflash <dflash_dir>]\n"
         "                      [--spec-window N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N]\n"
         "                      [--effort xhigh|high|low|off] [--ctx N] [--vram-headroom MiB] [--buffered-ple] [--raw] [--profile]\n"
+        "                      [--json-object | --json-schema PATH]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32 [--ctx N]\n"
         "  extensa serve     <model_dir> [--dflash <dflash_dir>] [--spec-window N] [--host 127.0.0.1] [--port 8087]\n"
         "                    [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
@@ -194,7 +197,9 @@ int cmd_generate(const std::string& model_dir,
                  bool direct_ple,
                  bool raw_prompt,
                  bool profile,
-                 uint64_t vram_headroom_mib) {
+                 uint64_t vram_headroom_mib,
+                 bool json_object_mode,
+                 const std::string& json_schema_file) {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
 
@@ -291,8 +296,42 @@ int cmd_generate(const std::string& model_dir,
     std::vector<int32_t> generated;
     generated.reserve(max_tokens);
 
+    std::unique_ptr<server::JsonGrammarRunner> grammar_runner;
+    if (json_object_mode || !json_schema_file.empty()) {
+        if (!json_schema_file.empty()) {
+            std::ifstream ifs(json_schema_file, std::ios::binary);
+            if (!ifs) {
+                std::fprintf(stderr, "cannot open --json-schema: %s\n", json_schema_file.c_str());
+                return 1;
+            }
+            const std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            const auto parsed = json::parse(txt);
+            if (!parsed.ok || !parsed.value.is_object()) {
+                std::fprintf(stderr, "invalid JSON in --json-schema: %s\n", json_schema_file.c_str());
+                return 1;
+            }
+            server::JsonSchemaGrammar gram;
+            if (!server::JsonSchemaGrammar::from_json_schema(parsed.value, gram, err)) {
+                std::fprintf(stderr, "invalid JSON schema: %s\n", err.c_str());
+                return 1;
+            }
+            grammar_runner = std::make_unique<server::JsonGrammarRunner>(
+                std::move(gram), &tok, Qwen4A3BShape::kEosTokenId, Qwen4A3BShape::kEotTokenId);
+        } else {
+            grammar_runner = std::make_unique<server::JsonGrammarRunner>(
+                server::JsonSchemaGrammar::make_json_object(), &tok,
+                Qwen4A3BShape::kEosTokenId, Qwen4A3BShape::kEotTokenId);
+        }
+        const int32_t think_start_id = tok.special_id("<think>");
+        const int32_t think_end_id = tok.special_id("</think>");
+        if (!raw_prompt && effort != "off" && think_start_id >= 0 && think_end_id >= 0) {
+            grammar_runner->set_activate_after(think_end_id);
+        }
+    }
+
     auto emit_tok = [&](int32_t tid) {
         generated.push_back(tid);
+        if (grammar_runner) (void) grammar_runner->accept_token(tid);
         const std::string piece = tok.decode_token(tid);
         std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
@@ -301,7 +340,7 @@ int cmd_generate(const std::string& model_dir,
     const auto t_dec0 = std::chrono::steady_clock::now();
     if (max_tokens > 0) {
         int32_t cur_tok = -1;
-        if (!eng.sample_next(sp, generated, cur_tok, err)) {
+        if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
             std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
             return 1;
         }
@@ -311,7 +350,7 @@ int cmd_generate(const std::string& model_dir,
             while (generated.size() < max_tokens) {
                 if (eng.has_drafter()) {
                     const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
-                    if (!eng.speculative_step(cur_tok, rem, sp, generated, step_toks, err)) {
+                    if (!eng.speculative_step(cur_tok, rem, sp, generated, step_toks, err, grammar_runner.get())) {
                         std::fprintf(stderr, "\nspeculative decode error: %s\n", err.c_str());
                         return 1;
                     }
@@ -331,7 +370,7 @@ int cmd_generate(const std::string& model_dir,
                         std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
                         return 1;
                     }
-                    if (!eng.sample_next(sp, generated, cur_tok, err)) {
+                    if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
                         std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
                         return 1;
                     }
@@ -355,8 +394,15 @@ int cmd_generate(const std::string& model_dir,
     if (ds.spec_rounds > 0) {
         const double mean_tok = 1.0 + static_cast<double>(ds.spec_accepted) / static_cast<double>(ds.spec_rounds);
         const double acc_pct = 100.0 * ds.spec_accepted / std::max<uint64_t>(1, ds.spec_drafted);
-        std::fprintf(stderr, " | dflash2=%.2f tok/round (accept %.1f%%, %llu rounds)",
+        std::fprintf(stderr, " | dflash2=%.2f tok/round (accept %.1f%%, %llu rounds",
                      mean_tok, acc_pct, static_cast<unsigned long long>(ds.spec_rounds));
+        if (ds.spec_branch_b_wins > 0) {
+            std::fprintf(stderr, ", branch_b=%llu", static_cast<unsigned long long>(ds.spec_branch_b_wins));
+        }
+        if (ds.grammar_forced_tokens > 0) {
+            std::fprintf(stderr, ", gram_forced=%llu", static_cast<unsigned long long>(ds.grammar_forced_tokens));
+        }
+        std::fprintf(stderr, ")");
     }
     std::fprintf(stderr, "\n");
     if (profile && ds.spec_rounds > 0) {
@@ -621,6 +667,7 @@ int cmd_serve(const std::string& model_dir,
     hooks.ensure_awake = wake_up;
     hooks.sleep_now = sleep_now;
     hooks.is_awake = [&]() { return engine != nullptr; };
+    hooks.peek_engine = [&]() { return engine.get(); };
 
     const int rc = server::run_openai_server(hooks, tok, scfg, err);
     if (rc != 0 && !err.empty()) {
@@ -669,6 +716,8 @@ int main(int argc, char** argv) {
     bool direct_ple = true;
     bool raw_prompt = false;
     bool profile = false;
+    bool json_object_mode = false;
+    std::string json_schema_file;
     uint64_t vram_headroom_mib = 64;
 
     for (int i = 3; i < argc; ++i) {
@@ -722,6 +771,10 @@ int main(int argc, char** argv) {
             raw_prompt = true;
         } else if (a == "--profile") {
             profile = true;
+        } else if (a == "--json-object") {
+            json_object_mode = true;
+        } else if (a == "--json-schema" && i + 1 < argc) {
+            json_schema_file = argv[++i];
         } else {
             std::fprintf(stderr, "unknown flag: %s\n", a.c_str());
             return 2;
@@ -778,7 +831,7 @@ int main(int argc, char** argv) {
         }
         return cmd_generate(model_dir, dflash_dir, spec_window, expert_profile, prompt, pretokenized_ids, effort,
                             ctx_tokens, max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple,
-                            raw_prompt, profile, vram_headroom_mib);
+                            raw_prompt, profile, vram_headroom_mib, json_object_mode, json_schema_file);
     }
     if (cmd == "dump-logits") {
         if ((prompt.empty() && pretokenized_ids.empty()) || out_path.empty()) {

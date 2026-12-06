@@ -1,0 +1,119 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint d[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float d[];
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Inputs {
+    vec4 x_in4[];  // [B, 512] vec4
+};
+layout(std430, set = 0, binding = 1) writeonly buffer Inter {
+    float inter_out[];  // [max_pairs, 512]
+};
+layout(std430, set = 0, binding = 2) readonly buffer Meta {
+    uint64_t expert_addrs[64];
+    uint uoff[64];
+    uint ucnt[64];
+    uint ptok[128];
+    float pw[128];
+    uint num_unique;
+    uint batch;
+    uint pad0;
+    uint pad1;
+};
+
+float16_t decode_e2m1_f16(uint q) {
+    uint mag = q & 7u;
+    uint e = mag >> 1;
+    uint m = mag & 1u;
+    uint h = (e == 0u) ? ((m != 0u) ? 0x3800u : 0u) : (((14u + e) << 10) | (m << 9));
+    h |= (q & 8u) << 12;
+    return uint16BitsToFloat16(uint16_t(h));
+}
+
+float decode_ue4m3(uint b) {
+    uint e = (b >> 3) & 15u;
+    uint m = b & 7u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    if (e == 15u && m == 7u) return 0.0;
+    return uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+}
+
+void main() {
+    uint u = gl_WorkGroupID.y;
+    if (u >= num_unique) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint r = gl_WorkGroupID.x * 4u + sg_id;
+    if (r >= 512u) return;
+
+    uint64_t base_addr = expert_addrs[u];
+    U32Buf g_data  = U32Buf(base_addr + 0ul);
+    U32Buf g_scale = U32Buf(base_addr + 524288ul);
+    U32Buf u_data  = U32Buf(base_addr + 589824ul);
+    U32Buf u_scale = U32Buf(base_addr + 1114112ul);
+    F32Buf emeta   = F32Buf(base_addr + 1769472ul);
+
+    float s2_g = emeta.d[1];
+    float s2_u = emeta.d[3];
+    uint gs_all = g_scale.d[r * 32u + lane];
+    uint us_all = u_scale.d[r * 32u + lane];
+
+    uint off = uoff[u];
+    uint cnt = ucnt[u];
+    uint wrow = r * 256u;
+
+    for (uint k0 = 0u; k0 < cnt; k0 += 2u) {
+        uint kc = min(2u, cnt - k0);
+        uint xb0 = ptok[off + k0] * 512u;
+        uint xb1 = (kc > 1u) ? (ptok[off + k0 + 1u] * 512u) : xb0;
+
+        float gacc0 = 0.0, uacc0 = 0.0;
+        float gacc1 = 0.0, uacc1 = 0.0;
+
+        for (uint p = 0u; p < 8u; ++p) {
+            uint gw = g_data.d[wrow + p * 32u + lane];
+            uint uw = u_data.d[wrow + p * 32u + lane];
+
+            uint g = (p << 4) + (lane >> 1);
+            float gs = decode_ue4m3((subgroupShuffle(gs_all, g >> 2) >> ((g & 3u) << 3)) & 255u);
+            float us = decode_ue4m3((subgroupShuffle(us_all, g >> 2) >> ((g & 3u) << 3)) & 255u);
+
+            f16vec4 gv0 = f16vec4(decode_e2m1_f16(gw), decode_e2m1_f16(gw >> 4), decode_e2m1_f16(gw >> 8), decode_e2m1_f16(gw >> 12));
+            f16vec4 gv1 = f16vec4(decode_e2m1_f16(gw >> 16), decode_e2m1_f16(gw >> 20), decode_e2m1_f16(gw >> 24), decode_e2m1_f16(gw >> 28));
+            f16vec4 uv0 = f16vec4(decode_e2m1_f16(uw), decode_e2m1_f16(uw >> 4), decode_e2m1_f16(uw >> 8), decode_e2m1_f16(uw >> 12));
+            f16vec4 uv1 = f16vec4(decode_e2m1_f16(uw >> 16), decode_e2m1_f16(uw >> 20), decode_e2m1_f16(uw >> 24), decode_e2m1_f16(uw >> 28));
+
+            uint xo = (p << 6) + (lane << 1);
+            f16vec4 xa = f16vec4(x_in4[xb0 + xo]);
+            f16vec4 xb = f16vec4(x_in4[xb0 + xo + 1u]);
+            gacc0 += float(dot(gv0, xa) + dot(gv1, xb)) * gs;
+            uacc0 += float(dot(uv0, xa) + dot(uv1, xb)) * us;
+
+            if (kc > 1u) {
+                f16vec4 ya = f16vec4(x_in4[xb1 + xo]);
+                f16vec4 yb = f16vec4(x_in4[xb1 + xo + 1u]);
+                gacc1 += float(dot(gv0, ya) + dot(gv1, yb)) * gs;
+                uacc1 += float(dot(uv0, ya) + dot(uv1, yb)) * us;
+            }
+        }
+        float g0 = subgroupAdd(gacc0) * s2_g, u0 = subgroupAdd(uacc0) * s2_u;
+        if (lane == 0u) inter_out[(off + k0) * 512u + r] = (g0 / (1.0 + exp(-g0))) * u0;
+        if (kc > 1u) {
+            float g1 = subgroupAdd(gacc1) * s2_g, u1 = subgroupAdd(uacc1) * s2_u;
+            if (lane == 0u) inter_out[(off + k0 + 1u) * 512u + r] = (g1 / (1.0 + exp(-g1))) * u1;
+        }
+    }
+}

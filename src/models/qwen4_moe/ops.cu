@@ -273,6 +273,7 @@ __global__ void ple_dilated_conv_residual_kernel(float* __restrict__ hist,
 
 // Batched PLE dilated conv1d across `batch` tokens in ONE launch: keeps 9-slot history + 4 weights in registers!
 // When snap_base != nullptr, writes post-step-t 9-slot history directly into verify small snapshot slots (0 D2D copies!).
+template <bool HasBranch>
 __global__ void ple_dilated_conv_residual_window_kernel(float* __restrict__ hist,
                                                         const float* __restrict__ norm,
                                                         const float* __restrict__ conv_w,
@@ -283,21 +284,33 @@ __global__ void ple_dilated_conv_residual_window_kernel(float* __restrict__ hist
                                                         uint8_t* __restrict__ snap_base,
                                                         uint64_t snap_stride_bytes,
                                                         uint64_t ple_small_off_bytes,
-                                                        bool write_hist) {
+                                                        bool write_hist,
+                                                        uint32_t branch_split) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hc_dim) return;
     float* h = hist + static_cast<size_t>(c) * 9u;
     float r0 = h[0], r1 = h[1], r2 = h[2], r3 = h[3], r4 = h[4], r5 = h[5], r6 = h[6], r7 = h[7], r8 = h[8];
+    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f, f4 = 0.0f, f5 = 0.0f, f6 = 0.0f, f7 = 0.0f, f8 = 0.0f;
     const float* w = conv_w + static_cast<size_t>(c) * 4u;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
 
     for (uint32_t t = 0u; t < batch; ++t) {
+        if constexpr (HasBranch) {
+            if (branch_split > 0u && t == branch_split) {
+                r0 = f0; r1 = f1; r2 = f2; r3 = f3; r4 = f4; r5 = f5; r6 = f6; r7 = f7; r8 = f8;
+            }
+        }
         const size_t idx = static_cast<size_t>(t) * hc_dim + c;
         const float cur = norm[idx];
         const float sum = r0 * w0 + r3 * w1 + r6 * w2 + cur * w3;
         const float act = sum * sigmoidf(sum);
         R[idx] += gated[idx] + act;
         r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
+        if constexpr (HasBranch) {
+            if (branch_split > 0u && t == 0u) {
+                f0 = r0; f1 = r1; f2 = r2; f3 = r3; f4 = r4; f5 = r5; f6 = r6; f7 = r7; f8 = r8;
+            }
+        }
         if (snap_base != nullptr && (t + 1u) < batch) {
             float* sh = reinterpret_cast<float*>(
                             snap_base + static_cast<size_t>(t) * snap_stride_bytes + ple_small_off_bytes) +
@@ -314,13 +327,15 @@ __global__ void ple_dilated_conv_residual_window_kernel(float* __restrict__ hist
 __global__ void ple_commit_hist_window_kernel(float* __restrict__ hist,
                                               const float* __restrict__ verify_ple_norm,
                                               uint32_t accepted,
-                                              uint32_t hc_dim) {
+                                              uint32_t hc_dim,
+                                              uint32_t branch_b_start) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hc_dim) return;
     float* h = hist + static_cast<size_t>(c) * 9u;
     float r0 = h[0], r1 = h[1], r2 = h[2], r3 = h[3], r4 = h[4], r5 = h[5], r6 = h[6], r7 = h[7], r8 = h[8];
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const float cur = verify_ple_norm[static_cast<size_t>(t) * hc_dim + c];
+        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const float cur = verify_ple_norm[static_cast<size_t>(row) * hc_dim + c];
         r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
     }
     h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4; h[5] = r5; h[6] = r6; h[7] = r7; h[8] = r8;
@@ -352,14 +367,19 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
                                             uint8_t* __restrict__ snap_base,
                                             uint64_t snap_stride_bytes,
                                             uint64_t conv_small_off_bytes,
-                                            bool write_hist) {
+                                            bool write_hist,
+                                            uint32_t branch_split) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float* h = hist + static_cast<size_t>(c) * 3u;
     float h0 = h[0], h1 = h[1], h2 = h[2];
+    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
     const float* w = conv_w + static_cast<size_t>(c) * 4u;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
     for (uint32_t t = 0; t < batch; ++t) {
+        if (branch_split > 0u && t == branch_split) {
+            h0 = f0; h1 = f1; h2 = f2;
+        }
         const size_t idx = static_cast<size_t>(t) * channels + c;
         const float v = qkv_in[idx];
         const float sum = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, v * w3)));
@@ -367,6 +387,9 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
         h0 = h1;
         h1 = h2;
         h2 = v;
+        if (branch_split > 0u && t == 0u) {
+            f0 = h0; f1 = h1; f2 = h2;
+        }
         if (snap_base != nullptr && (t + 1u) < batch) {
             float* sh = reinterpret_cast<float*>(
                 snap_base + static_cast<size_t>(t) * snap_stride_bytes + conv_small_off_bytes)
@@ -388,7 +411,8 @@ __global__ void gdn_commit_conv_hist_all_layers_kernel(float* __restrict__ hist_
                                                        const float* __restrict__ verify_conv_in,
                                                        uint32_t max_window,
                                                        uint32_t accepted,
-                                                       uint32_t channels) {
+                                                       uint32_t channels,
+                                                       uint32_t branch_b_start) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t g = blockIdx.y;
     if (c >= channels) return;
@@ -396,7 +420,8 @@ __global__ void gdn_commit_conv_hist_all_layers_kernel(float* __restrict__ hist_
     const float* in_layer = verify_conv_in + static_cast<size_t>(g) * max_window * channels;
     float h0 = h[0], h1 = h[1], h2 = h[2];
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const float v = in_layer[static_cast<size_t>(t) * channels + c];
+        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const float v = in_layer[static_cast<size_t>(row) * channels + c];
         h0 = h1;
         h1 = h2;
         h2 = v;
@@ -655,9 +680,10 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(float* __r
     }
 }
 
-// Stage 3B: 4-CTA/head Batched GDN Recurrent Window (Grid: 4 * h_v = 128 CTAs, Block: (32, 4) = 128 threads, 4 blocks/SM!).
-// Eliminates the 32-CTA / 26-SM wave tail across all 30 GDN layers with 100% coalesced 128B warp R/W.
-// Writes raw scaled attention output o[(t * h_v + head) * 128 + col] when raw_out != nullptr.
+// Stage 3B + Top-3 Branching Tree: 4-CTA/head Batched GDN Recurrent Window.
+// Templated on HasBranch so linear verify (HasBranch=false) keeps exact 2 KB smem & zero overhead,
+// while 2-branch tree verify (HasBranch=true) forks at t==0 using 16 KB smem_fork (still 4 blocks/SM!).
+template <bool HasBranch>
 __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float* __restrict__ state,
                                                                            const float* __restrict__ qkv,
                                                                            const float* __restrict__ gate,
@@ -668,7 +694,8 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float
                                                                            uint32_t key_dim,
                                                                            uint32_t h_v,
                                                                            uint32_t ratio_v_per_k,
-                                                                           bool write_state) {
+                                                                           bool write_state,
+                                                                           uint32_t branch_split) {
     constexpr uint32_t S = 128u;
     const uint32_t head = blockIdx.x >> 2;
     const uint32_t ctile = blockIdx.x & 3u;
@@ -683,6 +710,7 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float
     __shared__ float smem_v[32];
     __shared__ float smem_kv[4][32];
     __shared__ float smem_attn[4][32];
+    __shared__ float smem_fork[HasBranch ? 32 : 1][HasBranch ? 4 : 1][HasBranch ? 32 : 1];
 
     float* head_state = state + static_cast<size_t>(head) * S * S;
     float s_reg[32];
@@ -692,6 +720,14 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float
     }
 
     for (uint32_t t = 0; t < batch; ++t) {
+        if constexpr (HasBranch) {
+            if (branch_split > 0u && t == branch_split) {
+#pragma unroll
+                for (uint32_t r = 0; r < 32u; ++r) {
+                    s_reg[r] = smem_fork[r][rg][c_local];
+                }
+            }
+        }
         const float* qt = qkv + static_cast<size_t>(t) * qkv_stride;
         if (raw_out != nullptr) {
             smem_q[row_base + c_local] = qt[static_cast<size_t>(qh) * S + row_base + c_local];
@@ -719,6 +755,14 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float
             const float nv = fmaf(smem_k[row_base + r], delta_col, g_val * s_reg[r]);
             s_reg[r] = nv;
             if (raw_out != nullptr) attn_part = fmaf(nv, smem_q[row_base + r], attn_part);
+        }
+        if constexpr (HasBranch) {
+            if (branch_split > 0u && t == 0u) {
+#pragma unroll
+                for (uint32_t r = 0; r < 32u; ++r) {
+                    smem_fork[r][rg][c_local] = s_reg[r];
+                }
+            }
         }
 
         if (raw_out != nullptr) {
@@ -753,7 +797,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_kernel(float* __
                                                                        uint32_t qkv_stride,
                                                                        uint32_t key_dim,
                                                                        uint32_t h_v,
-                                                                       uint32_t ratio_v_per_k) {
+                                                                       uint32_t ratio_v_per_k,
+                                                                       uint32_t branch_b_start) {
     constexpr uint32_t S = 128u;
     const uint32_t g = blockIdx.y;
     const uint32_t head = blockIdx.x >> 2;
@@ -781,7 +826,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_kernel(float* __
     const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
 
     for (uint32_t t = 0; t < accepted; ++t) {
-        const float* qt = qkv_layer + static_cast<size_t>(t) * qkv_stride;
+        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const float* qt = qkv_layer + static_cast<size_t>(row) * qkv_stride;
         // All 128 threads cooperatively load the 128-element K vector (4 warps x 32!)
         smem_k[row_base + c_local] = qt[key_dim + static_cast<size_t>(qh) * S + row_base + c_local];
         if (rg == 0) smem_v[c_local] = qt[2u * key_dim + static_cast<size_t>(head) * S + col];
@@ -795,8 +841,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_kernel(float* __
         smem_kv[rg][c_local] = kv_part;
         __syncthreads();
 
-        const float g_val = expf(gate_layer[static_cast<size_t>(t) * h_v + head]);
-        const float b_val = beta_layer[static_cast<size_t>(t) * h_v + head];
+        const float g_val = expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
+        const float b_val = beta_layer[static_cast<size_t>(row) * h_v + head];
         const float kv_col = smem_kv[0][c_local] + smem_kv[1][c_local] + smem_kv[2][c_local] + smem_kv[3][c_local];
         const float delta_col = (smem_v[c_local] - g_val * kv_col) * b_val;
 
@@ -995,11 +1041,15 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
                                                    uint32_t n_rot,
                                                    float eps,
                                                    float theta_scale,
-                                                   QsaKvView kv) {
+                                                   QsaKvView kv,
+                                                   uint32_t branch_split) {
     const uint32_t bid = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
     const int32_t pos = base_pos + static_cast<int32_t>(t);
+    const int32_t rope_pos = (branch_split > 0u && t >= branch_split)
+                                 ? (base_pos + 1 + static_cast<int32_t>(t - branch_split))
+                                 : pos;
     const float* q_full = q_full_all + static_cast<size_t>(t) * h_q * 2u * head_dim;
     const float* k_in = k_in_all + static_cast<size_t>(t) * h_kv * head_dim;
     const float* v_in = v_in_all + static_cast<size_t>(t) * h_kv * head_dim;
@@ -1030,7 +1080,7 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
         const uint32_t half_rot = n_rot >> 1;
         if (tid < n_rot) {
             const uint32_t pair = (tid < half_rot) ? tid : (tid - half_rot);
-            const float angle = static_cast<float>(pos) * qsa_rope_inv_freq(pair, theta_scale);
+            const float angle = static_cast<float>(rope_pos) * qsa_rope_inv_freq(pair, theta_scale);
             float s_ang, c_ang;
             sincosf(angle, &s_ang, &c_ang);
             const float a = buf[pair];
@@ -1084,7 +1134,9 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                                                    uint8_t* __restrict__ snap_base,
                                                    uint64_t snap_stride_bytes,
                                                    uint64_t idx_tail_small_off_bytes,
-                                                   QsaKvView kv) {
+                                                   QsaKvView kv,
+                                                   uint32_t branch_split,
+                                                   float* __restrict__ save_k_raw) {
     const uint32_t d = threadIdx.x;
     if (d >= idx_dim) return;
     float t0 = tail[d];
@@ -1095,9 +1147,13 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
     const uint32_t half_rot = n_rot >> 1;
 
     for (uint32_t step = 0; step < batch; ++step) {
+        const float incoming = idx_qk[static_cast<size_t>(step) * idx_qk_stride + idx_k_off + d];
+        if (save_k_raw != nullptr) {
+            save_k_raw[static_cast<size_t>(step) * idx_dim + d] = incoming;
+        }
+        if (branch_split > 0u && step >= branch_split) continue;
         const int32_t pos = base_pos + static_cast<int32_t>(step);
         const uint32_t slot = static_cast<uint32_t>(pos) & 3u;
-        const float incoming = idx_qk[static_cast<size_t>(step) * idx_qk_stride + idx_k_off + d];
         if (slot == 0u) t0 = incoming;
         else if (slot == 1u) t1 = incoming;
         else if (slot == 2u) t2 = incoming;
@@ -1142,6 +1198,51 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
     tail[d] = t0;
     tail[idx_dim + d] = t1;
     tail[2u * idx_dim + d] = t2;
+}
+
+// Overlap-safe sequential compaction of winning Branch B INT8 K/V + scales:
+// Moves slots [base_pos + branch_b_start + k] -> [base_pos + 1 + k] for k = 0..n_move-1 (dst < src always!).
+// Grid: (2 * h_kv), Block: head_dim (256).
+__global__ void qsa_compact_branch_b_kv_kernel(int8_t* __restrict__ k_cache,
+                                               uint16_t* __restrict__ k_scales,
+                                               int8_t* __restrict__ v_cache,
+                                               uint16_t* __restrict__ v_scales,
+                                               int32_t base_pos,
+                                               uint32_t branch_b_start,
+                                               uint32_t n_move,
+                                               uint32_t h_kv,
+                                               uint32_t head_dim,
+                                               QsaKvView kv) {
+    const uint32_t bid = blockIdx.x;
+    const bool is_k = (bid < h_kv);
+    const uint32_t h = is_k ? bid : (bid - h_kv);
+    const uint32_t d = threadIdx.x;
+    if (d >= head_dim) return;
+    for (uint32_t k = 0u; k < n_move; ++k) {
+        const uint32_t src_pos = static_cast<uint32_t>(base_pos) + branch_b_start + k;
+        const uint32_t dst_pos = static_cast<uint32_t>(base_pos) + 1u + k;
+        if (kv.pages != nullptr) {
+            const uint8_t* spg = kv_layer_page_ro(kv, src_pos >> QsaKvView::kPageShift);
+            uint8_t* dpg = kv_layer_page_rw(kv, dst_pos >> QsaKvView::kPageShift);
+            const size_t srow = static_cast<size_t>(src_pos & QsaKvView::kPageMask) * h_kv + h;
+            const size_t drow = static_cast<size_t>(dst_pos & QsaKvView::kPageMask) * h_kv + h;
+            const uint64_t data_off = is_k ? QsaKvView::kKDataOff : QsaKvView::kVDataOff;
+            const uint64_t sc_off = is_k ? QsaKvView::kKScaleOff : QsaKvView::kVScaleOff;
+            reinterpret_cast<int8_t*>(dpg + data_off)[drow * head_dim + d] =
+                reinterpret_cast<const int8_t*>(spg + data_off)[srow * head_dim + d];
+            if (d < 4u) {
+                reinterpret_cast<uint16_t*>(dpg + sc_off)[drow * 4u + d] =
+                    reinterpret_cast<const uint16_t*>(spg + sc_off)[srow * 4u + d];
+            }
+        } else {
+            const size_t srow = static_cast<size_t>(src_pos) * h_kv + h;
+            const size_t drow = static_cast<size_t>(dst_pos) * h_kv + h;
+            int8_t* dc = is_k ? k_cache : v_cache;
+            uint16_t* ds = is_k ? k_scales : v_scales;
+            dc[drow * head_dim + d] = dc[srow * head_dim + d];
+            if (d < 4u) ds[drow * 4u + d] = ds[srow * 4u + d];
+        }
+    }
 }
 
 // Single-block (128 threads) QSA MQA indexer key append (compress_ratio=4, idx_dim=128).
@@ -1473,7 +1574,8 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
                                                       const float* __restrict__ pooled_k,
                                                       float* __restrict__ block_scores_batch,
                                                       uint32_t scores_stride,
-                                                      int32_t base_pos,
+                                                      int32_t orig_base_pos,
+                                                      uint32_t step_off,
                                                       uint32_t batch,
                                                       int32_t budget,
                                                       uint32_t idx_heads,
@@ -1481,7 +1583,8 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
                                                       uint32_t n_rot,
                                                       float eps,
                                                       float theta_scale,
-                                                      QsaKvView kv) {
+                                                      QsaKvView kv,
+                                                      uint32_t branch_split) {
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1495,7 +1598,10 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
 
     // 1. Prepare RMSNorm + RoPE queries for all active sparse verify rows (<= 8)
     for (uint32_t step = 0u; step < batch; ++step) {
-        const int32_t cur_pos = base_pos + static_cast<int32_t>(step);
+        const uint32_t gstep = step_off + step;
+        const bool is_b = (branch_split > 0u && gstep >= branch_split);
+        const int32_t cur_pos = is_b ? (orig_base_pos + 1 + static_cast<int32_t>(gstep - branch_split))
+                                     : (orig_base_pos + static_cast<int32_t>(gstep));
         const uint32_t seq_len = static_cast<uint32_t>(cur_pos + 1);
         if (static_cast<int32_t>(seq_len) <= budget) continue;
         const float* q_raw = idx_qk_batch + static_cast<size_t>(step) * idx_qk_stride;
@@ -1530,8 +1636,9 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
     }
 
     // 2. Multi-CTA tiled scoring: each warp loads each pooled key ONCE into 4 registers for all active rows!
-    const uint32_t max_seq = static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch));
+    const uint32_t max_seq = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(step_off + batch));
     const uint32_t max_blocks = max_seq >> 2;
+    const uint32_t comm_blocks = static_cast<uint32_t>(orig_base_pos + 1) >> 2;
     const uint32_t stride_b = gridDim.x * 8u;
     for (uint32_t b = blockIdx.x * 8u + wid; b < max_blocks; b += stride_b) {
         const float* pk = (kv.pages != nullptr)
@@ -1544,9 +1651,13 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
         const float kv3 = pk[lane + 96u];
 
         for (uint32_t step = 0u; step < batch; ++step) {
-            const uint32_t seq_len = static_cast<uint32_t>(base_pos + static_cast<int32_t>(step) + 1);
+            const uint32_t gstep = step_off + step;
+            const bool is_b = (branch_split > 0u && gstep >= branch_split);
+            const uint32_t seq_len = is_b ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
+                                          : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gstep) + 1);
             if (static_cast<int32_t>(seq_len) <= budget) continue;
-            if (b >= (seq_len >> 2)) continue;
+            const uint32_t row_blocks = is_b ? comm_blocks : (seq_len >> 2);
+            if (b >= row_blocks) continue;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             a0 = fmaf(kv0, s_q[step][0][lane], a0);
             a0 = fmaf(kv1, s_q[step][0][lane + 32u], a0);
@@ -1586,25 +1697,44 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
 __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict__ block_scores_batch,
                                                         uint32_t scores_stride,
                                                         int32_t* __restrict__ out_cells_batch,
-                                                        int32_t base_pos,
-                                                        int32_t budget) {
+                                                        int32_t orig_base_pos,
+                                                        uint32_t step_off,
+                                                        int32_t budget,
+                                                        uint32_t branch_split) {
     const uint32_t step = blockIdx.x;
-    const uint32_t seq_len = static_cast<uint32_t>(base_pos + static_cast<int32_t>(step) + 1);
+    const uint32_t gstep = step_off + step;
+    const bool is_b = (branch_split > 0u && gstep >= branch_split);
+    const uint32_t seq_len = is_b ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
+                                  : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gstep) + 1);
     if (static_cast<int32_t>(seq_len) <= budget) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t n_blocks = seq_len >> 2;
-    const uint32_t tail_len = seq_len & 3u;
-    const uint32_t need_blocks = (static_cast<uint32_t>(budget) - tail_len) >> 2;
 
     const float* block_scores = block_scores_batch + static_cast<size_t>(step) * scores_stride;
     int32_t* out_cells = out_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget);
 
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_meta[8];
-    radix_select_and_compact_256(block_scores, n_blocks, need_blocks, seq_len, out_cells, tid, wid, lane, s_hist, s_meta);
+    if (!is_b) {
+        const uint32_t n_blocks = seq_len >> 2;
+        const uint32_t tail_len = seq_len & 3u;
+        const uint32_t need_blocks = (static_cast<uint32_t>(budget) - tail_len) >> 2;
+        radix_select_and_compact_256(block_scores, n_blocks, need_blocks, seq_len, out_cells, tid, wid, lane, s_hist, s_meta);
+    } else {
+        const uint32_t comm_seq = static_cast<uint32_t>(orig_base_pos + 1);
+        const uint32_t n_blocks = comm_seq >> 2;
+        const uint32_t comm_tail_len = comm_seq & 3u;
+        const uint32_t b_tail_len = gstep - branch_split + 1u;
+        const uint32_t total_tail = comm_tail_len + b_tail_len;
+        const uint32_t need_blocks = (static_cast<uint32_t>(budget) - total_tail) >> 2;
+        radix_select_and_compact_256(block_scores, n_blocks, need_blocks, comm_seq, out_cells, tid, wid, lane, s_hist, s_meta);
+        if (tid < b_tail_len) {
+            out_cells[(need_blocks << 2) + comm_tail_len + tid] =
+                orig_base_pos + static_cast<int32_t>(branch_split + tid);
+        }
+    }
 }
 
 // Batched QSA MQA Indexer for large prefill tiles (batch > 8): Grid = batch blocks, Block = 256 threads.
@@ -1855,7 +1985,8 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
                                                       uint32_t head_dim,
                                                       const int32_t* __restrict__ selected_cells_batch,
                                                       int32_t budget,
-                                                      QsaKvView kv) {
+                                                      QsaKvView kv,
+                                                      uint32_t branch_split) {
     const uint32_t qh = blockIdx.x;
     const uint32_t step = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -1865,10 +1996,13 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     const uint32_t grp = d0 >> 6;
     const uint32_t kh = qh / (h_q / h_kv);
     const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
-    const int32_t seq_len = base_pos + static_cast<int32_t>(step) + 1;
+    const bool is_b = (branch_split > 0u && step >= branch_split);
+    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
+                                 : (base_pos + static_cast<int32_t>(step) + 1);
     const bool use_sparse = (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
     const int32_t* sel = use_sparse ? (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)) : nullptr;
-    const int32_t n_cells = use_sparse ? (((budget - (seq_len & 3)) & ~3) + (seq_len & 3)) : seq_len;
+    const int32_t total_tail = is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t n_cells = use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len;
 
     const float* q_ptr = q_all + (static_cast<size_t>(step) * h_q + qh) * head_dim + d0;
     const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
@@ -1880,7 +2014,8 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
 
     for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
-        const int32_t t = (sel != nullptr) ? sel[idx] : idx;
+        const int32_t t = (sel != nullptr) ? sel[idx]
+                          : ((is_b && idx > base_pos) ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1)) : idx);
         const int8_t* k_row_ptr;
         const uint16_t* ks_ptr;
         const int8_t* v_row_ptr;
@@ -1991,7 +2126,8 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
                                          uint32_t head_dim,
                                          const int32_t* __restrict__ selected_cells_batch,
                                          int32_t budget,
-                                         QsaKvView kv) {
+                                         QsaKvView kv,
+                                         uint32_t branch_split) {
     const uint32_t qh0 = blockIdx.x * 4u;
     const uint32_t step = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -2001,11 +2137,14 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
     const uint32_t grp = d0 >> 6;
     const uint32_t kh = qh0 / (h_q / h_kv);
     const float q_scale = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
-    const int32_t seq_len = base_pos + static_cast<int32_t>(step) + 1;
+    const bool is_b = (branch_split > 0u && step >= branch_split);
+    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
+                                 : (base_pos + static_cast<int32_t>(step) + 1);
     const bool use_sparse = (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
     const int32_t* sel =
         use_sparse ? (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)) : nullptr;
-    const int32_t n_cells = use_sparse ? (((budget - (seq_len & 3)) & ~3) + (seq_len & 3)) : seq_len;
+    const int32_t total_tail = is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t n_cells = use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len;
 
     // Load 4 Q-heads into registers (32 floats) and pre-scale by log2(e)/sqrt(d) ONCE!
     float4 q0[4], q1[4];
@@ -2031,7 +2170,8 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
 
     // ZERO __syncthreads() in the entire K/V loop!
     for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
-        const int32_t t = (sel != nullptr) ? sel[idx] : idx;
+        const int32_t t = (sel != nullptr) ? sel[idx]
+                          : ((is_b && idx > base_pos) ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1)) : idx);
         const int8_t* k_row_ptr;
         const uint16_t* ks_ptr;
         const int8_t* v_row_ptr;
@@ -2157,7 +2297,8 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
                                          uint32_t head_dim,
                                          const int32_t* __restrict__ selected_cells_batch,
                                          int32_t budget,
-                                         QsaKvView kv) {
+                                         QsaKvView kv,
+                                         uint32_t branch_split) {
     const uint32_t qh0 = blockIdx.x * 4u;
     const uint32_t step = blockIdx.y;
     const uint32_t split = blockIdx.z;  // 0 or 1
@@ -2168,11 +2309,14 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
     const uint32_t grp = d0 >> 6;
     const uint32_t kh = qh0 / (h_q / h_kv);
     const float q_scale = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
-    const int32_t seq_len = base_pos + static_cast<int32_t>(step) + 1;
+    const bool is_b = (branch_split > 0u && step >= branch_split);
+    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
+                                 : (base_pos + static_cast<int32_t>(step) + 1);
     const bool use_sparse = (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
     const int32_t* sel =
         use_sparse ? (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)) : nullptr;
-    const int32_t n_cells = use_sparse ? (((budget - (seq_len & 3)) & ~3) + (seq_len & 3)) : seq_len;
+    const int32_t total_tail = is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t n_cells = use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len;
 
     float4 q0[4], q1[4];
 #pragma unroll
@@ -2196,7 +2340,8 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
     }
 
     for (int32_t idx = static_cast<int32_t>(split * 8u + wid); idx < n_cells; idx += 16) {
-        const int32_t t = (sel != nullptr) ? sel[idx] : idx;
+        const int32_t t = (sel != nullptr) ? sel[idx]
+                          : ((is_b && idx > base_pos) ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1)) : idx);
         const int8_t* k_row_ptr;
         const uint16_t* ks_ptr;
         const int8_t* v_row_ptr;
@@ -3080,19 +3225,26 @@ bool ple_dilated_conv_residual_window(float* hist_dev, const float* norm_dev, co
                                       const float* gated_dev, float* R_dev, uint32_t hc_dim, uint32_t batch,
                                       void* stream, std::string& err,
                                       uint8_t* snap_base_dev, uint64_t snap_stride_bytes, uint64_t ple_small_off_bytes,
-                                      bool write_hist) {
+                                      bool write_hist, uint32_t branch_split) {
     if (batch == 0u) return true;
-    ple_dilated_conv_residual_window_kernel<<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        hist_dev, norm_dev, conv_w_dev, gated_dev, R_dev, hc_dim, batch,
-        snap_base_dev, snap_stride_bytes, ple_small_off_bytes, write_hist);
+    if (branch_split > 0u) {
+        ple_dilated_conv_residual_window_kernel<true><<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+            hist_dev, norm_dev, conv_w_dev, gated_dev, R_dev, hc_dim, batch,
+            snap_base_dev, snap_stride_bytes, ple_small_off_bytes, write_hist, branch_split);
+    } else {
+        ple_dilated_conv_residual_window_kernel<false><<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+            hist_dev, norm_dev, conv_w_dev, gated_dev, R_dev, hc_dim, batch,
+            snap_base_dev, snap_stride_bytes, ple_small_off_bytes, write_hist, 0u);
+    }
     return check_launch("ple_dilated_conv_residual_window", err);
 }
 
 bool ple_commit_hist_window(float* hist_dev, const float* verify_ple_norm_dev,
-                            uint32_t accepted, uint32_t hc_dim, void* stream, std::string& err) {
+                            uint32_t accepted, uint32_t hc_dim, void* stream, std::string& err,
+                            uint32_t branch_b_start) {
     if (accepted == 0u) return true;
     ple_commit_hist_window_kernel<<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        hist_dev, verify_ple_norm_dev, accepted, hc_dim);
+        hist_dev, verify_ple_norm_dev, accepted, hc_dim, branch_b_start);
     return check_launch("ple_commit_hist_window", err);
 }
 
@@ -3114,11 +3266,12 @@ bool gdn_conv_silu_window(float* hist_dev,
                           uint64_t conv_small_off_bytes,
                           void* stream,
                           std::string& err,
-                          bool write_hist) {
+                          bool write_hist,
+                          uint32_t branch_split) {
     if (batch == 0) return true;
     gdn_conv_silu_window_kernel<<<(channels + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev, batch, channels,
-        snap_base_dev, snap_stride_bytes, conv_small_off_bytes, write_hist);
+        snap_base_dev, snap_stride_bytes, conv_small_off_bytes, write_hist, branch_split);
     return check_launch("gdn_conv_silu_window", err);
 }
 
@@ -3130,11 +3283,12 @@ bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
                                      uint32_t accepted,
                                      uint32_t channels,
                                      void* stream,
-                                     std::string& err) {
+                                     std::string& err,
+                                     uint32_t branch_b_start) {
     if (accepted == 0u || num_gdn_layers == 0u) return true;
     const dim3 grid((channels + 255u) / 256u, num_gdn_layers);
     gdn_commit_conv_hist_all_layers_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        hist_base_dev, hist_layer_stride_floats, verify_conv_in_dev, max_window, accepted, channels);
+        hist_base_dev, hist_layer_stride_floats, verify_conv_in_dev, max_window, accepted, channels, branch_b_start);
     return check_launch("gdn_commit_conv_hist_all_layers", err);
 }
 
@@ -3197,15 +3351,22 @@ bool gdn_recurrent_window(float* state_dev,
                           const float* gamma_dev,
                           float eps,
                           bool write_state,
-                          float* raw_out_scratch_dev) {
+                          float* raw_out_scratch_dev,
+                          uint32_t branch_split) {
     if (batch == 0) return true;
     auto cs = static_cast<cudaStream_t>(stream);
     if (raw_out_scratch_dev != nullptr && out_dev != nullptr) {
         const bool fuse_norm_gate = (z_dev != nullptr && gamma_dev != nullptr);
         float* raw_dst = fuse_norm_gate ? raw_out_scratch_dev : out_dev;
-        gdn_recurrent_window_4cta_kernel<<<dim3(4u * h_v), dim3(32u, 4u), 0, cs>>>(
-            state_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-            batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state);
+        if (branch_split > 0u) {
+            gdn_recurrent_window_4cta_kernel<true><<<dim3(4u * h_v), dim3(32u, 4u), 0, cs>>>(
+                state_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, branch_split);
+        } else {
+            gdn_recurrent_window_4cta_kernel<false><<<dim3(4u * h_v), dim3(32u, 4u), 0, cs>>>(
+                state_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, 0u);
+        }
         if (!check_launch("gdn_recurrent_window_4cta", err)) return false;
         if (fuse_norm_gate) {
             gdn_out_norm_gate_kernel<<<dim3(h_v, batch), 128u, 0, cs>>>(
@@ -3235,13 +3396,14 @@ bool gdn_commit_all_layers(float* state_base_dev,
                            uint32_t h_k,
                            uint32_t h_v,
                            void* stream,
-                           std::string& err) {
+                           std::string& err,
+                           uint32_t branch_b_start) {
     if (accepted == 0 || num_gdn_layers == 0) return true;
     const dim3 grid(4u * h_v, num_gdn_layers);
     const dim3 block(32u, 4u);
     gdn_commit_all_layers_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
         state_base_dev, state_layer_stride_floats, verify_qkv_dev, verify_gate_dev, verify_beta_dev,
-        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k);
+        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, branch_b_start);
     return check_launch("gdn_commit_all_layers", err);
 }
 
@@ -3330,13 +3492,13 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                                  int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev,
                                  int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv,
                                  uint32_t head_dim, uint32_t n_rot, float eps, double rope_theta,
-                                 void* stream, std::string& err, QsaKvView kv) {
+                                 void* stream, std::string& err, QsaKvView kv, uint32_t branch_split) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_prep_qkv_rope_i8_window_kernel<<<dim3(h_q + 2u * h_kv, batch), head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
         k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv);
+        base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split);
     return check_launch("qsa_prep_qkv_rope_i8_window", err);
 }
 
@@ -3345,14 +3507,34 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                                  int32_t base_pos, uint32_t batch, uint32_t idx_dim, uint32_t n_rot,
                                  float eps, double rope_theta, uint8_t* snap_base_dev,
                                  uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes,
-                                 void* stream, std::string& err, QsaKvView kv) {
+                                 void* stream, std::string& err, QsaKvView kv,
+                                 uint32_t branch_split, float* save_k_raw_dev) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     qsa_indexer_append_k_window_kernel<<<1u, idx_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
         base_pos, batch, idx_dim, n_rot, eps, theta_scale,
-        snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, kv);
+        snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, kv, branch_split, save_k_raw_dev);
     return check_launch("qsa_indexer_append_k_window", err);
+}
+
+bool qsa_compact_branch_b_kv(int8_t* k_cache_i8_dev,
+                             uint16_t* k_scales_f16_dev,
+                             int8_t* v_cache_i8_dev,
+                             uint16_t* v_scales_f16_dev,
+                             int32_t base_pos,
+                             uint32_t branch_b_start,
+                             uint32_t n_move,
+                             uint32_t h_kv,
+                             uint32_t head_dim,
+                             void* stream,
+                             std::string& err,
+                             QsaKvView kv) {
+    if (n_move == 0u || branch_b_start <= 1u) return true;
+    qsa_compact_branch_b_kv_kernel<<<2u * h_kv, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
+        k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+        base_pos, branch_b_start, n_move, h_kv, head_dim, kv);
+    return check_launch("qsa_compact_branch_b_kv", err);
 }
 
 bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
@@ -3372,24 +3554,25 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                double rope_theta,
                                void* stream,
                                std::string& err,
-                               QsaKvView kv) {
+                               QsaKvView kv,
+                               uint32_t branch_split) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
     if (batch <= 16u && idx_heads <= 4u && idx_dim == 128u) {
         for (uint32_t off = 0u; off < batch; off += 8u) {
             const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
-            const int32_t cur_base = base_pos + static_cast<int32_t>(off);
-            const uint32_t max_blocks = static_cast<uint32_t>(cur_base + static_cast<int32_t>(b)) >> 2;
+            const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(off + b)) >> 2;
             const uint32_t n_tiles = std::max<uint32_t>(1u, std::min<uint32_t>(128u, (max_blocks + 7u) >> 3));
             qsa_indexer_score_tiled_window_kernel<<<n_tiles, 256u, 0, cs>>>(
                 idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
-                block_scores_batch_dev, scores_stride, cur_base, b, budget,
-                idx_heads, idx_dim, n_rot, eps, theta_scale, kv);
+                block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
+                idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split);
             if (!check_launch("qsa_indexer_score_tiled_window", err)) return false;
             qsa_indexer_radix_compact_window_kernel<<<b, 256u, 0, cs>>>(
                 block_scores_batch_dev, scores_stride,
-                out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget), cur_base, budget);
+                out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
+                base_pos, off, budget, branch_split);
             if (!check_launch("qsa_indexer_radix_compact_window", err)) return false;
         }
         return true;
@@ -3409,7 +3592,8 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                                     void* stream, std::string& err,
                                     const int32_t* selected_cells_batch, int32_t budget,
                                     QsaKvView kv,
-                                    float* split_scratch_dev) {
+                                    float* split_scratch_dev,
+                                    uint32_t branch_split) {
     if (batch == 0) return true;
     auto cs = static_cast<cudaStream_t>(stream);
     const uint32_t gqa_ratio = (h_kv > 0u) ? (h_q / h_kv) : 0u;
@@ -3417,7 +3601,7 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
         (gqa_ratio & 3u) == 0u && gqa_ratio >= 4u && batch >= 2u && batch <= 8u && base_pos >= 256) {
         qsa_gqa_decode_i8_gated_q4_split2_kernel<<<dim3(h_q >> 2, batch, 2u), 256u, 0, cs>>>(
             q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-            split_scratch_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv);
+            split_scratch_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split);
         if (!check_launch("qsa_gqa_decode_i8_gated_q4_split2", err)) return false;
         qsa_gqa_decode_i8_gated_merge2_kernel<<<dim3(h_q, batch), head_dim, 0, cs>>>(
             split_scratch_dev, q_full_dev, out_dev, h_q, head_dim);
@@ -3427,12 +3611,12 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
         (batch >= 16u || (batch >= 2u && base_pos >= 256))) {
         qsa_gqa_decode_i8_gated_q4_window_kernel<<<dim3(h_q >> 2, batch), 256u, 0, cs>>>(
             q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-            q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv);
+            q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split);
         return check_launch("qsa_gqa_decode_i8_gated_q4_window", err);
     }
     qsa_gqa_decode_i8_gated_window_kernel<<<dim3(h_q, batch), head_dim, 0, cs>>>(
         q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv);
+        q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split);
     return check_launch("qsa_gqa_decode_i8_gated_window", err);
 }
 

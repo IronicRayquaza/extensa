@@ -1,0 +1,105 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint d[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+    float d[];
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Inter {
+    vec4 inter_in4[];  // [max_pairs, 128] vec4
+};
+layout(std430, set = 0, binding = 1) writeonly buffer Outputs {
+    float y_out[];  // [B, 2048]
+};
+layout(std430, set = 0, binding = 2) readonly buffer Meta {
+    uint64_t expert_addrs[64];
+    uint uoff[64];
+    uint ucnt[64];
+    uint ptok[128];
+    float pw[128];
+    uint num_unique;
+    uint batch;
+    uint pad0;
+    uint pad1;
+};
+
+float16_t decode_e2m1_f16(uint q) {
+    uint mag = q & 7u;
+    uint e = mag >> 1;
+    uint m = mag & 1u;
+    uint h = (e == 0u) ? ((m != 0u) ? 0x3800u : 0u) : (((14u + e) << 10) | (m << 9));
+    h |= (q & 8u) << 12;
+    return uint16BitsToFloat16(uint16_t(h));
+}
+
+float decode_ue4m3(uint b) {
+    uint e = (b >> 3) & 15u;
+    uint m = b & 7u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    if (e == 15u && m == 7u) return 0.0;
+    return uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint r = gl_WorkGroupID.x * 4u + sg_id;
+    if (r >= 2048u) return;
+
+    float acc[16];
+    for (uint b = 0u; b < batch; ++b) acc[b] = 0.0;
+
+    for (uint u = 0u; u < num_unique; ++u) {
+        uint64_t base_addr = expert_addrs[u];
+        U32Buf d_data  = U32Buf(base_addr + 1179648ul);
+        U32Buf d_scale = U32Buf(base_addr + 1703936ul);
+        F32Buf emeta   = F32Buf(base_addr + 1769472ul);
+
+        uint wrow = r * 64u;
+        uint w0 = d_data.d[wrow + lane];
+        uint w1 = d_data.d[wrow + 32u + lane];
+
+        uint sc_word = (lane < 8u) ? d_scale.d[r * 8u + lane] : 0u;
+        float s2 = emeta.d[5];
+        uint g0 = lane >> 1;
+        uint g1 = 16u + (lane >> 1);
+        float ds0 = decode_ue4m3((subgroupShuffle(sc_word, g0 >> 2) >> ((g0 & 3u) << 3)) & 255u) * s2;
+        float ds1 = decode_ue4m3((subgroupShuffle(sc_word, g1 >> 2) >> ((g1 & 3u) << 3)) & 255u) * s2;
+
+        f16vec4 dv00 = f16vec4(decode_e2m1_f16(w0), decode_e2m1_f16(w0 >> 4), decode_e2m1_f16(w0 >> 8), decode_e2m1_f16(w0 >> 12));
+        f16vec4 dv01 = f16vec4(decode_e2m1_f16(w0 >> 16), decode_e2m1_f16(w0 >> 20), decode_e2m1_f16(w0 >> 24), decode_e2m1_f16(w0 >> 28));
+        f16vec4 dv10 = f16vec4(decode_e2m1_f16(w1), decode_e2m1_f16(w1 >> 4), decode_e2m1_f16(w1 >> 8), decode_e2m1_f16(w1 >> 12));
+        f16vec4 dv11 = f16vec4(decode_e2m1_f16(w1 >> 16), decode_e2m1_f16(w1 >> 20), decode_e2m1_f16(w1 >> 24), decode_e2m1_f16(w1 >> 28));
+
+        uint off = uoff[u];
+        uint cnt = ucnt[u];
+        for (uint k = 0u; k < cnt; ++k) {
+            uint p = off + k;
+            uint ib0 = p * 128u + (lane << 1);
+            uint ib1 = ib0 + 64u;
+            float d0 = float(dot(dv00, f16vec4(inter_in4[ib0])) + dot(dv01, f16vec4(inter_in4[ib0 + 1u]))) * ds0;
+            float d1 = float(dot(dv10, f16vec4(inter_in4[ib1])) + dot(dv11, f16vec4(inter_in4[ib1 + 1u]))) * ds1;
+            float sum = subgroupAdd(d0 + d1);
+            if (lane == 0u) {
+                acc[ptok[p]] += sum * pw[p];
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint b = 0u; b < batch; ++b) {
+            y_out[b * 2048u + r] = acc[b];
+        }
+    }
+}

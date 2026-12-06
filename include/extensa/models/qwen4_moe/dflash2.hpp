@@ -106,8 +106,9 @@ public:
     // Record target taps from mixed_dev [batch, hidden] into an external buffer `dst_taps_dev [batch, NT, H]` at `slot`.
     bool record_tap_mixed_to(const float* mixed_dev, float* dst_taps_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err);
 
-    // Commit `count` recorded tap rows [0..count-1] at sequence positions [pos0 .. pos0+count-1] into KV ring.
-    bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err);
+    // Commit `count` recorded tap rows [0..count-1] (or [0, branch_b_start .. branch_b_start+count-2] when
+    // branch_b_start > 0) at sequence positions [pos0 .. pos0+count-1] into KV ring.
+    bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err, uint32_t branch_b_start = 0u);
     // Commit `count` (<= 32) tap rows from an external device buffer `[count, NT, H]` into KV ring.
     bool commit_from_taps(const float* taps_dev, uint32_t count, int32_t pos0, void* stream, std::string& err);
 
@@ -137,7 +138,9 @@ public:
                float beta_low_h = 0.75f,
                float beta_high_h = 0.85f,
                float fixed_mult = 0.0f,
-               bool* out_gpu_stoch_used = nullptr);
+               bool* out_gpu_stoch_used = nullptr,
+               int32_t* out_pos0_alt_tok = nullptr,
+               float* out_pos0_alt_prob = nullptr);
 
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
 

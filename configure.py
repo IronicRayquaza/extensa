@@ -11,7 +11,9 @@ CORE_CXX = [
     "src/core/safetensors.cpp",
     "src/core/io_uring_store.cpp",
     "src/ops/cpu_nvfp4.cpp",
+    "src/ops/vk_igpu_nvfp4.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
+    "src/server/json_grammar.cpp",
     "src/server/http_server.cpp",
 ]
 
@@ -135,7 +137,7 @@ def main():
         f"nvcc = {nvcc}",
         f"cxxflags = -std=c++20 {opt_cxx} -Wall -Wextra -Wno-unused-parameter -fno-rtti -Iinclude -I{cuda_inc} {def_flags}",
         f"nvccflags = -std=c++20 {opt_cu} -gencode {gencode} --expt-relaxed-constexpr -Iinclude -I{cuda_inc} {def_flags}",
-        f"ldflags = -L{cuda_lib} -Wl,-rpath,{cuda_lib} -lcudart -lcublas -luring -lpcre2-8 -lpthread -lm",
+        f"ldflags = -L{cuda_lib} -Wl,-rpath,{cuda_lib} -lcudart -lcublas -luring -lpcre2-8 -lpthread -ldl -lm",
         "",
         "rule cxx",
         "  depfile = $out.d",

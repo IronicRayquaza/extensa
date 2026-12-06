@@ -30,9 +30,11 @@ struct ServerHooks {
     std::function<void()> sleep_now;
     // Returns true if weights & engine are currently loaded in VRAM.
     std::function<bool()> is_awake;
+    // Returns active engine pointer if currently awake, or nullptr if sleeping (never wakes).
+    std::function<models::qwen4_moe::Qwen4Engine*()> peek_engine;
 };
 
-// Blocking OpenAI-compatible HTTP/1.1 + SSE server (/health, /v1/models, /v1/chat/completions).
+// Blocking OpenAI-compatible HTTP/1.1 + SSE server (/health, /metrics, /v1/models, /v1/chat/completions).
 // Returns 0 on clean shutdown (SIGINT/SIGTERM), non-zero on startup error.
 int run_openai_server(const ServerHooks& hooks,
                       const tokenizer::Qwen4Tokenizer& tokenizer,

@@ -693,7 +693,17 @@ bool DFlash2Drafter::commit_from_taps(const float* taps_dev, uint32_t count, int
     return true;
 }
 
-bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::string& err) {
+bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::string& err, uint32_t branch_b_start) {
+    if (branch_b_start > 1u && count > 1u) {
+        // Compact winning Branch B taps [branch_b_start .. branch_b_start + count - 2] down to rows [1 .. count - 1]!
+        const uint64_t row_bytes =
+            static_cast<uint64_t>(cfg_.target_layer_ids.size()) * cfg_.hidden_size * sizeof(float);
+        if (!cuda_copy_d2d_async(reinterpret_cast<uint8_t*>(d_taps_) + row_bytes,
+                                 reinterpret_cast<const uint8_t*>(d_taps_) + static_cast<uint64_t>(branch_b_start) * row_bytes,
+                                 static_cast<uint64_t>(count - 1u) * row_bytes, stream, err)) {
+            return false;
+        }
+    }
     return commit_from_taps(d_taps_, count, pos0, stream, err);
 }
 
@@ -717,8 +727,12 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                            float beta_low_h,
                            float beta_high_h,
                            float fixed_mult,
-                           bool* out_gpu_stoch_used) {
+                           bool* out_gpu_stoch_used,
+                           int32_t* out_pos0_alt_tok,
+                           float* out_pos0_alt_prob) {
     if (out_gpu_stoch_used) *out_gpu_stoch_used = false;
+    if (out_pos0_alt_tok) *out_pos0_alt_tok = -1;
+    if (out_pos0_alt_prob) *out_pos0_alt_prob = 0.0f;
     if (!loaded_) {
         err = "dflash2: drafter not loaded";
         return false;
@@ -961,6 +975,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     if (gpu_sel_active) {
         std::memcpy(out_draft, h_out_draft_, static_cast<size_t>(D1) * sizeof(int32_t));
         if (out_probs) std::memcpy(out_probs, h_out_probs_, static_cast<size_t>(D1) * sizeof(float));
+        if (out_pos0_alt_tok) *out_pos0_alt_tok = h_out_draft_[D1];
+        if (out_pos0_alt_prob) *out_pos0_alt_prob = h_out_probs_[D1];
         if (stochastic && out_gpu_stoch_used) *out_gpu_stoch_used = true;
     } else {
         const uint16_t* pred_ptr = h_pred_cb_mapped_

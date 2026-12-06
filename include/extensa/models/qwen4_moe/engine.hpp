@@ -1,10 +1,12 @@
 #pragma once
 
 #include "extensa/core/memory.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
+#include "extensa/ops/vk_igpu_nvfp4.hpp"
 #include "extensa/ops/gemm.hpp"
 
 #include <algorithm>
@@ -14,6 +16,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+namespace extensa::server {
+class JsonGrammarRunner;
+}
 
 namespace extensa::models::qwen4_moe {
 
@@ -65,6 +71,8 @@ struct EngineStats {
     uint64_t spec_rounds{0};
     uint64_t spec_drafted{0};
     uint64_t spec_accepted{0};
+    uint64_t spec_branch_b_wins{0};
+    uint64_t grammar_forced_tokens{0};
     double prof_dflash_draft_ms{0.0};
     double prof_dflash_verify_ms{0.0};
     double prof_dflash_rollback_ms{0.0};
@@ -120,33 +128,39 @@ public:
     bool prefill_cached(const std::vector<int32_t>& prompt_ids,
                         uint32_t& out_cached_tokens,
                         std::string& err,
-                        uint32_t sys_prefix_hint = 0);
+                        uint32_t sys_prefix_hint = 0,
+                        const std::vector<uint32_t>& extra_ckpt_hints = {});
 
     // Snapshot / restore recurrent state (~63 MiB) to host RAM for instant system-prompt reuse.
     bool save_checkpoint(std::string& err);
     bool restore_checkpoint(std::string& err);
 
-    // Sample next token from the current logits buffer.
+    // Sample next token from the current logits buffer (optionally constrained by JSON Schema grammar).
     bool sample_next(const SamplingParams& params,
                      const std::vector<int32_t>& recent_tokens,
                      int32_t& out_token,
-                     std::string& err);
+                     std::string& err,
+                     const server::JsonGrammarRunner* grammar = nullptr);
 
-    // Run one lossless DFlash2 draft + 8-token target verify + fast GPU rollback + commit round.
+    // Run one lossless DFlash2 draft + target verify + fast GPU rollback + commit round.
     // `anchor_tok` is the already-sampled token sitting at `pos_` (not yet forwarded through target).
     // Appends 1..min(block_size, max_new_tokens) newly emitted tokens to `out_tokens` (stopping at EOS/EOT).
+    // When `grammar` is non-null and active, uses grammar-guided forced-token speculation + schema-valid masking.
     bool speculative_step(int32_t anchor_tok,
                           uint32_t max_new_tokens,
                           const SamplingParams& params,
                           const std::vector<int32_t>& recent_tokens,
                           std::vector<int32_t>& out_tokens,
-                          std::string& err);
+                          std::string& err,
+                          server::JsonGrammarRunner* grammar = nullptr);
 
     // Read current logits [vocab_size] to host (for diagnostics/tests).
     bool copy_logits_to_host(std::vector<float>& out_logits, std::string& err);
 
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
+    uint32_t active_expert_slots() const { return active_expert_slots_; }
+    RadixCacheStats radix_cache_stats() const { return radix_cache_.stats(); }
     const EngineStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
     void set_profile(bool enabled) { profile_ = enabled; }
@@ -180,7 +194,8 @@ private:
                        int32_t* verify_argmax_out_dev = nullptr,
                        int32_t* verify_topk_ids_dev = nullptr,
                        float* verify_topk_vals_dev = nullptr,
-                       uint32_t verify_topk_k = 0);
+                       uint32_t verify_topk_k = 0,
+                       uint32_t branch_split = 0u);
     bool forward_prefill_gpu(const int32_t* token_ids,
                              uint32_t batch,
                              bool compute_last_logits,
@@ -218,6 +233,7 @@ private:
     void sam_set_edge(int32_t state, int32_t tok, int32_t dst);
     void sam_extend(int32_t tok, int32_t pos);
     bool sam_query_longest_suffix(int32_t anchor_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
+    bool sam_query_suffix_after(int32_t anchor_tok, int32_t next_tok, int32_t& out_match_pos, uint32_t& out_match_len) const;
     void ngram_clear();
     void ngram_index_range(size_t begin_idx, size_t end_idx);
     void ngram_rebuild();
@@ -229,29 +245,12 @@ private:
         return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_};
     }
 
-    // Multi-chat LRU host RAM recurrent + KV + indexer + DFlash2 prefix checkpoints (~15-25 ms restore!)
-    struct PrefixCheckpoint {
-        std::vector<int32_t> tokens;
-        int32_t pos{0};
-        int32_t prev_tok1{-1};
-        int32_t prev_tok2{-1};
-        std::vector<uint8_t> state_bytes;
-        std::vector<uint8_t> dflash_ring_bytes;
-        uint32_t kv_pages{0};
-        std::vector<std::vector<uint8_t>> kv_page_data;
-        uint64_t last_used_seq{0};
-        uint64_t total_bytes() const {
-            uint64_t b = state_bytes.size() + dflash_ring_bytes.size();
-            for (const auto& p : kv_page_data) b += p.size();
-            return b;
-        }
-    };
+    // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err);
     bool restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err);
-    static constexpr uint32_t kMaxCheckpoints = 16;
-    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB LRU cap (laptop-safe)
-    std::vector<PrefixCheckpoint> ckpts_;
-    uint64_t ckpt_lru_seq_{0};
+    static constexpr uint32_t kMaxCheckpoints = 64;
+    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
+    RadixPrefixCache radix_cache_;
 
     void* stream_{nullptr};
     void* copy_stream_{nullptr};
@@ -274,6 +273,10 @@ private:
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;
+    ops::VkIgpuNvfp4 vk_igpu_;
+    bool igpu_enabled_{false};
+    uint32_t igpu_min_u_{8};
+    float igpu_frac_{0.45f};
     ops::BlasContext blas_;
 
     VramArena runtime_vram_;
@@ -380,7 +383,8 @@ private:
     float* d_verify_ple_norm_{nullptr};     // [8, 8192] raw pre-conv PLE norm inputs (0.25 MiB)
     float* d_verify_gdn_qkv_{nullptr};      // [30, 8, 8192]
     float* d_verify_gdn_gate_{nullptr};     // [30, 8, 32]
-    float* d_verify_gdn_beta_{nullptr};     // [30, 8, 32]
+    float* d_verify_gdn_beta_{nullptr};     // [30, 16, 32]
+    float* d_verify_qsa_idx_k_{nullptr};    // [10, 16, 128] raw indexer keys for exact Branch B commit (80 KB)
     int32_t* d_verify_argmax_ids_{nullptr};
     kernels::VerifyAcceptResult* d_verify_res_{nullptr};
     int32_t* d_verify_draft_ids_{nullptr};

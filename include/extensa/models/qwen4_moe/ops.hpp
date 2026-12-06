@@ -115,15 +115,18 @@ bool ple_dilated_conv_residual_window(float* hist_dev,
                                       uint8_t* snap_base_dev = nullptr,
                                       uint64_t snap_stride_bytes = 0,
                                       uint64_t ple_small_off_bytes = 0,
-                                      bool write_hist = true);
+                                      bool write_hist = true,
+                                      uint32_t branch_split = 0u);
 
 // Stage 4 R4: Commit `accepted` pre-conv norm rows into immutable PLE 9-slot history in 1 launch (~1 us).
+// When branch_b_start > 0, commits rows [0, branch_b_start .. branch_b_start + accepted - 2].
 bool ple_commit_hist_window(float* hist_dev,
                             const float* verify_ple_norm_dev,
                             uint32_t accepted,
                             uint32_t hc_dim,
                             void* stream,
-                            std::string& err);
+                            std::string& err,
+                            uint32_t branch_b_start = 0u);
 
 // GDN 4-tap causal conv1d + SiLU + 3-step history update.
 // hist_dev layout: [channels, 3] (channel-major, oldest to newest).
@@ -149,9 +152,11 @@ bool gdn_conv_silu_window(float* hist_dev,
                           uint64_t conv_small_off_bytes,
                           void* stream,
                           std::string& err,
-                          bool write_hist = true);
+                          bool write_hist = true,
+                          uint32_t branch_split = 0u);
 
 // Stage 4 R4: Commit `accepted` pre-conv QKV rows into ALL 30 immutable GDN 3-slot conv histories in 1 launch (~3 us).
+// When branch_b_start > 0, commits rows [0, branch_b_start .. branch_b_start + accepted - 2].
 bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
                                      uint64_t hist_layer_stride_floats,
                                      const float* verify_conv_in_dev,
@@ -160,7 +165,8 @@ bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
                                      uint32_t accepted,
                                      uint32_t channels,
                                      void* stream,
-                                     std::string& err);
+                                     std::string& err,
+                                     uint32_t branch_b_start = 0u);
 
 // GDN preprocess: L2-norm Q [h_k, d] and K [h_k, d], beta = sigmoid(beta), gate = softplus(alpha + dt_bias) * a_negexp.
 bool gdn_preprocess(float* q_dev,
@@ -232,11 +238,13 @@ bool gdn_recurrent_window(float* state_dev,
                           const float* gamma_dev = nullptr,
                           float eps = 1e-6f,
                           bool write_state = true,
-                          float* raw_out_scratch_dev = nullptr);
+                          float* raw_out_scratch_dev = nullptr,
+                          uint32_t branch_split = 0u);
 
 // Single-launch 4-CTA/head ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP32 GDN states!
 // Grid: (4 * h_v, num_gdn_layers) = 3,840 blocks of (32, 4) threads -> 100% coalesced 128B warp loads/stores,
 // zero 26-SM wave tail, replaces 30 separate rollback launches + eliminates the 60 MiB verify GDN snapshot!
+// When branch_b_start > 0, commits rows [0, branch_b_start .. branch_b_start + accepted - 2].
 bool gdn_commit_all_layers(float* state_base_dev,
                            uint64_t state_layer_stride_floats,
                            const float* verify_qkv_dev,
@@ -250,7 +258,8 @@ bool gdn_commit_all_layers(float* state_base_dev,
                            uint32_t h_k,
                            uint32_t h_v,
                            void* stream,
-                           std::string& err);
+                           std::string& err,
+                           uint32_t branch_b_start = 0u);
 
 // GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z), batched across `batch` tokens.
 bool gdn_out_norm_gate(const float* attn_dev,
@@ -396,9 +405,12 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  double rope_theta,
                                  void* stream,
                                  std::string& err,
-                                 QsaKvView kv = {});
+                                 QsaKvView kv = {},
+                                 uint32_t branch_split = 0u);
 
 // Batched QSA MQA Indexer key append across `batch` tokens in ONE launch (+ inline verify idx_tail snapshot!).
+// When branch_split > 0, only tokens [0..branch_split-1] write into pooled_k/tail during verify, while
+// optional `save_k_raw_dev [batch, idx_dim]` stores raw keys so a winning Branch B commits cleanly!
 bool qsa_indexer_append_k_window(const float* idx_qk_dev,
                                  uint32_t idx_qk_stride,
                                  uint32_t idx_k_off,
@@ -416,7 +428,24 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev,
                                  uint64_t idx_tail_small_off_bytes,
                                  void* stream,
                                  std::string& err,
-                                 QsaKvView kv = {});
+                                 QsaKvView kv = {},
+                                 uint32_t branch_split = 0u,
+                                 float* save_k_raw_dev = nullptr);
+
+// Compact winning Branch B INT8 K/V + scales from physical slots [base_pos + branch_b_start + k] down to
+// [base_pos + 1 + k] (k = 0..n_move-1) for one QSA layer (1 launch, <2 us!).
+bool qsa_compact_branch_b_kv(int8_t* k_cache_i8_dev,
+                             uint16_t* k_scales_f16_dev,
+                             int8_t* v_cache_i8_dev,
+                             uint16_t* v_scales_f16_dev,
+                             int32_t base_pos,
+                             uint32_t branch_b_start,
+                             uint32_t n_move,
+                             uint32_t h_kv,
+                             uint32_t head_dim,
+                             void* stream,
+                             std::string& err,
+                             QsaKvView kv = {});
 
 // Batched QSA MQA Indexer score & select top-K blocks across `batch` tokens in ONE launch!
 // For each token t in [0..batch-1] with cur_pos = base_pos + t: if cur_pos + 1 > budget,
@@ -438,7 +467,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                double rope_theta,
                                void* stream,
                                std::string& err,
-                               QsaKvView kv = {});
+                               QsaKvView kv = {},
+                               uint32_t branch_split = 0u);
 
 // Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens.
 // Supports both dense (selected_cells_batch == nullptr or seq_len <= budget) and sparse (seq_len > budget)!
@@ -459,7 +489,8 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     const int32_t* selected_cells_batch = nullptr,
                                     int32_t budget = 0,
                                     QsaKvView kv = {},
-                                    float* split_scratch_dev = nullptr);
+                                    float* split_scratch_dev = nullptr,
+                                    uint32_t branch_split = 0u);
 
 // MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,

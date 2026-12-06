@@ -809,15 +809,35 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
             float best_score = -FLT_MAX;
             float best_lp = -10.0f;
             int32_t best_id = cand_ids[static_cast<size_t>(p) * top_k];
+            float second_score = -FLT_MAX;
+            float second_lp = -10.0f;
+            int32_t second_id = -1;
             for (uint32_t c = 0; c < top_k; ++c) {
-                if (s_score[c] > best_score) {
-                    best_score = s_score[c];
+                const float sc = s_score[c];
+                const int32_t id = s_cid[c];
+                if (sc > best_score) {
+                    if (best_score > -FLT_MAX && best_id != id) {
+                        second_score = best_score;
+                        second_lp = best_lp;
+                        second_id = best_id;
+                    }
+                    best_score = sc;
                     best_lp = s_lp[c];
-                    best_id = s_cid[c];
+                    best_id = id;
+                } else if (sc > second_score && id != best_id) {
+                    second_score = sc;
+                    second_lp = s_lp[c];
+                    second_id = id;
                 }
             }
             out_tokens[p] = best_id;
             if (out_probs != nullptr) out_probs[p] = expf(fminf(0.0f, best_lp));
+            if (p == 0u) {
+                out_tokens[n_pos] = second_id;
+                if (out_probs != nullptr) {
+                    out_probs[n_pos] = (second_id >= 0) ? expf(fminf(0.0f, second_lp)) : 0.0f;
+                }
+            }
             s_prev = best_id;
         }
         __syncthreads();
@@ -1035,6 +1055,19 @@ __global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             out_tokens[p] = chosen_id;
             if (out_probs != nullptr) {
                 out_probs[p] = expf(fminf(0.0f, s_lp[pick]));
+            }
+            if (p == 0u) {
+                int32_t alt_id = -1;
+                float alt_pr = 0.0f;
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    if (s_cid[i] >= 0 && s_cid[i] != chosen_id) {
+                        alt_id = s_cid[i];
+                        alt_pr = probs_nom[i] * inv_nom;
+                        break;
+                    }
+                }
+                out_tokens[n_pos] = alt_id;
+                if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
             }
             s_prev = chosen_id;
         }

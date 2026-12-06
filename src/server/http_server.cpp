@@ -1,4 +1,5 @@
 #include "extensa/server/http_server.hpp"
+#include "extensa/server/json_grammar.hpp"
 #include "extensa/server/stop_filter.hpp"
 
 #include "extensa/core/json.hpp"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -336,6 +338,45 @@ void handle_chat_completions(int fd,
         }
     }
 
+    // Parse OpenAI `response_format` (`json_object` or `json_schema`) for grammar-guided speculation!
+    std::unique_ptr<JsonGrammarRunner> grammar_runner;
+    if (const auto* rf = root.get("response_format"); rf && rf->is_object()) {
+        const std::string rf_type = rf->get("type") ? rf->get("type")->as_string_or("text") : "text";
+        if (rf_type == "json_object") {
+            grammar_runner = std::make_unique<JsonGrammarRunner>(
+                JsonSchemaGrammar::make_json_object(), &tok,
+                Qwen4A3BShape::kEosTokenId, Qwen4A3BShape::kEotTokenId);
+        } else if (rf_type == "json_schema") {
+            const json::Value* schema_val = nullptr;
+            if (const auto* js = rf->get("json_schema"); js && js->is_object()) {
+                schema_val = js->get("schema");
+                if (!schema_val) schema_val = js;
+            } else {
+                schema_val = rf->get("schema");
+            }
+            if (!schema_val || !schema_val->is_object()) {
+                send_json_response(fd, 400, "Bad Request",
+                                   R"({"error":{"message":"response_format.json_schema.schema object is required","type":"invalid_request_error"}})");
+                return;
+            }
+            JsonSchemaGrammar gram;
+            std::string gerr;
+            if (!JsonSchemaGrammar::from_json_schema(*schema_val, gram, gerr)) {
+                send_json_response(fd, 400, "Bad Request",
+                                   "{\"error\":{\"message\":\"invalid json_schema: " + json_escape(gerr) +
+                                       "\",\"type\":\"invalid_request_error\"}}");
+                return;
+            }
+            grammar_runner = std::make_unique<JsonGrammarRunner>(
+                std::move(gram), &tok,
+                Qwen4A3BShape::kEosTokenId, Qwen4A3BShape::kEotTokenId);
+        } else if (rf_type != "text") {
+            send_json_response(fd, 400, "Bad Request",
+                               R"json({"error":{"message":"unsupported response_format.type (expected text, json_object, or json_schema)","type":"invalid_request_error"}})json");
+            return;
+        }
+    }
+
     const auto prompt_ids = tok.encode_chat(msgs, chat_opts);
     if (prompt_ids.empty() || prompt_ids.size() >= engine.max_ctx()) {
         send_json_response(fd, 400, "Bad Request",
@@ -344,9 +385,10 @@ void handle_chat_completions(int fd,
     }
     max_tokens = std::min<uint32_t>(max_tokens, engine.max_ctx() - static_cast<uint32_t>(prompt_ids.size()));
 
-    // Compute exact token boundary after all leading system/developer turns so cross-chat
-    // checkpointing caches the full user/agent system prompt (not only the default effort header).
+    // Compute exact token boundary after all leading system/developer turns AND multi-turn assistant boundaries
+    // so the Radix Tree prefix cache can branch instantaneously from any shared prefix or earlier turn!
     uint32_t sys_prefix_hint = 0;
+    std::vector<uint32_t> extra_ckpt_hints;
     size_t leading_sys = 0;
     while (leading_sys < msgs.size() && msgs[leading_sys].role == "system") ++leading_sys;
     if (leading_sys > 0 && leading_sys < msgs.size()) {
@@ -359,13 +401,26 @@ void handle_chat_completions(int fd,
             sys_prefix_hint = static_cast<uint32_t>(sys_ids.size());
         }
     }
+    if (msgs.size() > leading_sys + 2u) {
+        tokenizer::ChatOptions sub_opts = chat_opts;
+        sub_opts.add_generation_prompt = false;
+        for (size_t k = leading_sys + 1u; k < msgs.size(); ++k) {
+            if (msgs[k - 1u].role != "assistant") continue;
+            std::vector<tokenizer::ChatMessage> sub_msgs(msgs.begin(), msgs.begin() + static_cast<ptrdiff_t>(k));
+            const auto sub_ids = tok.encode_chat(sub_msgs, sub_opts);
+            if (sub_ids.size() > sys_prefix_hint + 64u && sub_ids.size() < prompt_ids.size() &&
+                std::equal(sub_ids.begin(), sub_ids.end(), prompt_ids.begin())) {
+                extra_ckpt_hints.push_back(static_cast<uint32_t>(sub_ids.size()));
+            }
+        }
+    }
 
     std::string err;
     uint32_t cached_tokens = 0;
 
-    // Batched + prefix-cached prefill!
+    // Batched + Radix Tree prefix-cached prefill!
     const auto t_pf0 = std::chrono::steady_clock::now();
-    if (!engine.prefill_cached(prompt_ids, cached_tokens, err, sys_prefix_hint)) {
+    if (!engine.prefill_cached(prompt_ids, cached_tokens, err, sys_prefix_hint, extra_ckpt_hints)) {
         send_json_response(fd, 500, "Internal Server Error",
                            "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
         return;
@@ -381,6 +436,10 @@ void handle_chat_completions(int fd,
     const int32_t think_start_id = tok.special_id("<think>");
     const int32_t think_end_id = tok.special_id("</think>");
     bool in_think = (chat_opts.reasoning_effort != "off" && think_start_id >= 0);
+    if (grammar_runner && in_think && think_end_id >= 0) {
+        // Keep <think>...</think> reasoning unconstrained; lock JSON Schema immediately on first token after </think>!
+        grammar_runner->set_activate_after(think_end_id);
+    }
 
     if (stream) {
         const std::string hdr =
@@ -434,6 +493,9 @@ void handle_chat_completions(int fd,
 
     auto emit_generated_tok = [&](int32_t next_tok) -> bool {
         generated.push_back(next_tok);
+        if (grammar_runner) {
+            (void) grammar_runner->accept_token(next_tok);
+        }
         if (think_end_id >= 0 && next_tok == think_end_id) {
             in_think = false;
             return true;
@@ -463,7 +525,7 @@ void handle_chat_completions(int fd,
 
     if (max_tokens > 0 && !g_stop.load(std::memory_order_relaxed)) {
         int32_t cur_tok = -1;
-        if (!engine.sample_next(sp, generated, cur_tok, err)) {
+        if (!engine.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
             finish_reason = "error";
         } else if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
             finish_reason = "stop";
@@ -472,7 +534,7 @@ void handle_chat_completions(int fd,
             while (generated.size() < max_tokens && !g_stop.load(std::memory_order_relaxed) && client_alive) {
                 if (engine.has_drafter()) {
                     const uint32_t rem = max_tokens - static_cast<uint32_t>(generated.size());
-                    if (!engine.speculative_step(cur_tok, rem, sp, generated, step_toks, err)) {
+                    if (!engine.speculative_step(cur_tok, rem, sp, generated, step_toks, err, grammar_runner.get())) {
                         finish_reason = "error";
                         break;
                     }
@@ -496,7 +558,7 @@ void handle_chat_completions(int fd,
                         finish_reason = "error";
                         break;
                     }
-                    if (!engine.sample_next(sp, generated, cur_tok, err)) {
+                    if (!engine.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
                         finish_reason = "error";
                         break;
                     }
@@ -567,6 +629,62 @@ void handle_chat_completions(int fd,
             "\"}],\"usage\":" + usage_json + "}";
         send_json_response(fd, 200, "OK", resp);
     }
+}
+
+std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cfg) {
+    const models::qwen4_moe::Qwen4Engine* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
+    const bool awake = (eng != nullptr);
+    char buf[2048];
+    if (!awake) {
+        std::snprintf(buf, sizeof(buf),
+                      "{\"status\":\"sleeping\",\"model\":\"%s\",\"max_ctx\":%u,\"requests_total\":%llu}",
+                      json_escape(cfg.model_id).c_str(), cfg.max_ctx,
+                      static_cast<unsigned long long>(g_req_seq.load(std::memory_order_relaxed)));
+        return std::string(buf);
+    }
+    const auto& st = eng->stats();
+    const auto rc = eng->radix_cache_stats();
+    const uint64_t exp_tot = st.expert_cache_hits + st.expert_cache_misses;
+    const double exp_hr = exp_tot > 0 ? (100.0 * static_cast<double>(st.expert_cache_hits) / exp_tot) : 0.0;
+    const uint64_t dec_tot = st.decode_expert_hits + st.decode_expert_misses;
+    const double dec_hr = dec_tot > 0 ? (100.0 * static_cast<double>(st.decode_expert_hits) / dec_tot) : 0.0;
+    const double avg_al = st.spec_rounds > 0 ? (1.0 + static_cast<double>(st.spec_accepted) / st.spec_rounds) : 0.0;
+    const double uniq_mib = static_cast<double>(rc.unique_ram_bytes) / (1024.0 * 1024.0);
+    const double logi_mib = static_cast<double>(rc.logical_ram_bytes) / (1024.0 * 1024.0);
+    const double saved_mib = std::max(0.0, logi_mib - uniq_mib);
+
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"status\":\"awake\",\"model\":\"%s\",\"max_ctx\":%u,\"current_pos\":%d,"
+        "\"active_expert_slots\":%u,\"requests_total\":%llu,\"tokens_processed\":%llu,"
+        "\"expert_cache\":{\"hits\":%llu,\"misses\":%llu,\"hit_rate_pct\":%.2f,"
+        "\"decode_hits\":%llu,\"decode_misses\":%llu,\"decode_hit_rate_pct\":%.2f},"
+        "\"speculative\":{\"enabled\":%s,\"rounds\":%llu,\"drafted\":%llu,\"accepted\":%llu,"
+        "\"avg_tokens_per_round\":%.3f,\"branch_b_wins\":%llu,\"grammar_forced_tokens\":%llu},"
+        "\"radix_prefix_cache\":{\"nodes\":%u,\"checkpoints\":%u,\"unique_kv_pages\":%u,"
+        "\"logical_kv_pages\":%u,\"unique_ram_mib\":%.2f,\"logical_ram_mib\":%.2f,"
+        "\"dedup_saved_mib\":%.2f,\"hits\":%llu,\"misses\":%llu,\"tokens_saved\":%llu,\"evictions\":%llu}}",
+        json_escape(cfg.model_id).c_str(), cfg.max_ctx, eng->current_pos(),
+        eng->active_expert_slots(),
+        static_cast<unsigned long long>(g_req_seq.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(st.tokens_processed),
+        static_cast<unsigned long long>(st.expert_cache_hits),
+        static_cast<unsigned long long>(st.expert_cache_misses), exp_hr,
+        static_cast<unsigned long long>(st.decode_expert_hits),
+        static_cast<unsigned long long>(st.decode_expert_misses), dec_hr,
+        eng->has_drafter() ? "true" : "false",
+        static_cast<unsigned long long>(st.spec_rounds),
+        static_cast<unsigned long long>(st.spec_drafted),
+        static_cast<unsigned long long>(st.spec_accepted), avg_al,
+        static_cast<unsigned long long>(st.spec_branch_b_wins),
+        static_cast<unsigned long long>(st.grammar_forced_tokens),
+        rc.radix_nodes, rc.checkpoints, rc.unique_kv_pages, rc.logical_kv_pages,
+        uniq_mib, logi_mib, saved_mib,
+        static_cast<unsigned long long>(rc.hits),
+        static_cast<unsigned long long>(rc.misses),
+        static_cast<unsigned long long>(rc.cached_tokens_total),
+        static_cast<unsigned long long>(rc.evictions));
+    return std::string(buf);
 }
 
 bool is_fast_path_peek(std::string_view peek) {
@@ -774,6 +892,8 @@ int run_openai_server(const ServerHooks& hooks,
                                    "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
                                        "\",\"object\":\"model\",\"owned_by\":\"extensa\",\"max_model_len\":" +
                                        std::to_string(cfg.max_ctx) + "}]}");
+            } else if (req.method == "GET" && req.path == "/metrics") {
+                send_json_response(cfd, 200, "OK", format_metrics_json(hooks, cfg));
             } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
                 last_activity = Clock::now();
                 std::string wake_err;
