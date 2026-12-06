@@ -53,6 +53,9 @@ void Qwen4Engine::release() {
     blas_.release();
     if (ev_a_) { cuda_event_destroy(ev_a_); ev_a_ = nullptr; }
     if (ev_b_) { cuda_event_destroy(ev_b_); ev_b_ = nullptr; }
+    if (ev_gpu_done_) { cuda_event_destroy(ev_gpu_done_); ev_gpu_done_ = nullptr; }
+    if (ev_pre_h2d_) { cuda_event_destroy(ev_pre_h2d_); ev_pre_h2d_ = nullptr; }
+    if (ev_combine_done_) { cuda_event_destroy(ev_combine_done_); ev_combine_done_ = nullptr; }
     if (ev_router_) { cuda_event_destroy(ev_router_); ev_router_ = nullptr; }
     for (auto& ps : promo_ring_) {
         if (ps.ev_wait) { cuda_event_destroy(ps.ev_wait); ps.ev_wait = nullptr; }
@@ -104,6 +107,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
+    if (!cuda_event_create(ev_gpu_done_, err)) return false;
+    if (!cuda_event_create(ev_pre_h2d_, err)) return false;
+    if (!cuda_event_create(ev_combine_done_, err)) return false;
     if (!blas_.init(stream_, err)) return false;
     for (auto& ps : promo_ring_) {
         if (!cuda_event_create(ps.ev_wait, err)) return false;
@@ -1046,12 +1052,14 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
             used_vram_slots[n_hit] = slot;
             ++n_hit;
             ++stats_.expert_cache_hits;
+            ++stats_.decode_expert_hits;
         } else {
             miss_slots[n_miss] = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
             miss_weights[n_miss] = h_router_weights_[k];
             miss_gids[n_miss] = gid;
             ++n_miss;
             ++stats_.expert_cache_misses;
+            ++stats_.decode_expert_misses;
         }
     }
 
@@ -1416,7 +1424,7 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
     return true;
 }
 
-bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err) {
+bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode) {
     using S = Qwen4A3BShape;
     const auto& lw = w_->layers[layer_idx];
 
@@ -1466,6 +1474,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
 
     if (!cuda_event_sync(ev_router_, err)) return false;
+    const bool join_prof = (profile_ && verify_mode);
+    const auto t_rtr_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     // Drain completed LRFU promotions
     for (auto& ps : promo_ring_) {
@@ -1534,6 +1544,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 hit_cnt[e] = c + 1u;
                 ++n_hit;
                 ++stats_.expert_cache_hits;
+                if (verify_mode) ++stats_.decode_expert_hits;
             } else {
                 const uint8_t c = miss_cnt[e];
                 if (c == 0) active_miss_exps[num_unique_misses++] = e;
@@ -1542,6 +1553,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 miss_cnt[e] = c + 1u;
                 ++n_miss;
                 ++stats_.expert_cache_misses;
+                if (verify_mode) ++stats_.decode_expert_misses;
             }
         }
         tok_n_hit[t] = n_hit;
@@ -1580,8 +1592,13 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             return false;
         }
     }
+    if (join_prof) {
+        if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
+    }
 
     // 4. Execute ALL unique missed experts on 14-thread P+E AVX-VNNI CPU pool in parallel with GPU hits!
+    double layer_cpu_compute_ms = 0.0;
+    uint32_t total_miss_pairs_prof = 0;
     if (num_unique_misses > 0) {
         const auto t_cpu0 = std::chrono::steady_clock::now();
         const uint8_t* m_slots[S::kNumExperts];
@@ -1603,19 +1620,29 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 ++total_miss_pairs;
             }
         }
+        total_miss_pairs_prof = total_miss_pairs;
         cpu_pool_.run_grouped_misses(m_slots, m_off, m_cnt, num_unique_misses, m_ptok, m_pw,
                                      h_b_mixed_, h_b_cpu_out_, batch, S::kHiddenSize, S::kMoeInter,
                                      S::kGateDataOff, S::kGateScaleOff,
                                      S::kUpDataOff, S::kUpScaleOff,
                                      S::kDownDataOff, S::kDownScaleOff,
-                                     S::kMetaOff);
+                                     S::kMetaOff,
+                                     join_prof ? &stats_.cpu_prof : nullptr);
         const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
+        layer_cpu_compute_ms = cpu_ms;
         stats_.miss_h2d_ms += cpu_ms;
         layer_cpu_ewma_[layer_idx] = 0.90f * layer_cpu_ewma_[layer_idx] + 0.10f * static_cast<float>(cpu_ms);
+        if (join_prof) {
+            if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
+        }
         if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
     } else {
         layer_cpu_ewma_[layer_idx] *= 0.90f;
+        if (join_prof) {
+            if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
+        }
     }
+    const auto t_cpu_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     // 5. Fuse GPU hits + CPU misses + gated shared expert for ALL tokens in ONE launch!
     uint32_t has_gpu_mask = 0u;
@@ -1628,6 +1655,30 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                          has_cpu_mask ? d_b_tmp8192_ : nullptr,
                                          has_gpu_mask, has_cpu_mask, S::kHiddenSize, batch, stream_, err)) {
         return false;
+    }
+    if (join_prof) {
+        if (!cuda_event_record(ev_combine_done_, stream_, err)) return false;
+        if (!cuda_event_sync(ev_combine_done_, err)) return false;
+        const double g_ms = static_cast<double>(cuda_event_elapsed_ms(ev_router_, ev_gpu_done_));
+        const double join_gpu_ms = static_cast<double>(cuda_event_elapsed_ms(ev_router_, ev_pre_h2d_));
+        const double cpu_bubble_ms = std::max(0.0, static_cast<double>(cuda_event_elapsed_ms(ev_gpu_done_, ev_pre_h2d_)));
+        const double ret_comb_ms = std::max(0.0, static_cast<double>(cuda_event_elapsed_ms(ev_pre_h2d_, ev_combine_done_)));
+        const double c_ms = std::chrono::duration<double, std::milli>(t_cpu_ready - t_rtr_ready).count();
+        auto& lj = stats_.layer_join[layer_idx];
+        lj.calls += 1;
+        lj.hit_pairs += total_hit_pairs;
+        lj.miss_pairs += total_miss_pairs_prof;
+        lj.unique_hits += num_unique_hits;
+        lj.unique_misses += num_unique_misses;
+        lj.gpu_arm_ms += g_ms;
+        lj.cpu_arm_ms += c_ms;
+        lj.cpu_compute_ms += layer_cpu_compute_ms;
+        lj.join_max_ms += std::max(g_ms, c_ms);
+        lj.join_gpu_ms += join_gpu_ms;
+        lj.cpu_bubble_ms += cpu_bubble_ms;
+        lj.gpu_excess_ms += std::max(0.0, g_ms - c_ms);
+        lj.return_combine_ms += ret_comb_ms;
+        if (c_ms > g_ms) lj.cpu_bound_calls += 1;
     }
 
     // 6. Async Aging LRFU promotion:
@@ -1990,7 +2041,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
         // Batched MoE (grouped GPU hits + grouped CPU misses)
         prof_start();
-        if (!resolve_and_run_moe_batch(l, batch, err)) return false;
+        if (!resolve_and_run_moe_batch(l, batch, err, verify_mode)) return false;
         prof_end(stats_.prof_moe_gpu_ms);
 
         // Fused MLP HC Write + next layer's Attn HC (or final_hc_mixer) RMSNorm!
@@ -2160,7 +2211,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
     }
 
-    DraftPosDist draft_dists[kMaxVerifyWindow]{};
+    DraftPosDist draft_dists[kMaxDraftRows]{};
     bool has_stochastic_draft = false;
     if (!ngram_hit) {
         // Parallel DFlash2 draft (produces B-1 = 7 draft proposals + calibrated token probabilities).
@@ -2429,13 +2480,14 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                     bonus_tok = d;
                 } else {
                     float draw = ops::philox_u01(params.seed, sample_pos, ops::kPhiloxCorrect) * rem;
-                    bonus_tok = dist.back().second;
+                    bonus_tok = d;  // overwritten below; last positive-mass token is the float-rounding fallback
                     for (const auto& pr : dist) {
                         const float qx = lookup_q(r, pr.second);
                         const float diff = pr.first - qx;
                         if (diff <= 0.0f) continue;
+                        bonus_tok = pr.second;
                         draw -= diff;
-                        if (draw <= 0.0f) { bonus_tok = pr.second; break; }
+                        if (draw <= 0.0f) break;
                     }
                 }
                 break;

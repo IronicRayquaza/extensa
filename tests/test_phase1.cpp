@@ -1874,12 +1874,68 @@ void test_stop_sequence_filter_and_host_mem() {
                 static_cast<double>(hmem.available_bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
+void test_stage1_fixes() {
+    using namespace extensa;
+    std::string err;
+
+    // 1. F1 tiny-row overflow guard: BF16 1e-38 row + zeros must never produce NaN/Inf in FP8, NVFP4 4/6, or Q6_32!
+    constexpr uint32_t R = 4u, C = 1024u;
+    std::vector<uint16_t> h_bf16(R * C, 0u);
+    const uint16_t tiny_bf16 = f32_to_bf16(1.5e-38f);
+    const uint16_t norm_bf16 = f32_to_bf16(0.5f);
+    h_bf16[0 * C + 0] = tiny_bf16;      // tiny positive normal + 1023 zeros
+    h_bf16[1 * C + 17] = 0x0001u;       // smallest positive BF16 subnormal (~9.18e-41) + zeros
+    // row 2: all zeros
+    h_bf16[3 * C + 3] = norm_bf16;      // normal row
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(16ull << 20, err), err.c_str());
+    auto* d_bf16 = static_cast<uint16_t*>(arena.alloc(R * C * sizeof(uint16_t), 256));
+    auto* d_fp8 = static_cast<uint8_t*>(arena.alloc(R * C, 256));
+    auto* d_fp8_sc = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
+    auto* d_fp4_data = static_cast<uint8_t*>(arena.alloc(R * (C >> 1), 256));
+    auto* d_fp4_gs = static_cast<uint8_t*>(arena.alloc(R * (C >> 4), 256));
+    auto* d_fp4_rs = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
+    auto* d_q6_blks = static_cast<uint8_t*>(arena.alloc(R * (C >> 10) * 800ull, 256));
+    auto* d_q6_rs = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
+
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_bf16, h_bf16.data(), h_bf16.size() * sizeof(uint16_t), err), err.c_str());
+    EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_fp8_rowwise(d_bf16, d_fp8, d_fp8_sc, R, C, err), err.c_str());
+    EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_46(d_bf16, d_fp4_data, d_fp4_gs, d_fp4_rs, R, C, err), err.c_str());
+    EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_bf16, d_q6_blks, d_q6_rs, R, C, err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+    std::vector<uint8_t> h_fp8(R * C);
+    std::vector<float> h_fp8_sc(R), h_fp4_rs(R), h_q6_rs(R);
+    std::vector<uint8_t> h_fp4_gs(R * (C >> 4));
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fp8.data(), d_fp8, h_fp8.size(), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fp8_sc.data(), d_fp8_sc, R * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fp4_rs.data(), d_fp4_rs, R * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fp4_gs.data(), d_fp4_gs, h_fp4_gs.size(), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_q6_rs.data(), d_q6_rs, R * sizeof(float), err), err.c_str());
+
+    for (uint32_t r = 0; r < R; ++r) {
+        EXTENSA_ASSERT(std::isfinite(h_fp8_sc[r]) && h_fp8_sc[r] > 0.0f);
+        EXTENSA_ASSERT(std::isfinite(h_fp4_rs[r]) && h_fp4_rs[r] > 0.0f);
+        EXTENSA_ASSERT(std::isfinite(h_q6_rs[r]) && h_q6_rs[r] > 0.0f);
+    }
+    // FP8 E4M3 NaN is 0x7F or 0xFF — ensure zero NaNs produced on tiny/subnormal rows!
+    for (uint8_t b : h_fp8) {
+        EXTENSA_ASSERT((b & 0x7Fu) != 0x7Fu);
+    }
+    for (uint8_t b : h_fp4_gs) {
+        EXTENSA_ASSERT((b & 0x7Fu) != 0x7Fu);
+    }
+    std::printf("[PASS] stage1_f1_tiny_row_quant_guards (FP8, NVFP4-4/6, Q6_32 zero NaN/Inf on 1e-38/subnormal)\n");
+}
+
 }  // namespace
 
 int main() {
     test_json();
     test_stop_sequence_filter_and_host_mem();
     test_fp8_quant_gpu();
+    test_stage1_fixes();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
     test_phase6_kernels();

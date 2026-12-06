@@ -9,6 +9,14 @@
 
 namespace extensa::ops {
 
+struct CpuStageProfile {
+    uint64_t calls{0};
+    double x_quant_ms{0.0};
+    double stage5_ms{0.0};
+    double inter_quant_ms{0.0};
+    double stage6_ms{0.0};
+};
+
 // High-throughput multi-threaded AVX2/FMA CPU NVFP4 routed expert engine.
 // Runs cold VRAM-missed experts directly out of DDR5 host RAM in parallel with GPU VRAM hits,
 // returning only an 8 KB FP32 partial output vector instead of transferring 1.7 MB/expert over PCIe.
@@ -78,7 +86,8 @@ public:
                             uint64_t up_scale_off,
                             uint64_t down_data_off,
                             uint64_t down_scale_off,
-                            uint64_t meta_off);
+                            uint64_t meta_off,
+                            CpuStageProfile* prof = nullptr);
 
     uint32_t num_threads() const { return num_threads_; }
 

@@ -5,6 +5,7 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -799,9 +800,13 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
                                       uint64_t up_scale_off,
                                       uint64_t down_data_off,
                                       uint64_t down_scale_off,
-                                      uint64_t meta_off) {
+                                      uint64_t meta_off,
+                                      CpuStageProfile* prof) {
     if (num_unique == 0 || batch == 0) return;
     if (num_threads_ == 0) init(12);
+
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = prof ? Clock::now() : Clock::time_point{};
 
     // 1. Quantize x_batch[0..batch-1] ONCE per layer!
     const uint32_t x_groups = hidden_size >> 4;
@@ -834,8 +839,12 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
     cur_job_.down_scale_off = down_scale_off;
     cur_job_.meta_off = meta_off;
 
+    const auto t1 = prof ? Clock::now() : Clock::time_point{};
+
     // 2. Single-barrier Stage 5: ALL unique experts' Gate+Up+SwiGLU
     dispatch_stage(5);
+
+    const auto t2 = prof ? Clock::now() : Clock::time_point{};
 
     // 3. Quantize all pair intermediates
     const uint32_t inter_groups = inter_size >> 4;
@@ -847,8 +856,19 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
                              inter_scales_.data() + static_cast<size_t>(p) * inter_groups);
     }
 
+    const auto t3 = prof ? Clock::now() : Clock::time_point{};
+
     // 4. Single-barrier Stage 6: ALL unique experts' Down+Accumulate
     dispatch_stage(6);
+
+    if (prof) {
+        const auto t4 = Clock::now();
+        prof->calls += 1;
+        prof->x_quant_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        prof->stage5_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        prof->inter_quant_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        prof->stage6_ms += std::chrono::duration<double, std::milli>(t4 - t3).count();
+    }
 }
 
 void CpuNvfp4Pool::run_single_expert_batched(const uint8_t* host_slot,

@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -283,6 +284,10 @@ void handle_chat_completions(int fd,
     }
 
     SamplingParams sp;
+    {
+        static thread_local std::mt19937_64 seed_rng{std::random_device{}()};
+        sp.seed = seed_rng() ^ (g_req_seq.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ull);
+    }
     sp.temperature = cfg.default_temperature;
     sp.top_p = cfg.default_top_p;
     sp.top_k = cfg.default_top_k;
@@ -531,11 +536,13 @@ void handle_chat_completions(int fd,
         ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated.size()) +
         ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}";
 
+    const std::string sys_fp = "seed-" + std::to_string(sp.seed);
     if (stream) {
         if (client_alive) {
             std::string final_chunk =
                 "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                 std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+                "\",\"system_fingerprint\":\"" + sys_fp +
                 "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]";
             if (include_stream_usage) {
                 final_chunk += ",\"usage\":" + usage_json;
@@ -554,6 +561,7 @@ void handle_chat_completions(int fd,
         const std::string resp =
             "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"created\":" +
             std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
+            "\",\"system_fingerprint\":\"" + sys_fp +
             "\",\"choices\":[{\"index\":0,\"message\":" + msg_json +
             ",\"finish_reason\":\"" + finish_reason +
             "\"}],\"usage\":" + usage_json + "}";

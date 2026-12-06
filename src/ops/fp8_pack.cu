@@ -49,8 +49,8 @@ __global__ void bf16_to_fp8_rowwise_kernel(const __nv_bfloat16* __restrict__ src
     __syncthreads();
 
     const float row_max = warp_max[0];
-    const float scale = (row_max > 0.0f) ? (row_max / kFp8E4M3Max) : 1.0f;
-    const float inv_scale = (row_max > 0.0f) ? (kFp8E4M3Max / row_max) : 0.0f;
+    const float scale = (row_max > 0.0f) ? fmaxf(row_max / kFp8E4M3Max, 1e-30f) : 1.0f;
+    const float inv_scale = (row_max > 0.0f) ? (1.0f / scale) : 0.0f;
     if (threadIdx.x == 0) row_scales[row] = scale;
 
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
@@ -137,8 +137,8 @@ __global__ void bf16_to_nvfp4_46_kernel(const __nv_bfloat16* __restrict__ src,
 
     // Scale row so max_abs maps to 6.0 * 240.0 = 1440.0 -> group FP8 scales sit cleanly in [0, 360] (no subnormals!).
     const float rmax = warp_max[0];
-    const float rscale = (rmax > 0.0f) ? (rmax / (6.0f * 240.0f)) : 1.0f;
-    const float inv_rscale = (rmax > 0.0f) ? ((6.0f * 240.0f) / rmax) : 0.0f;
+    const float rscale = (rmax > 0.0f) ? fmaxf(rmax / (6.0f * 240.0f), 1e-30f) : 1.0f;
+    const float inv_rscale = (rmax > 0.0f) ? (1.0f / rscale) : 0.0f;
     if (threadIdx.x == 0) dst_rscales[row] = rscale;
 
     const uint32_t num_groups = cols >> 4;
@@ -295,8 +295,8 @@ __global__ void bf16_to_q6_32_kernel(const __nv_bfloat16* __restrict__ src,
     __syncthreads();
 
     const float rmax = warp_max[0];
-    const float rscale = (rmax > 0.0f) ? (rmax / (31.0f * 256.0f)) : 1.0f;
-    const float inv_rscale = (rmax > 0.0f) ? ((31.0f * 256.0f) / rmax) : 0.0f;
+    const float rscale = (rmax > 0.0f) ? fmaxf(rmax / (31.0f * 256.0f), 1e-30f) : 1.0f;
+    const float inv_rscale = (rmax > 0.0f) ? (1.0f / rscale) : 0.0f;
     if (tid == 0) dst_rscales[row] = rscale;
 
     __shared__ uint32_t s_hi[64];

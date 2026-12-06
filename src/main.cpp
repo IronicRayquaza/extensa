@@ -361,16 +361,55 @@ int cmd_generate(const std::string& model_dir,
     std::fprintf(stderr, "\n");
     if (profile && ds.spec_rounds > 0) {
         const double nr = static_cast<double>(ds.spec_rounds);
+        const double dec_hit_pct = 100.0 * ds.decode_expert_hits /
+                                   std::max<uint64_t>(1, ds.decode_expert_hits + ds.decode_expert_misses);
         std::fprintf(stderr,
                      "[dflash2 ms/round] draft=%.2f verify=%.2f rollback=%.2f commit=%.2f total=%.2f\n"
-                     "[verify  ms/round] hc=%.2f gdn=%.2f qsa=%.2f moe_all=%.2f lm_head=%.2f ple_gpu=%.2f miss_cpu=%.2f\n",
+                     "[verify  ms/round] hc=%.2f gdn=%.2f qsa=%.2f moe_all=%.2f lm_head=%.2f ple_gpu=%.2f miss_cpu=%.2f decode_hit=%.1f%%\n",
                      ds.prof_dflash_draft_ms / nr, ds.prof_dflash_verify_ms / nr,
                      ds.prof_dflash_rollback_ms / nr, ds.prof_dflash_commit_ms / nr,
                      (ds.prof_dflash_draft_ms + ds.prof_dflash_verify_ms +
                       ds.prof_dflash_rollback_ms + ds.prof_dflash_commit_ms) / nr,
                      ds.prof_hc_ms / nr, ds.prof_gdn_ms / nr, ds.prof_qsa_ms / nr,
                      ds.prof_moe_gpu_ms / nr, ds.prof_lm_head_ms / nr, ds.prof_ple_gpu_ms / nr,
-                     ds.miss_h2d_ms / nr);
+                     ds.miss_h2d_ms / nr, dec_hit_pct);
+        double sum_g = 0.0, sum_c = 0.0, sum_cpu_comp = 0.0, sum_join_max = 0.0, sum_join_gpu = 0.0;
+        double sum_cpu_bub = 0.0, sum_gpu_exc = 0.0, sum_ret_comb = 0.0;
+        uint32_t cpu_bound_layers = 0;
+        for (uint32_t l = 0; l < Qwen4A3BShape::kNumLayers; ++l) {
+            const auto& lj = ds.layer_join[l];
+            sum_g += lj.gpu_arm_ms / nr;
+            sum_c += lj.cpu_arm_ms / nr;
+            sum_cpu_comp += lj.cpu_compute_ms / nr;
+            sum_join_max += lj.join_max_ms / nr;
+            sum_join_gpu += lj.join_gpu_ms / nr;
+            sum_cpu_bub += lj.cpu_bubble_ms / nr;
+            sum_gpu_exc += lj.gpu_excess_ms / nr;
+            sum_ret_comb += lj.return_combine_ms / nr;
+            if (lj.cpu_arm_ms > lj.gpu_arm_ms) ++cpu_bound_layers;
+        }
+        std::fprintf(stderr,
+                     "[join40  ms/round] sum_G=%.2f sum_C=%.2f cpu_comp=%.2f join_max=%.2f join_gpu=%.2f "
+                     "cpu_bubble=%.2f gpu_excess=%.2f ret+comb=%.2f cpu_bound_layers=%u/40\n"
+                     "[cpu_moe ms/round] x_quant=%.2f stage5=%.2f inter_quant=%.2f stage6=%.2f (calls=%llu)\n",
+                     sum_g, sum_c, sum_cpu_comp, sum_join_max, sum_join_gpu,
+                     sum_cpu_bub, sum_gpu_exc, sum_ret_comb, cpu_bound_layers,
+                     ds.cpu_prof.x_quant_ms / nr, ds.cpu_prof.stage5_ms / nr,
+                     ds.cpu_prof.inter_quant_ms / nr, ds.cpu_prof.stage6_ms / nr,
+                     static_cast<unsigned long long>(ds.cpu_prof.calls));
+        std::fprintf(stderr, "  L | hit%%  | uHit | uMis |  G_ms |  C_ms | cpu_ms| joinG | cpuBub| retCb | bound\n");
+        for (uint32_t l = 0; l < Qwen4A3BShape::kNumLayers; ++l) {
+            const auto& lj = ds.layer_join[l];
+            const double lhit = 100.0 * lj.hit_pairs / std::max<uint64_t>(1, lj.hit_pairs + lj.miss_pairs);
+            const double gm = lj.gpu_arm_ms / nr;
+            const double cm = lj.cpu_arm_ms / nr;
+            std::fprintf(stderr,
+                         " %2u | %5.1f | %4.1f | %4.1f | %5.3f | %5.3f | %5.3f | %5.3f | %5.3f | %5.3f | %s\n",
+                         l, lhit, lj.unique_hits / nr, lj.unique_misses / nr,
+                         gm, cm, lj.cpu_compute_ms / nr, lj.join_gpu_ms / nr,
+                         lj.cpu_bubble_ms / nr, lj.return_combine_ms / nr,
+                         (cm > gm) ? "CPU" : "GPU");
+        }
     } else if (profile && ds.tokens_processed > 0) {
         const double nt = static_cast<double>(ds.tokens_processed);
         std::fprintf(stderr,

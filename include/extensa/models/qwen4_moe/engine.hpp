@@ -25,10 +25,29 @@ struct SamplingParams {
     uint64_t seed{42};
 };
 
+struct LayerJoinStats {
+    uint64_t calls{0};
+    uint64_t hit_pairs{0};
+    uint64_t miss_pairs{0};
+    uint64_t unique_hits{0};
+    uint64_t unique_misses{0};
+    uint64_t cpu_bound_calls{0};
+    double gpu_arm_ms{0.0};        // GPU shared + hit experts elapsed from ev_router_
+    double cpu_arm_ms{0.0};        // Host classify + CPU misses wall from ev_router_ sync
+    double cpu_compute_ms{0.0};    // Pure run_grouped_misses wall
+    double join_max_ms{0.0};       // sum of max(G, C)
+    double join_gpu_ms{0.0};       // GPU elapsed from ev_router_ to pre-H2D event
+    double cpu_bubble_ms{0.0};     // GPU-idle bubble waiting for CPU (ev_gpu_done_ -> ev_pre_h2d_)
+    double gpu_excess_ms{0.0};     // sum of max(0, G - C)
+    double return_combine_ms{0.0}; // GPU elapsed from ev_pre_h2d_ to ev_combine_done_
+};
+
 struct EngineStats {
     uint64_t tokens_processed{0};
     uint64_t expert_cache_hits{0};
     uint64_t expert_cache_misses{0};
+    uint64_t decode_expert_hits{0};
+    uint64_t decode_expert_misses{0};
     uint64_t ple_ram_hits{0};
     uint64_t ple_ssd_reads{0};
     double ple_io_ms{0.0};
@@ -50,6 +69,9 @@ struct EngineStats {
     double prof_dflash_verify_ms{0.0};
     double prof_dflash_rollback_ms{0.0};
     double prof_dflash_commit_ms{0.0};
+    // Per-layer GPU/CPU join timeline & CPU sub-stage profile (zero overhead when profile_ == false)
+    std::array<LayerJoinStats, Qwen4A3BShape::kNumLayers> layer_join{};
+    ops::CpuStageProfile cpu_prof{};
 };
 
 // Compute the 16 global PLE table row IDs for token `tok` with predecessors `prev1` (t-1) and `prev2` (t-2).
@@ -144,7 +166,7 @@ private:
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
-    bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err);
+    bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false);
     bool forward_chunk(const int32_t* token_ids,
                        uint32_t batch,
                        bool compute_last_logits,
@@ -215,6 +237,9 @@ private:
     void* ev_router_{nullptr};
     void* ev_a_{nullptr};
     void* ev_b_{nullptr};
+    void* ev_gpu_done_{nullptr};
+    void* ev_pre_h2d_{nullptr};
+    void* ev_combine_done_{nullptr};
     bool profile_{false};
     uint32_t spec_window_{8};
     uint32_t draft_oov_rej_{0};
@@ -315,6 +340,7 @@ private:
 
     // DFlash2 verify rollback buffers (allocated only when drafter != nullptr; NO 60 MiB GDN snap!)
     static constexpr uint32_t kMaxVerifyWindow = 8;
+    static constexpr uint32_t kMaxDraftRows = 16;  // >= DFlash2 block_size-1 upper bound (dflash2.cpp:69)
     uint64_t gdn_state_layer_stride_floats_{0};
     std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_small_snaps_{};
     float* d_verify_gdn_qkv_{nullptr};   // [30, 8, 8192]
