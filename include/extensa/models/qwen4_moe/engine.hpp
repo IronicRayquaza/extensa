@@ -376,6 +376,10 @@ private:
     uint32_t* d_g_unique_cnt_{nullptr};
     uint32_t* d_g_pair_tok_{nullptr};
     float* d_g_pair_w_{nullptr};
+    // Stage 5B: Device-side MoE route planner mirror (40 KB, synced only at round boundaries!)
+    int32_t* d_expert_to_slot_{nullptr};
+    uint32_t* d_num_unique_hits_{nullptr};
+    bool device_expert_map_dirty_{true};
 
     // Batched chunk/verify scratch (allocated inside runtime_vram_, up to kMaxPrefillBatch=16 tokens)
     static constexpr uint32_t kMaxPrefillBatch = 16;

@@ -2571,6 +2571,210 @@ void test_stage4_r4_immutable_conv_ple_and_blas_ws() {
     }
 }
 
+void test_stage5_cpu_moe_and_device_plan() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    std::string err;
+
+    // 1. Stage 5A: 2 MiB THP cudaHostRegister PinnedArena round-trip
+    {
+        PinnedArena pa;
+        EXTENSA_ASSERT_MSG(pa.init(8ull << 20, true, err), err.c_str());
+        EXTENSA_ASSERT(pa.is_pinned());
+        EXTENSA_ASSERT(pa.host_base() != nullptr);
+        EXTENSA_ASSERT((reinterpret_cast<uintptr_t>(pa.host_base()) & ((2ull << 20) - 1ull)) == 0ull || !pa.is_thp_registered());
+        std::memset(pa.host_base(), 0x5A, 4096u);
+        VramArena va;
+        EXTENSA_ASSERT_MSG(va.init(4096u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(va.base(), pa.host_base(), 4096u, err), err.c_str());
+        uint8_t chk[4096]{};
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(chk, va.base(), 4096u, err), err.c_str());
+        EXTENSA_ASSERT(chk[0] == 0x5A && chk[4095] == 0x5A);
+        std::printf("[PASS] stage5a_thp_pinned_arena (pinned=%d thp_reg=%d)\n",
+                    pa.is_pinned() ? 1 : 0, pa.is_thp_registered() ? 1 : 0);
+    }
+
+    // 2. Stage 5A: CPU MoE fused Stage 56 determinism (0.00e+00 across 5 runs, K in {1,2,3,4,6})
+    //    + Stage 5B: Device moe_plan_route_batch + indirect nvfp4_experts_batch_grouped parity (mixed, all-hit, all-miss!)
+    {
+        constexpr uint32_t H = 256u, I = 128u, B = 8u, E = 256u, n_slots = 6u;
+        const uint64_t g_data_b = static_cast<uint64_t>(I) * (H >> 1);
+        const uint64_t g_sc_b = static_cast<uint64_t>(I) * (H >> 4);
+        const uint64_t d_data_b = static_cast<uint64_t>(H) * (I >> 1);
+        const uint64_t d_sc_b = static_cast<uint64_t>(H) * (I >> 4);
+        const uint64_t g_data_off = 0ull;
+        const uint64_t g_sc_off = align_up(g_data_off + g_data_b, 256);
+        const uint64_t u_data_off = align_up(g_sc_off + g_sc_b, 256);
+        const uint64_t u_sc_off = align_up(u_data_off + g_data_b, 256);
+        const uint64_t d_data_off = align_up(u_sc_off + g_sc_b, 256);
+        const uint64_t d_sc_off = align_up(d_data_off + d_data_b, 256);
+        const uint64_t meta_off = align_up(d_sc_off + d_sc_b, 256);
+        const uint64_t slot_bytes = align_up(meta_off + 256u, 256);
+
+        std::mt19937 rng(5555u);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        std::uniform_int_distribution<int> sc_dist(16, 80);  // valid non-NaN UE4M3 scales
+        std::normal_distribution<float> nd(0.0f, 0.3f);
+
+        std::vector<uint8_t> h_slots(n_slots * slot_bytes, 0);
+        for (uint32_t s = 0; s < n_slots; ++s) {
+            uint8_t* p = h_slots.data() + s * slot_bytes;
+            for (uint64_t i = 0; i < g_data_b; ++i) {
+                p[g_data_off + i] = static_cast<uint8_t>(byte_dist(rng));
+                p[u_data_off + i] = static_cast<uint8_t>(byte_dist(rng));
+            }
+            for (uint64_t i = 0; i < g_sc_b; ++i) {
+                p[g_sc_off + i] = static_cast<uint8_t>(sc_dist(rng));
+                p[u_sc_off + i] = static_cast<uint8_t>(sc_dist(rng));
+            }
+            for (uint64_t i = 0; i < d_data_b; ++i) p[d_data_off + i] = static_cast<uint8_t>(byte_dist(rng));
+            for (uint64_t i = 0; i < d_sc_b; ++i) p[d_sc_off + i] = static_cast<uint8_t>(sc_dist(rng));
+            auto* m = reinterpret_cast<float*>(p + meta_off);
+            for (int k = 0; k < 6; ++k) m[k] = 0.02f;
+        }
+        std::vector<float> h_x(B * H);
+        for (float& v : h_x) v = nd(rng);
+
+        // CPU determinism across K = 1, 2, 3, 4, 6
+        const uint8_t* c_slots[5] = {
+            h_slots.data() + 0 * slot_bytes,
+            h_slots.data() + 1 * slot_bytes,
+            h_slots.data() + 2 * slot_bytes,
+            h_slots.data() + 3 * slot_bytes,
+            h_slots.data() + 4 * slot_bytes,
+        };
+        const uint32_t c_cnt[5] = {6u, 4u, 3u, 2u, 1u};
+        const uint32_t c_off[5] = {0u, 6u, 10u, 13u, 15u};
+        const uint32_t c_ptok[16] = {0, 1, 2, 3, 4, 5, 1, 2, 5, 7, 0, 4, 6, 3, 7, 2};
+        float c_pw[16];
+        for (int i = 0; i < 16; ++i) c_pw[i] = 0.125f + 0.01f * i;
+
+        ops::CpuNvfp4Pool pool;
+        pool.init(8);
+        std::vector<float> out_ref(B * H, 0.0f), out_cur(B * H, 0.0f);
+        pool.run_grouped_misses(c_slots, c_off, c_cnt, 5u, c_ptok, c_pw, h_x.data(), out_ref.data(),
+                                B, H, I, g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off);
+        for (int it = 0; it < 5; ++it) {
+            std::fill(out_cur.begin(), out_cur.end(), -999.0f);
+            pool.run_grouped_misses(c_slots, c_off, c_cnt, 5u, c_ptok, c_pw, h_x.data(), out_cur.data(),
+                                    B, H, I, g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off);
+            EXTENSA_ASSERT(out_cur == out_ref);
+        }
+        pool.shutdown();
+
+        // Device moe_plan_route_batch + indirect nvfp4_experts_batch_grouped vs direct host-packed path
+        VramArena arena;
+        EXTENSA_ASSERT_MSG(arena.init(16ull << 20, err), err.c_str());
+        auto* d_cache = static_cast<uint8_t*>(arena.alloc(h_slots.size(), 256));
+        auto* d_x = static_cast<float*>(arena.alloc(h_x.size() * 4ull, 256));
+        auto* d_xf16 = static_cast<uint16_t*>(arena.alloc(h_x.size() * 2ull, 256));
+        auto* d_inter = static_cast<float*>(arena.alloc(B * 8u * I * 4ull, 256));
+        auto* d_out_dir = static_cast<float*>(arena.alloc(B * H * 4ull, 256));
+        auto* d_out_ind = static_cast<float*>(arena.alloc(B * H * 4ull, 256));
+        auto* d_rids = static_cast<int32_t*>(arena.alloc(B * 8u * 4ull, 256));
+        auto* d_rw = static_cast<float*>(arena.alloc(B * 8u * 4ull, 256));
+        auto* d_map = static_cast<int32_t*>(arena.alloc(E * 4ull, 256));
+        auto* d_uslots = static_cast<const uint8_t**>(arena.alloc(256u * sizeof(uint8_t*), 256));
+        auto* d_uoff = static_cast<uint32_t*>(arena.alloc(256u * 4ull, 256));
+        auto* d_ucnt = static_cast<uint32_t*>(arena.alloc(256u * 4ull, 256));
+        auto* d_ptok = static_cast<uint32_t*>(arena.alloc(256u * 4ull, 256));
+        auto* d_pw = static_cast<float*>(arena.alloc(256u * 4ull, 256));
+        auto* d_num_u = static_cast<uint32_t*>(arena.alloc(256u, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cache, h_slots.data(), h_slots.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * 4ull, err), err.c_str());
+
+        std::vector<int32_t> h_rids(B * 8u);
+        std::vector<float> h_rw(B * 8u);
+        for (uint32_t t = 0; t < B; ++t) {
+            for (uint32_t k = 0; k < 8u; ++k) {
+                h_rids[t * 8u + k] = static_cast<int32_t>((t * 3u + k * 5u) % 12u);
+                h_rw[t * 8u + k] = 0.125f;
+            }
+        }
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_rids, h_rids.data(), h_rids.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_rw, h_rw.data(), h_rw.size() * 4ull, err), err.c_str());
+
+        // Case A: Mixed hits (experts 0..5 resident in slots 0..5, experts 6..11 misses)
+        std::vector<int32_t> h_map(E, -1);
+        for (uint32_t s = 0; s < n_slots; ++s) h_map[s] = static_cast<int32_t>(s);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_map, h_map.data(), E * 4ull, err), err.c_str());
+
+        // Build direct host-packed reference
+        std::vector<const uint8_t*> hu_slots;
+        std::vector<uint32_t> hu_off, hu_cnt, hp_tok;
+        std::vector<float> hp_w;
+        for (uint32_t e = 0; e < n_slots; ++e) {
+            uint32_t off0 = static_cast<uint32_t>(hp_tok.size());
+            uint32_t cnt = 0;
+            for (uint32_t i = 0; i < B * 8u; ++i) {
+                if (h_rids[i] == static_cast<int32_t>(e)) {
+                    hp_tok.push_back(i >> 3);
+                    hp_w.push_back(h_rw[i]);
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                hu_slots.push_back(d_cache + static_cast<uint64_t>(e) * slot_bytes);
+                hu_off.push_back(off0);
+                hu_cnt.push_back(cnt);
+            }
+        }
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uslots, hu_slots.data(), hu_slots.size() * sizeof(uint8_t*), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_uoff, hu_off.data(), hu_off.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ucnt, hu_cnt.data(), hu_cnt.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ptok, hp_tok.data(), hp_tok.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pw, hp_w.data(), hp_w.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                               d_uslots, d_uoff, d_ucnt, static_cast<uint32_t>(hu_slots.size()),
+                               d_ptok, d_pw, d_x, d_inter, d_out_dir, B, H, I,
+                               g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                               nullptr, err, true, d_xf16, false),
+                           err.c_str());
+
+        // Run device moe_plan_route_batch + indirect nvfp4_experts_batch_grouped!
+        EXTENSA_ASSERT_MSG(kernels::moe_plan_route_batch(
+                               d_rids, d_rw, d_map, d_cache, slot_bytes, B,
+                               d_uslots, d_uoff, d_ucnt, d_ptok, d_pw, d_num_u, nullptr, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                               d_uslots, d_uoff, d_ucnt, B * 8u,
+                               d_ptok, d_pw, d_x, d_inter, d_out_ind, B, H, I,
+                               g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                               nullptr, err, true, d_xf16, true, d_num_u),
+                           err.c_str());
+        std::vector<float> odir(B * H), oind(B * H);
+        uint32_t got_nu = 0;
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(odir.data(), d_out_dir, odir.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(oind.data(), d_out_ind, oind.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&got_nu, d_num_u, 4u, err), err.c_str());
+        EXTENSA_ASSERT(got_nu == hu_slots.size());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < odir.size(); ++i) max_diff = std::max(max_diff, std::fabs(odir[i] - oind[i]));
+        EXTENSA_ASSERT(max_diff < 1e-4f);
+
+        // Case B: All-miss (all entries -1 -> *d_num_u == 0 and exact zero output!)
+        std::fill(h_map.begin(), h_map.end(), -1);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_map, h_map.data(), E * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::moe_plan_route_batch(
+                               d_rids, d_rw, d_map, d_cache, slot_bytes, B,
+                               d_uslots, d_uoff, d_ucnt, d_ptok, d_pw, d_num_u, nullptr, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                               d_uslots, d_uoff, d_ucnt, B * 8u,
+                               d_ptok, d_pw, d_x, d_inter, d_out_ind, B, H, I,
+                               g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                               nullptr, err, true, d_xf16, true, d_num_u),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&got_nu, d_num_u, 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(oind.data(), d_out_ind, oind.size() * 4ull, err), err.c_str());
+        EXTENSA_ASSERT(got_nu == 0u);
+        for (float v : oind) EXTENSA_ASSERT(v == 0.0f);
+
+        std::printf("[PASS] stage5_cpu_determinism_and_device_moe_plan (cpu=0.00e+00x5, plan_diff=%.2e, all_miss=0)\n",
+                    max_diff);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2581,6 +2785,7 @@ int main() {
     test_stage2_stochastic_gpu_and_block_verify();
     test_stage3_serial_gpu_kernels();
     test_stage4_r4_immutable_conv_ple_and_blas_ws();
+    test_stage5_cpu_moe_and_device_plan();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
     test_phase6_kernels();

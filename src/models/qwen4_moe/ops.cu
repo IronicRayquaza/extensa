@@ -3407,10 +3407,95 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
     return check_launch("qsa_gqa_decode_i8_gated_window", err);
 }
 
+// Stage 5B: 1-CTA x 256-thread device MoE GPU-hit planner (~2 us, zero host sync!).
+// Thread e in [0..255] owns expert e, checks layer_expert_to_slot[e], counts its routed tokens in batch*8,
+// and emits contiguous grouped metadata directly into VRAM for immediate indirect NVFP4 launch!
+__global__ void __launch_bounds__(256)
+moe_plan_route_batch_kernel(const int32_t* __restrict__ router_ids,
+                            const float* __restrict__ router_weights,
+                            const int32_t* __restrict__ layer_expert_to_slot,
+                            const uint8_t* cache_base,
+                            uint64_t slot_bytes,
+                            uint32_t batch,
+                            const uint8_t** __restrict__ out_unique_slots,
+                            uint32_t* __restrict__ out_unique_off,
+                            uint32_t* __restrict__ out_unique_cnt,
+                            uint32_t* __restrict__ out_pair_tok,
+                            float* __restrict__ out_pair_w,
+                            uint32_t* __restrict__ out_num_unique_hits) {
+    __shared__ int32_t s_ids[128];
+    __shared__ float s_w[128];
+    __shared__ uint32_t s_num_u;
+    __shared__ uint32_t s_tot_p;
+
+    const uint32_t e = threadIdx.x;
+    const uint32_t total_pairs = batch * 8u;
+    if (e < total_pairs) {
+        s_ids[e] = router_ids[e];
+        s_w[e] = router_weights[e];
+    }
+    if (e == 0u) {
+        s_num_u = 0u;
+        s_tot_p = 0u;
+    }
+    const int32_t slot = layer_expert_to_slot[e];
+    __syncthreads();
+
+    if (slot >= 0) {
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < total_pairs; ++i) {
+            if (s_ids[i] == static_cast<int32_t>(e)) ++cnt;
+        }
+        if (cnt > 0u) {
+            const uint32_t u = atomicAdd(&s_num_u, 1u);
+            uint32_t base = atomicAdd(&s_tot_p, cnt);
+            out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
+            out_unique_off[u] = base;
+            out_unique_cnt[u] = cnt;
+            for (uint32_t i = 0u; i < total_pairs; ++i) {
+                if (s_ids[i] == static_cast<int32_t>(e)) {
+                    out_pair_tok[base] = i >> 3;
+                    out_pair_w[base] = s_w[i];
+                    ++base;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (e == 0u) {
+        *out_num_unique_hits = s_num_u;
+    }
+}
+
 bool moe_router_top8(const float* logits_dev, int32_t* ids_dev, float* weights_dev,
                      void* stream, std::string& err, uint32_t batch) {
     moe_router_top8_kernel<<<batch, 32u, 0, static_cast<cudaStream_t>(stream)>>>(logits_dev, ids_dev, weights_dev);
     return check_launch("moe_router_top8", err);
+}
+
+bool moe_plan_route_batch(const int32_t* router_ids_dev,
+                          const float* router_weights_dev,
+                          const int32_t* layer_expert_to_slot_dev,
+                          const uint8_t* cache_base_dev,
+                          uint64_t slot_bytes,
+                          uint32_t batch,
+                          const uint8_t** out_unique_slots_dev,
+                          uint32_t* out_unique_off_dev,
+                          uint32_t* out_unique_cnt_dev,
+                          uint32_t* out_pair_tok_dev,
+                          float* out_pair_w_dev,
+                          uint32_t* out_num_unique_hits_dev,
+                          void* stream,
+                          std::string& err) {
+    if (batch == 0u || batch > 16u) {
+        err = "moe_plan_route_batch requires 1 <= batch <= 16";
+        return false;
+    }
+    moe_plan_route_batch_kernel<<<1u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        router_ids_dev, router_weights_dev, layer_expert_to_slot_dev, cache_base_dev, slot_bytes, batch,
+        out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev, out_pair_tok_dev, out_pair_w_dev,
+        out_num_unique_hits_dev);
+    return check_launch("moe_plan_route_batch", err);
 }
 
 bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t n,

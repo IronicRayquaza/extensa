@@ -245,6 +245,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  std::string& err,
                                  bool zero_out = true,
                                  uint16_t* x_f16_dev = nullptr,
-                                 bool x_f16_ready = false);
+                                 bool x_f16_ready = false,
+                                 const uint32_t* num_unique_dev = nullptr);
 
 }  // namespace extensa::ops

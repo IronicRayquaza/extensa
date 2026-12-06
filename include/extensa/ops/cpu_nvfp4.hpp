@@ -95,6 +95,7 @@ private:
     struct Job {
         const uint8_t* const* host_slots{nullptr};
         const float* weights{nullptr};
+        const float* x_batch_f32{nullptr};
         float* out_f32{nullptr};
         const uint8_t* single_slot{nullptr};
         float* const* batch_out_ptrs{nullptr};
@@ -121,13 +122,19 @@ private:
     void dispatch_stage(int stage);
 
     uint32_t num_threads_{0};
+    std::vector<uint32_t> worker_cpus_;
     std::vector<std::thread> workers_;
 
-    std::atomic<bool> stop_{false};
-    std::atomic<uint64_t> epoch_{0};
-    std::atomic<uint32_t> done_count_{0};
-    std::atomic<uint32_t> sleeping_{0};
-    std::atomic<uint32_t> next_work_{0};
+    // Stage 5A: Pad all hot atomics to separate 64B cache lines (zero cross-core false sharing!)
+    alignas(64) std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<uint64_t> epoch_{0};
+    alignas(64) std::atomic<uint32_t> done_count_{0};
+    alignas(64) std::atomic<uint32_t> sleeping_{0};
+    alignas(64) std::atomic<uint32_t> next_work_{0};
+    alignas(64) std::atomic<uint32_t> next_xq_{0};
+    alignas(64) std::atomic<uint32_t> xq_done_{0};
+    alignas(64) std::atomic<uint32_t> phase5_done_{0};
+    alignas(64) std::atomic<uint32_t> next_work6_{0};
     std::mutex cv_mu_;
     std::condition_variable cv_;
 

@@ -1488,8 +1488,10 @@ nvfp4_grouped_gate_up_f16_tc_kernel(const uint8_t* const* __restrict__ unique_sl
                                     uint64_t gate_scale_off,
                                     uint64_t up_data_off,
                                     uint64_t up_scale_off,
-                                    uint64_t meta_off) {
+                                    uint64_t meta_off,
+                                    const uint32_t* __restrict__ num_unique_dev = nullptr) {
     const uint32_t u_idx = blockIdx.y;
+    if (num_unique_dev && u_idx >= *num_unique_dev) return;
     const uint32_t off = unique_off[u_idx];
     const uint32_t cnt = unique_cnt[u_idx];
     if (cnt == 0) return;
@@ -1624,8 +1626,10 @@ nvfp4_grouped_down_accum_f16_tc_kernel(const uint8_t* const* __restrict__ unique
                                        uint32_t inter_size,
                                        uint64_t down_data_off,
                                        uint64_t down_scale_off,
-                                       uint64_t meta_off) {
+                                       uint64_t meta_off,
+                                       const uint32_t* __restrict__ num_unique_dev = nullptr) {
     const uint32_t u_idx = blockIdx.y;
+    if (num_unique_dev && u_idx >= *num_unique_dev) return;
     const uint32_t off = unique_off[u_idx];
     const uint32_t cnt = unique_cnt[u_idx];
     if (cnt == 0) return;
@@ -2834,7 +2838,8 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  std::string& err,
                                  bool zero_out,
                                  uint16_t* x_f16_dev,
-                                 bool x_f16_ready) {
+                                 bool x_f16_ready,
+                                 const uint32_t* num_unique_dev) {
     auto cs = static_cast<cudaStream_t>(stream);
     cudaError_t e = cudaSuccess;
     if (zero_out) {
@@ -2885,7 +2890,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
             nvfp4_grouped_gate_up_f16_tc_kernel<<<grid_gu, 128u, 0, cs>>>(
                 unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                 x_f16_dev, inter_f16, hidden_size, inter_size,
-                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
+                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev);
             e = cudaGetLastError();
             if (e != cudaSuccess) {
                 err = std::string("nvfp4_grouped_gate_up_f16_tc launch: ") + cudaGetErrorString(e);
@@ -2894,7 +2899,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
             nvfp4_grouped_down_accum_f16_tc_kernel<<<grid_d, 128u, 0, cs>>>(
                 unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
                 inter_f16, out_dev, hidden_size, inter_size,
-                down_data_off, down_scale_off, meta_off);
+                down_data_off, down_scale_off, meta_off, num_unique_dev);
             e = cudaGetLastError();
             if (e != cudaSuccess) {
                 err = std::string("nvfp4_grouped_down_accum_f16_tc launch: ") + cudaGetErrorString(e);

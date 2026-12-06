@@ -7,6 +7,8 @@
 #include <sys/mman.h>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace extensa {
 
@@ -112,12 +114,59 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
     const bool try_pin = (mem_avail == 0) || (mem_avail >= capacity_bytes + ram_headroom_bytes);
 
     if (try_pin) {
+        // Stage 5A: On large host arenas (>= 4 MiB), prefer 2 MiB THP-backed posix_memalign + madvise(MADV_HUGEPAGE)
+        // + touch + cudaHostRegister so CPU MoE gets 512x fewer dTLB misses (8,650 2 MiB pages vs 4.5M 4 KB pages)!
+        const bool disable_thp_pin = (std::getenv("EXTENSA_DISABLE_THP_PIN") != nullptr &&
+                                      std::atoi(std::getenv("EXTENSA_DISABLE_THP_PIN")) != 0);
+        if (!disable_thp_pin && capacity_bytes >= (4ull << 20)) {
+            const uint64_t aligned_cap = align_up(capacity_bytes, 2ull << 20);
+            void* p = nullptr;
+            if (::posix_memalign(&p, 2ull << 20, aligned_cap) == 0 && p != nullptr) {
+                (void) ::madvise(p, aligned_cap, MADV_HUGEPAGE);
+                // Fault 1 byte per 2 MiB stride in parallel BEFORE cudaHostRegister so Linux allocates true 2 MiB hugepages fast!
+                const uint64_t n_pages = aligned_cap >> 21;
+                const uint32_t nt = (n_pages >= 64u) ? 8u : 1u;
+                auto* bytes = static_cast<volatile uint8_t*>(p);
+                if (nt == 1u) {
+                    for (uint64_t i = 0; i < n_pages; ++i) bytes[i << 21] = 0;
+                } else {
+                    std::vector<std::thread> ts;
+                    ts.reserve(nt);
+                    for (uint32_t ti = 0; ti < nt; ++ti) {
+                        const uint64_t b0 = (n_pages * ti) / nt;
+                        const uint64_t b1 = (n_pages * (ti + 1u)) / nt;
+                        ts.emplace_back([bytes, b0, b1]() {
+                            for (uint64_t i = b0; i < b1; ++i) bytes[i << 21] = 0;
+                        });
+                    }
+                    for (auto& t : ts) t.join();
+                }
+                const unsigned int rflags = gpu_mapped ? cudaHostRegisterMapped : cudaHostRegisterDefault;
+                if (cudaHostRegister(p, aligned_cap, rflags) == cudaSuccess) {
+                    host_base_ = static_cast<uint8_t*>(p);
+                    capacity_ = aligned_cap;
+                    pinned_ = true;
+                    registered_ = true;
+                    if (gpu_mapped) {
+                        void* dp = nullptr;
+                        if (cudaHostGetDevicePointer(&dp, p, 0) == cudaSuccess) {
+                            dev_base_ = static_cast<uint8_t*>(dp);
+                        }
+                    }
+                    return true;
+                }
+                (void) cudaGetLastError();
+                std::free(p);
+            }
+        }
+
         void* p = nullptr;
         const unsigned int flags = gpu_mapped ? cudaHostAllocMapped : cudaHostAllocDefault;
         if (cudaHostAlloc(&p, capacity_bytes, flags) == cudaSuccess && p != nullptr) {
             host_base_ = static_cast<uint8_t*>(p);
             capacity_ = capacity_bytes;
             pinned_ = true;
+            registered_ = false;
             if (gpu_mapped) {
                 void* dp = nullptr;
                 if (cudaHostGetDevicePointer(&dp, p, 0) == cudaSuccess) {
@@ -143,12 +192,16 @@ bool PinnedArena::init(uint64_t capacity_bytes, bool gpu_mapped, std::string& er
     dev_base_ = nullptr;
     capacity_ = capacity_bytes;
     pinned_ = false;
+    registered_ = false;
     return true;
 }
 
 void PinnedArena::release() {
     if (host_base_ != nullptr) {
-        if (pinned_) {
+        if (registered_) {
+            (void) cudaHostUnregister(host_base_);
+            std::free(host_base_);
+        } else if (pinned_) {
             cudaFreeHost(host_base_);
         } else {
             std::free(host_base_);
@@ -158,6 +211,7 @@ void PinnedArena::release() {
     dev_base_ = nullptr;
     capacity_ = 0;
     pinned_ = false;
+    registered_ = false;
 }
 
 bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) {

@@ -287,8 +287,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_logits_ = alloc_f32(static_cast<uint64_t>(drafter_ ? kMaxVerifyWindow : 1u) * S::kVocabSize);
     d_argmax_id_ = static_cast<int32_t*>(runtime_vram_.alloc(sizeof(int32_t), 256));
 
-    // Grouped GPU MoE scratch (B <= 32, topk=8 -> max 256 pairs).
-    // Pack all 5 metadata arrays contiguously (6,144 B) for 1-copy H2D instead of 5 separate CUDA calls!
+    // Grouped GPU MoE scratch (B <= 16, topk=8 -> max 128 pairs).
+    // Pack all 5 metadata arrays contiguously (6,144 B) + Stage 5B device expert map (40 KB) & hit count!
     d_b_moe_inter_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kTopK * S::kMoeInter);
     auto* d_g_meta = static_cast<uint8_t*>(runtime_vram_.alloc(6144u, 256));
     d_g_unique_slots_ = reinterpret_cast<const uint8_t**>(d_g_meta);
@@ -296,6 +296,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_g_unique_cnt_ = reinterpret_cast<uint32_t*>(d_g_meta + 3072u);
     d_g_pair_tok_ = reinterpret_cast<uint32_t*>(d_g_meta + 4096u);
     d_g_pair_w_ = reinterpret_cast<float*>(d_g_meta + 5120u);
+    d_expert_to_slot_ = static_cast<int32_t*>(runtime_vram_.alloc(S::kTotalExperts * sizeof(int32_t), 256));
+    d_num_unique_hits_ = static_cast<uint32_t*>(runtime_vram_.alloc(sizeof(uint32_t), 256));
+    device_expert_map_dirty_ = true;
 
     // DFlash2 verify rollback buffers (Stage 4 R4: immutable GDN state + immutable conv_hist + immutable ple_hist!)
     if (drafter_) {
@@ -475,6 +478,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
                 if (old_gid >= 0) {
                     expert_to_slot_[old_gid] = -1;
                     slot_to_expert_[s] = -1;
+                    device_expert_map_dirty_ = true;
                 }
             }
             active_expert_slots_ = new_active;
@@ -855,6 +859,7 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     }
     if (!cuda_stream_sync(copy_stream_, err)) return false;
     free_slot_cursor_ = to_load;
+    device_expert_map_dirty_ = true;
     heap_rebuild();
     if (out_loaded) *out_loaded = to_load;
     return true;
@@ -1001,6 +1006,7 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
             slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
             expert_to_slot_[pp.expert_gid] = static_cast<int32_t>(pp.vram_slot);
             heap_push(pp.vram_slot);
+            device_expert_map_dirty_ = true;
         }
     }
     pending_round_promos_.clear();
@@ -1057,6 +1063,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
                 const int32_t old_exp = slot_to_expert_[victim];
                 if (old_exp >= 0) expert_to_slot_[old_exp] = -1;
                 slot_to_expert_[victim] = -1;
+                device_expert_map_dirty_ = true;
             }
         }
         if (victim < 0) break;
@@ -1716,9 +1723,30 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
     if (!cuda_event_record(ev_router_, stream_, err)) return false;
 
+    const uint32_t n_slots = active_expert_slots_;
+    uint8_t* cache_base = w_->expert_cache_vram.base();
+    const uint8_t* host_base = w_->pinned_experts.host_base();
+    const bool join_prof = (profile_ && verify_mode);
+    static const bool disable_dev_plan = (std::getenv("EXTENSA_DISABLE_DEV_PLAN") != nullptr &&
+                                          std::atoi(std::getenv("EXTENSA_DISABLE_DEV_PLAN")) != 0);
+    static const bool force_midround = (std::getenv("EXTENSA_MIDROUND_PROMO") != nullptr &&
+                                        std::atoi(std::getenv("EXTENSA_MIDROUND_PROMO")) != 0);
+    const bool use_device_plan = (!disable_dev_plan && !force_midround && verify_mode && !all_vram &&
+                                  batch <= 8u && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
+                                  free_slot_cursor_ >= n_slots && !device_expert_map_dirty_);
+
     // 2. Batched Shared Expert (overlaps with router D2H & CPU classification!)
-    //    Fused 2-kernel TC path pre-converts d_b_mixed_ -> d_x_bf16_scratch_ (FP16) ONCE
-    //    so nvfp4_experts_batch_grouped reuses the exact same FP16 activations with ZERO extra conversion!
+    //    Stage 5B: When use_device_plan is active, moe_plan_route_batch + nvfp4_experts_batch_grouped
+    //    launch IMMEDIATELY on stream_ right behind shared_expert with ZERO host ev_router_ sync!
+    if (use_device_plan) {
+        if (!kernels::moe_plan_route_batch(d_b_router_ids_, d_b_router_weights_,
+                                           d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                                           cache_base, S::kExpertSlotBytes, batch,
+                                           d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                                           d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
+            return false;
+        }
+    }
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = std::min<uint32_t>(8u, batch - off);
         if (!ops::shared_expert_fused_fp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
@@ -1731,27 +1759,43 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             return false;
         }
     }
-
-    if (!cuda_event_sync(ev_router_, err)) return false;
-    const bool join_prof = (profile_ && verify_mode);
-    const auto t_rtr_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-
-    // Drain completed inter-round and legacy ring promotions
-    if (!drain_round_promotions(/*blocking=*/false, err)) return false;
-    for (auto& ps : promo_ring_) {
-        if (ps.active && cuda_event_query_ready(ps.ev_done)) {
-            if (ps.vram_slot < active_expert_slots_) {
-                slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
-                expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
-                heap_push(ps.vram_slot);
-            }
-            ps.active = false;
+    if (use_device_plan) {
+        if (!ops::nvfp4_experts_batch_grouped(d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                                              batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                                              d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                                              batch, S::kHiddenSize, S::kMoeInter,
+                                              S::kGateDataOff, S::kGateScaleOff,
+                                              S::kUpDataOff, S::kUpScaleOff,
+                                              S::kDownDataOff, S::kDownScaleOff,
+                                              S::kMetaOff, stream_, err, /*zero_out=*/true,
+                                              /*x_f16_dev=*/d_x_bf16_scratch_,
+                                              /*x_f16_ready=*/true,
+                                              /*num_unique_dev=*/d_num_unique_hits_)) {
+            return false;
+        }
+        if (join_prof) {
+            if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
         }
     }
 
-    const uint32_t n_slots = active_expert_slots_;
-    uint8_t* cache_base = w_->expert_cache_vram.base();
-    const uint8_t* host_base = w_->pinned_experts.host_base();
+    if (!cuda_event_sync(ev_router_, err)) return false;
+    const auto t_rtr_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    // Drain completed inter-round and legacy ring promotions (when not frozen by use_device_plan)
+    if (!use_device_plan) {
+        if (!drain_round_promotions(/*blocking=*/false, err)) return false;
+        for (auto& ps : promo_ring_) {
+            if (ps.active && cuda_event_query_ready(ps.ev_done)) {
+                if (ps.vram_slot < active_expert_slots_) {
+                    slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
+                    expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
+                    heap_push(ps.vram_slot);
+                    device_expert_map_dirty_ = true;
+                }
+                ps.active = false;
+            }
+        }
+    }
 
     // 3. Group BOTH VRAM hits (GPU) AND host misses (CPU) by unique expert ID using zero-heap stack arrays!
     uint8_t tok_has_miss[kMaxPrefillBatch]{};
@@ -1813,40 +1857,44 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         tok_has_miss[t] = n_miss > 0 ? 1 : 0;
     }
 
-    // Launch grouped GPU hits IMMEDIATELY (Blackwell Tensor Core grouped NVFP4!)
+    // Launch grouped GPU hits IMMEDIATELY (skipped when Stage 5B device moe_plan already launched them!)
     uint32_t total_hit_pairs = 0;
-    for (uint32_t u = 0; u < num_unique_hits; ++u) {
-        const uint32_t e = active_hit_exps[u];
-        const uint32_t gid = layer_idx * S::kNumExperts + e;
-        const int32_t slot = expert_to_slot_[gid];
-        h_g_unique_slots_[u] = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
-        h_g_unique_off_[u] = total_hit_pairs;
-        const uint32_t cnt = hit_cnt[e];
-        h_g_unique_cnt_[u] = cnt;
-        for (uint32_t i = 0; i < cnt; ++i) {
-            h_g_pair_tok_[total_hit_pairs] = hit_tok[e][i];
-            h_g_pair_w_[total_hit_pairs] = hit_w[e][i];
-            ++total_hit_pairs;
+    if (!use_device_plan) {
+        for (uint32_t u = 0; u < num_unique_hits; ++u) {
+            const uint32_t e = active_hit_exps[u];
+            const uint32_t gid = layer_idx * S::kNumExperts + e;
+            const int32_t slot = expert_to_slot_[gid];
+            h_g_unique_slots_[u] = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
+            h_g_unique_off_[u] = total_hit_pairs;
+            const uint32_t cnt = hit_cnt[e];
+            h_g_unique_cnt_[u] = cnt;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                h_g_pair_tok_[total_hit_pairs] = hit_tok[e][i];
+                h_g_pair_w_[total_hit_pairs] = hit_w[e][i];
+                ++total_hit_pairs;
+            }
         }
-    }
 
-    if (num_unique_hits > 0) {
-        // Single contiguous 6 KB H2D copy for all 5 grouped metadata arrays (replaces 5 separate CUDA calls!)
-        if (!cuda_copy_h2d_async(d_g_unique_slots_, h_g_unique_slots_, 6144u, stream_, err)) return false;
-        if (!ops::nvfp4_experts_batch_grouped(d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, num_unique_hits,
-                                              d_g_pair_tok_, d_g_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
-                                              batch, S::kHiddenSize, S::kMoeInter,
-                                              S::kGateDataOff, S::kGateScaleOff,
-                                              S::kUpDataOff, S::kUpScaleOff,
-                                              S::kDownDataOff, S::kDownScaleOff,
-                                              S::kMetaOff, stream_, err, /*zero_out=*/true,
-                                              /*x_f16_dev=*/d_x_bf16_scratch_,
-                                              /*x_f16_ready=*/true)) {
-            return false;
+        if (num_unique_hits > 0) {
+            // Single contiguous 6 KB H2D copy for all 5 grouped metadata arrays (replaces 5 separate CUDA calls!)
+            if (!cuda_copy_h2d_async(d_g_unique_slots_, h_g_unique_slots_, 6144u, stream_, err)) return false;
+            if (!ops::nvfp4_experts_batch_grouped(d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, num_unique_hits,
+                                                  d_g_pair_tok_, d_g_pair_w_, d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                                                  batch, S::kHiddenSize, S::kMoeInter,
+                                                  S::kGateDataOff, S::kGateScaleOff,
+                                                  S::kUpDataOff, S::kUpScaleOff,
+                                                  S::kDownDataOff, S::kDownScaleOff,
+                                                  S::kMetaOff, stream_, err, /*zero_out=*/true,
+                                                  /*x_f16_dev=*/d_x_bf16_scratch_,
+                                                  /*x_f16_ready=*/true)) {
+                return false;
+            }
         }
-    }
-    if (join_prof) {
-        if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
+        if (join_prof) {
+            if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
+        }
+    } else if (join_prof) {
+        for (uint32_t u = 0; u < num_unique_hits; ++u) total_hit_pairs += hit_cnt[active_hit_exps[u]];
     }
 
     // 4. Execute ALL unique missed experts on P+E AVX-VNNI CPU pool in parallel with GPU hits!
@@ -1961,8 +2009,6 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     // 6. Stage 4 C1+C5: Defer full-cache verify promotions to idle-DDR5 round boundary (overlaps lm_head + draft!)
     if (num_unique_misses > 0 && n_slots >= S::kTopK) {
         const bool cache_full = (free_slot_cursor_ >= n_slots);
-        static const bool force_midround = (std::getenv("EXTENSA_MIDROUND_PROMO") != nullptr &&
-                                            std::atoi(std::getenv("EXTENSA_MIDROUND_PROMO")) != 0);
         if (cache_full && verify_mode && !force_midround) {
             // Pick the highest-LRFU qualifying miss in this layer that beats the global min-heap!
             const float thresh = heap_min_score() * 1.05f;
@@ -2042,6 +2088,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 const int32_t old_exp = slot_to_expert_[victim];
                 if (old_exp >= 0) expert_to_slot_[old_exp] = -1;
                 slot_to_expert_[victim] = -1;
+                device_expert_map_dirty_ = true;
                 if (!cuda_event_record(free_ps->ev_wait, stream_, err)) return false;
                 if (!cuda_stream_wait_event(copy_stream_, free_ps->ev_wait, err)) return false;
                 const uint8_t* src_host = host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
@@ -2087,6 +2134,34 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
     if (!drain_round_promotions(/*blocking=*/verify_mode, err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
+    // Stage 5B: Sync 40 KB expert_to_slot_ mirror to GPU ONCE per round when frozen mid-round!
+    if (verify_mode && free_slot_cursor_ >= active_expert_slots_ && d_expert_to_slot_ != nullptr) {
+        bool any_ring = false;
+        for (const auto& ps : promo_ring_) {
+            if (ps.active) { any_ring = true; break; }
+        }
+        if (any_ring) {
+            if (!cuda_stream_sync(copy_stream_, err)) return false;
+            for (auto& ps : promo_ring_) {
+                if (ps.active) {
+                    if (ps.vram_slot < active_expert_slots_) {
+                        slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
+                        expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
+                        heap_push(ps.vram_slot);
+                        device_expert_map_dirty_ = true;
+                    }
+                    ps.active = false;
+                }
+            }
+        }
+        if (device_expert_map_dirty_) {
+            if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
+                                     S::kTotalExperts * sizeof(int32_t), stream_, err)) {
+                return false;
+            }
+            device_expert_map_dirty_ = false;
+        }
+    }
     const float eps = w_->config.rms_norm_eps;
     const int32_t base_pos = pos_;
 
@@ -3335,6 +3410,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             (void) borrowed_occupied;
         }
 
+        device_expert_map_dirty_ = true;
         heap_rebuild();
         return cuda_stream_sync(copy_stream_, rerr);
     };

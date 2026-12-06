@@ -462,6 +462,25 @@ bool moe_router_top8(const float* logits_dev,
                      std::string& err,
                      uint32_t batch = 1);
 
+// Stage 5B: Device-side MoE GPU-hit route planner (1 CTA x 256 threads, ~2 us, ZERO host sync!).
+// Reads router_ids[batch, 8], router_weights[batch, 8], and layer_expert_to_slot[256] directly in VRAM,
+// and populates grouped GPU hit metadata + *out_num_unique_hits_dev so nvfp4_experts_batch_grouped
+// launches immediately behind shared_expert with zero ev_router_ host round-trip!
+bool moe_plan_route_batch(const int32_t* router_ids_dev,
+                          const float* router_weights_dev,
+                          const int32_t* layer_expert_to_slot_dev,
+                          const uint8_t* cache_base_dev,
+                          uint64_t slot_bytes,
+                          uint32_t batch,
+                          const uint8_t** out_unique_slots_dev,
+                          uint32_t* out_unique_off_dev,
+                          uint32_t* out_unique_cnt_dev,
+                          uint32_t* out_pair_tok_dev,
+                          float* out_pair_w_dev,
+                          uint32_t* out_num_unique_hits_dev,
+                          void* stream,
+                          std::string& err);
+
 // Shared expert SwiGLU: inter[i] = silu(gate[i]) * up[i].
 bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t n, void* stream, std::string& err);
 

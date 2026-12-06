@@ -71,12 +71,14 @@ public:
     uint8_t* dev_base() const { return dev_base_; }
     uint64_t capacity() const { return capacity_; }
     bool is_pinned() const { return pinned_; }
+    bool is_thp_registered() const { return registered_; }
 
 private:
     uint8_t* host_base_{nullptr};
     uint8_t* dev_base_{nullptr};
     uint64_t capacity_{0};
     bool pinned_{false};
+    bool registered_{false};
 };
 
 struct HostMemInfo {
