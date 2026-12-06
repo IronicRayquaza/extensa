@@ -56,10 +56,29 @@ struct DFlash2LayerWeights {
 //   - 5-layer sliding-window BF16 KV ring (~10.3 MiB VRAM)
 //   - Rank-256 selector codebooks kept in host RAM (0 MiB VRAM; reads ~60 KB/round in ~20 us!)
 struct DraftPosDist {
-    static constexpr uint32_t kMaxK = 16u;
+    static constexpr uint32_t kMaxK = 64u;
     int32_t ids[kMaxK]{};
     float probs[kMaxK]{};
+    int32_t raw_ids[kMaxK]{};
+    float raw_scores[kMaxK]{};
     uint32_t count{0};
+    uint32_t raw_count{0};
+    float entropy{0.0f};
+    uint32_t pad{0};
+};
+
+struct alignas(16) DraftStochParams {
+    uint64_t seed{42ull};
+    int32_t base_pos{0};
+    float target_temp{0.7f};
+    float top_p{0.95f};
+    uint32_t eff_k{40u};
+    float rep_penalty{1.0f};
+    uint32_t n_pen{0u};
+    float beta_low_h{0.75f};
+    float beta_high_h{0.85f};
+    float fixed_mult{0.0f};  // > 0 overrides adaptive beta_low_h/beta_high_h
+    uint32_t pad[5]{};
 };
 
 class DFlash2Drafter {
@@ -109,7 +128,18 @@ public:
                DraftPosDist* out_dists = nullptr,
                float draft_temp = 0.0f,
                float draft_top_p = 1.0f,
-               uint64_t draft_seed = 42ull);
+               uint64_t draft_seed = 42ull,
+               uint32_t target_top_k = 40u,
+               float rep_penalty = 1.0f,
+               const int32_t* pen_ids_dev = nullptr,
+               const uint32_t* pen_counts_dev = nullptr,
+               uint32_t n_pen = 0u,
+               float beta_low_h = 0.75f,
+               float beta_high_h = 0.85f,
+               float fixed_mult = 0.0f,
+               bool* out_gpu_stoch_used = nullptr);
+
+    const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
 
     // Save/restore the compact ~10.3 MiB KV ring for server prefix-caching checkpoints.
     bool save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const;
@@ -143,6 +173,9 @@ private:
         const void* logits{nullptr};
         const void* stream{nullptr};
         bool gpu_sel{false};
+        bool stochastic{false};
+        const void* pen_ids{nullptr};
+        const void* pen_counts{nullptr};
     };
 
     DFlash2Config cfg_{};
@@ -196,8 +229,11 @@ private:
     float* d_up_{nullptr};           // [block, ff]
     float* d_mlp_h_{nullptr};        // [block, ff]
     float* d_sel_h_out_{nullptr};    // [block, rank]
-    int32_t* d_cand_ids_{nullptr};   // [block, top_k]
-    float* d_cand_lp_{nullptr};      // [block, top_k]
+    int32_t* d_cand_ids_{nullptr};   // [block, 64]
+    float* d_cand_lp_{nullptr};      // [block, 64]
+    float* d_cand_lse_{nullptr};     // [block]
+    DraftStochParams* d_stoch_params_{nullptr};
+    DraftPosDist* d_draft_dists_{nullptr};  // [16]
     float* d_topk_scratch_{nullptr}; // 2-stage shared-memory topk_logprobs scratch (~160 KB)
 
     // Small pinned host staging for async D2H/H2D
@@ -205,7 +241,9 @@ private:
     uint16_t* h_emb_{nullptr};
     int32_t* h_cand_ids_{nullptr};
     float* h_cand_lp_{nullptr};
+    float* h_cand_lse_{nullptr};
     float* h_sel_h_{nullptr};
+    DraftStochParams* h_stoch_params_{nullptr};
     int32_t* h_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* d_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* h_supp_ids_{nullptr};     // [kMaxSuppTokens]
@@ -341,9 +379,10 @@ bool topk_logprobs(const float* logits_dev,
                    uint32_t sp_count = 0,
                    const int32_t* sp_ids_dev = nullptr,
                    const uint32_t* sp_count_dev = nullptr,
-                   uint32_t total_vocab = 0);
+                   uint32_t total_vocab = 0,
+                   float* out_lse_dev = nullptr);
 
-// GPU lazy rank-256 bilinear candidate path selector (1 block x 256 threads):
+// GPU lazy rank-256 bilinear candidate path selector (1 block x 512 threads):
 // Reads ONLY the ~119 needed BF16 rows (~60.9 KB) from GPU-mapped pinned host codebooks inside draft_graph_exec_!
 bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
                                 const float* cand_lp_dev,
@@ -357,6 +396,30 @@ bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
                                 uint32_t vocab_size,
                                 int32_t* out_tokens_dev,
                                 float* out_probs_dev,
+                                void* stream,
+                                std::string& err);
+
+// GPU stochastic rank-256 bilinear candidate path sampler (1 block x 512 threads, zero graph recapture!):
+// Computes top-16 bilinear dots + tail widening (up to 64), applies exact raw-logit repetition penalty
+// (cand_lp + cand_lse), entropy-adaptive draft temperature + top-p, writes DraftPosDist to VRAM,
+// samples via Philox4x32-10, and emits AdaEDL entropy acceptance proxy in out_probs_dev.
+bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
+                                const float* cand_lp_dev,
+                                const float* cand_lse_dev,
+                                const float* sel_h_dev,
+                                const uint16_t* pred_cb_dev,
+                                const uint16_t* succ_cb_dev,
+                                const int32_t* anchor_tok_dev,
+                                const DraftStochParams* stoch_params_dev,
+                                const int32_t* pen_ids_dev,
+                                const uint32_t* pen_counts_dev,
+                                uint32_t n_pos,
+                                uint32_t cand_stride,
+                                uint32_t rank,
+                                uint32_t vocab_size,
+                                int32_t* out_tokens_dev,
+                                float* out_probs_dev,
+                                DraftPosDist* out_dists_dev,
                                 void* stream,
                                 std::string& err);
 

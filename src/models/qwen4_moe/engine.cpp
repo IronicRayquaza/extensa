@@ -283,6 +283,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
         d_verify_gdn_gate_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads);
         d_verify_gdn_beta_ = alloc_f32(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads);
         d_verify_argmax_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(kMaxVerifyWindow * sizeof(int32_t), 256));
+        d_verify_res_ = static_cast<kernels::VerifyAcceptResult*>(runtime_vram_.alloc(sizeof(kernels::VerifyAcceptResult), 256));
+        d_verify_draft_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(kMaxDraftRows * sizeof(int32_t), 256));
+        d_pen_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(16384ull * sizeof(int32_t), 256));
+        d_pen_counts_ = static_cast<uint32_t*>(runtime_vram_.alloc(16384ull * sizeof(uint32_t), 256));
     } else {
         small_snap_stride_bytes_ = 0;
         d_verify_small_snaps_.fill(nullptr);
@@ -290,6 +294,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
         d_verify_gdn_gate_ = nullptr;
         d_verify_gdn_beta_ = nullptr;
         d_verify_argmax_ids_ = nullptr;
+        d_verify_res_ = nullptr;
+        d_verify_draft_ids_ = nullptr;
+        d_pen_ids_ = nullptr;
+        d_pen_counts_ = nullptr;
     }
 
     // Batched prefill scratch (32 MiB cuBLAS BF16 weight buffer + B=32 activations)
@@ -340,7 +348,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights, uint32_t max_ctx, std::string& err
     h_g_unique_cnt_ = reinterpret_cast<uint32_t*>(hb + 52224);                          // +3072 (1024 B)
     h_g_pair_tok_ = reinterpret_cast<uint32_t*>(hb + 53248);                            // +4096 (1024 B)
     h_g_pair_w_ = reinterpret_cast<float*>(hb + 54272);                                 // +5120 (1024 B)
-    h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 32 B
+    h_verify_res_ = reinterpret_cast<kernels::VerifyAcceptResult*>(hb + 61184);          // 256 B
+    h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 64 B
+    h_verify_draft_ids_ = reinterpret_cast<int32_t*>(hb + 61568);                       // 64 B
     h_kv_page_ptrs_ = reinterpret_cast<uint8_t**>(hb + 61696);                          // up to 480 page ptrs (3840 B)
     h_b_ple_fp8_ = hb + 65536;                                                          // 64 KB
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
@@ -555,6 +565,10 @@ bool Qwen4Engine::reset(std::string& err) {
     prev_tok2_ = -1;
     draft_oov_rej_ = 0;
     draft_oov_rounds_ = 0;
+    stoch_beta_ema_[0].fill(0.0f);
+    stoch_beta_ema_[1].fill(0.0f);
+    stoch_beta_low_ = 0.45f;
+    stoch_beta_high_ = 0.45f;
     history_tokens_.clear();
     ngram_clear();
     if (!release_kv_pages(err)) return false;
@@ -687,6 +701,10 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     }
     draft_oov_rej_ = 0;
     draft_oov_rounds_ = 0;
+    stoch_beta_ema_[0].fill(0.0f);
+    stoch_beta_ema_[1].fill(0.0f);
+    stoch_beta_low_ = 0.45f;
+    stoch_beta_high_ = 0.45f;
     for (uint32_t p = 0; p < cp.kv_pages; ++p) {
         if (kv_pages_[p].in_vram) {
             if (!cuda_copy_h2d_async(kv_pages_[p].dev_ptr, cp.kv_page_data[p].data(), KV::kPageBytes, stream_, err))
@@ -2213,32 +2231,80 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
 
     DraftPosDist draft_dists[kMaxDraftRows]{};
     bool has_stochastic_draft = false;
+    bool gpu_stoch_used = false;
+    const bool has_rep_pen = (params.repetition_penalty != 1.0f);
+
+    // Pre-prepare sorted unique recent-token penalty counts ONCE for both draft q alignment and target p!
+    std::vector<int32_t> base_pen_ids;
+    std::vector<uint32_t> base_pen_counts;
+    bool base_pen_on_gpu = false;
+    constexpr size_t kMaxGpuPenUnique = 16384u;
+    if (has_rep_pen && !recent_tokens.empty()) {
+        std::vector<int32_t> sorted_rec;
+        sorted_rec.reserve(recent_tokens.size());
+        for (int32_t t : recent_tokens) {
+            if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) sorted_rec.push_back(t);
+        }
+        std::sort(sorted_rec.begin(), sorted_rec.end());
+        base_pen_ids.reserve(sorted_rec.size() + kMaxDraftRows);
+        base_pen_counts.reserve(sorted_rec.size() + kMaxDraftRows);
+        for (size_t i = 0; i < sorted_rec.size();) {
+            const int32_t tok = sorted_rec[i];
+            uint32_t cnt = 1u;
+            while (i + cnt < sorted_rec.size() && sorted_rec[i + cnt] == tok) ++cnt;
+            base_pen_ids.push_back(tok);
+            base_pen_counts.push_back(cnt);
+            i += cnt;
+        }
+        if (d_pen_ids_ && d_pen_counts_ && base_pen_ids.size() <= kMaxGpuPenUnique && !base_pen_ids.empty()) {
+            if (!cuda_copy_h2d_async(d_pen_ids_, base_pen_ids.data(), base_pen_ids.size() * sizeof(int32_t), stream_, err))
+                return false;
+            if (!cuda_copy_h2d_async(d_pen_counts_, base_pen_counts.data(), base_pen_counts.size() * sizeof(uint32_t), stream_, err))
+                return false;
+            base_pen_on_gpu = true;
+        }
+    }
+
     if (!ngram_hit) {
         // Parallel DFlash2 draft (produces B-1 = 7 draft proposals + calibrated token probabilities).
-        // When temperature > 0, uses exact stochastic draft sampling q(·; T, top_p) for lossless
-        // Leviathan-Chen rejection sampling min(1, p/q) -> dramatically higher T=0.7 chat speed!
+        // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
+        // for lossless Leviathan-Chen / Block Verification rejection sampling!
         bool use_stoch = (params.temperature > 0.0f);
         if (const char* env_s = std::getenv("EXTENSA_STOCH_DRAFT")) {
             use_stoch = (std::atoi(env_s) != 0) && (params.temperature > 0.0f);
         }
-        // Cooler draft temperature (0.45 * T) preserves parallel block-diffusion prefix coherence on code
-        // while still lifting uncertain prose acceptance via exact Leviathan-Chen min(1, p/q)!
-        const float draft_t = use_stoch ? (0.45f * params.temperature) : 0.0f;
+        float fixed_mult = 0.0f;
+        if (const char* env_m = std::getenv("EXTENSA_DRAFT_T_MULT")) {
+            fixed_mult = static_cast<float>(std::atof(env_m));
+        }
+        const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
+                                          ? static_cast<uint32_t>(params.top_k)
+                                          : 64u;
+        const float draft_t = use_stoch ? params.temperature : 0.0f;
         const auto t_d0 = Clock::now();
         if (!drafter_->draft(anchor_tok, pos_, *w_, d_logits_, stream_, draft_ids, err, draft_probs,
                              use_stoch ? draft_dists : nullptr,
                              draft_t,
                              use_stoch ? params.top_p : 1.0f,
-                             params.seed)) {
+                             params.seed,
+                             target_top_k,
+                             has_rep_pen ? params.repetition_penalty : 1.0f,
+                             base_pen_on_gpu ? d_pen_ids_ : nullptr,
+                             base_pen_on_gpu ? d_pen_counts_ : nullptr,
+                             base_pen_on_gpu ? static_cast<uint32_t>(base_pen_ids.size()) : 0u,
+                             stoch_beta_low_,
+                             stoch_beta_high_,
+                             fixed_mult,
+                             &gpu_stoch_used)) {
             return false;
         }
         has_stochastic_draft = use_stoch;
         stats_.prof_dflash_draft_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
 
         // Adaptive Verify Window W in [3..max_V]:
-        //   - DFlash2's draft_probs[p] are unconditioned marginals before the bilinear selector bonus,
-        //     so use a calibrated cutoff (cum < 0.015 or per-token < 0.14): full W=8 on code/math/JSON,
-        //     trimming to W=3..5 only on genuinely uncertain branching tokens!
+        //   - For greedy (T=0): uses unary marginal probability cutoff (cum < 0.015 or pr < 0.14).
+        //   - For stochastic (T>0): draft_probs[p] is the pre-draw AdaEDL entropy acceptance proxy
+        //     (NEVER premature T=1 sampled-token chopping!), keeping full W on calibrated T=0.7 streams!
         if (max_V > 3u) {
             float cum = 1.0f;
             uint32_t adapt_V = 1u;
@@ -2267,7 +2333,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const size_t base_hist_size = history_tokens_.size();
 
     // 3. Exact V-token target verification pass (single lm_head weight read for all V rows!)
-    const bool has_rep_pen = (params.repetition_penalty != 1.0f);
     const bool is_greedy = (params.temperature <= 0.0f && !has_rep_pen);
     const auto t_v0 = Clock::now();
     if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy)) return false;
@@ -2276,24 +2341,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // Eliminates the 8 MB pageable logits D2H even when repetition_penalty != 1.0f!
     bool gpu_rep_pen_applied = false;
     if (has_rep_pen) {
-        std::vector<int32_t> sorted_rec;
-        sorted_rec.reserve(recent_tokens.size());
-        for (int32_t t : recent_tokens) {
-            if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) sorted_rec.push_back(t);
-        }
-        std::sort(sorted_rec.begin(), sorted_rec.end());
-        std::vector<int32_t> pen_ids;
-        std::vector<uint32_t> pen_counts;
-        pen_ids.reserve(sorted_rec.size() + n_draft_verify);
-        pen_counts.reserve(sorted_rec.size() + n_draft_verify);
-        for (size_t i = 0; i < sorted_rec.size();) {
-            const int32_t tok = sorted_rec[i];
-            uint32_t cnt = 1u;
-            while (i + cnt < sorted_rec.size() && sorted_rec[i + cnt] == tok) ++cnt;
-            pen_ids.push_back(tok);
-            pen_counts.push_back(cnt);
-            i += cnt;
-        }
+        std::vector<int32_t> pen_ids = base_pen_ids;
+        std::vector<uint32_t> pen_counts = base_pen_counts;
         const size_t base_unique = pen_ids.size();
         for (uint32_t j = 0; j < n_draft_verify; ++j) {
             const int32_t d = draft_ids[j];
@@ -2309,7 +2358,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 pen_counts.push_back(0u);
             }
         }
-        constexpr size_t kMaxGpuPenUnique = static_cast<size_t>(kMaxPrefillBatch) * S::kQsaKvDim;  // 16,384
         if (pen_ids.size() <= kMaxGpuPenUnique) {
             if (!pen_ids.empty()) {
                 auto* d_pen_ids = reinterpret_cast<int32_t*>(d_b_tmp512_);
@@ -2358,149 +2406,205 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             bonus_tok = h_verify_argmax_ids_[n_draft_verify];
         }
     } else {
-        // Exact lossless speculative rejection sampling for deterministic point-mass drafter q(d)=1:
-        // Fast GPU top-K path (SPEC-09 B): extracts top-K on GPU (<= 4 KB D2H instead of 8 MB pageable D2H + CPU sort!)
         const uint32_t eff_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                    ? static_cast<uint32_t>(params.top_k)
                                    : 64u;
         const bool use_gpu_topk = (params.temperature > 0.0f && (!has_rep_pen || gpu_rep_pen_applied) && eff_k <= 64u);
+        const bool use_gpu_accept = use_gpu_topk && d_verify_res_ && d_verify_draft_ids_ &&
+                                    (!has_stochastic_draft || gpu_stoch_used);
 
-        std::vector<int32_t> gpu_top_ids;
-        std::vector<float> gpu_top_vals;
-        std::vector<float> all_logits;
-        if (use_gpu_topk) {
+        if (use_gpu_accept) {
+            // Stage 2: 100% GPU-resident target top-K + exact Block/Token Verification (96 B pinned D2H, ZERO bounce copies!)
             auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
             auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
             if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
                                          stream_, err)) {
                 return false;
             }
-            gpu_top_ids.resize(static_cast<size_t>(V) * eff_k);
-            gpu_top_vals.resize(static_cast<size_t>(V) * eff_k);
-            if (!cuda_copy_d2h_async(gpu_top_ids.data(), d_tk_ids, gpu_top_ids.size() * sizeof(int32_t), stream_, err))
-                return false;
-            if (!cuda_copy_d2h_async(gpu_top_vals.data(), d_tk_vals, gpu_top_vals.size() * sizeof(float), stream_, err))
-                return false;
-            if (!cuda_stream_sync(stream_, err)) return false;
-        } else {
-            all_logits.resize(static_cast<size_t>(V) * S::kVocabSize);
-            if (!cuda_copy_d2h_async(all_logits.data(), d_logits_, all_logits.size() * sizeof(float), stream_, err))
-                return false;
-            if (!cuda_stream_sync(stream_, err)) return false;
-        }
-
-        std::vector<int32_t> cur_recent = recent_tokens;
-        auto build_dist = [&](uint32_t r, std::vector<std::pair<float, int32_t>>& dist_out) {
-            if (use_gpu_topk) {
-                dist_out.resize(eff_k);
-                const size_t base = static_cast<size_t>(r) * eff_k;
-                for (uint32_t i = 0; i < eff_k; ++i) {
-                    dist_out[i] = {gpu_top_vals[base + i], gpu_top_ids[base + i]};
+            if (n_draft_verify > 0u) {
+                std::memcpy(h_verify_draft_ids_, draft_ids, n_draft_verify * sizeof(int32_t));
+                if (!cuda_copy_h2d_async(d_verify_draft_ids_, h_verify_draft_ids_,
+                                         n_draft_verify * sizeof(int32_t), stream_, err)) {
+                    return false;
                 }
-            } else {
-                float* lr = all_logits.data() + static_cast<size_t>(r) * S::kVocabSize;
-                if (has_rep_pen && !gpu_rep_pen_applied) {
-                    const float rp = params.repetition_penalty;
-                    for (int32_t t : cur_recent) {
-                        if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
-                            lr[t] = (lr[t] > 0.0f) ? (lr[t] / rp) : (lr[t] * rp);
-                        }
+            }
+            bool use_block_verify = true;
+            if (const char* env_bv = std::getenv("EXTENSA_BLOCK_VERIFY")) {
+                use_block_verify = (std::atoi(env_bv) != 0);
+            }
+            if (!kernels::verify_accept_stochastic_batch(
+                    d_tk_ids, d_tk_vals, V, eff_k, d_verify_draft_ids_,
+                    (has_stochastic_draft && gpu_stoch_used) ? drafter_->draft_dists_dev() : nullptr,
+                    has_stochastic_draft, use_block_verify,
+                    params.temperature, params.top_p, params.seed, base_pos,
+                    S::kEosTokenId, S::kEotTokenId, d_verify_res_, stream_, err)) {
+                return false;
+            }
+            if (!cuda_copy_d2h_async(h_verify_res_, d_verify_res_, sizeof(kernels::VerifyAcceptResult), stream_, err)) {
+                return false;
+            }
+            if (!cuda_stream_sync(stream_, err)) return false;
+
+            matched_drafts = h_verify_res_->matched_drafts;
+            bonus_tok = h_verify_res_->bonus_tok;
+
+            // Optional causal 6-grid EMA adaptation for high-H tokens (EXTENSA_STOCH_EMA=1);
+            // default keeps calibrated 0.45*T which empirically maximizes AL/ms on RTX 5060 MoE!
+            bool enable_ema = false;
+            if (const char* env_ema = std::getenv("EXTENSA_STOCH_EMA")) enable_ema = (std::atoi(env_ema) != 0);
+            if (enable_ema && h_verify_res_->has_ov_grid && h_verify_res_->pos0_entropy >= 1.2f) {
+                static constexpr float kBetaGrid[6] = {0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f};
+                auto& ema = stoch_beta_ema_[1];
+                float best_v = -1.0f;
+                uint32_t best_m = 3u;
+                for (uint32_t m = 0u; m < 6u; ++m) {
+                    const float ov = h_verify_res_->ov_grid[m];
+                    ema[m] = (ema[m] <= 0.0f) ? ov : (0.92f * ema[m] + 0.08f * ov);
+                    if (ema[m] > best_v) {
+                        best_v = ema[m];
+                        best_m = m;
                     }
                 }
-                if (params.temperature <= 0.0f) {
-                    const int32_t best = static_cast<int32_t>(std::max_element(lr, lr + S::kVocabSize) - lr);
-                    dist_out = {{1.0f, best}};
-                    return;
+                stoch_beta_high_ = kBetaGrid[best_m];
+            }
+        } else {
+            // Host fallback (CPU selector, top_k > 64, or >16K unique recent tokens)
+            std::vector<int32_t> gpu_top_ids;
+            std::vector<float> gpu_top_vals;
+            std::vector<float> all_logits;
+            if (use_gpu_topk) {
+                auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
+                auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
+                if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
+                                             stream_, err)) {
+                    return false;
                 }
-                dist_out.clear();
-                dist_out.reserve(S::kVocabSize);
-                for (uint32_t i = 0; i < S::kVocabSize; ++i) dist_out.emplace_back(lr[i], static_cast<int32_t>(i));
-                std::nth_element(dist_out.begin(), dist_out.begin() + eff_k, dist_out.end(),
-                                 [](const auto& a, const auto& b) { return a.first > b.first; });
-                dist_out.resize(eff_k);
-                std::sort(dist_out.begin(), dist_out.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
-            }
-            const float inv_t = 1.0f / params.temperature;
-            const float ml = dist_out[0].first;
-            float sum = 0.0f;
-            for (auto& pr : dist_out) {
-                pr.first = std::exp((pr.first - ml) * inv_t);
-                sum += pr.first;
-            }
-            for (auto& pr : dist_out) pr.first /= sum;
-            if (params.top_p < 1.0f) {
-                float cum = 0.0f;
-                uint32_t cut = eff_k;
-                for (uint32_t i = 0; i < eff_k; ++i) {
-                    cum += dist_out[i].first;
-                    if (cum >= params.top_p) { cut = i + 1u; break; }
-                }
-                dist_out.resize(cut);
-                float nsum = 0.0f;
-                for (const auto& pr : dist_out) nsum += pr.first;
-                for (auto& pr : dist_out) pr.first /= nsum;
-            }
-        };
-
-        // SPEC-09 §3.2.3: Exact lossless Leviathan-Chen rejection sampling with deterministic Philox4x32-10 draws!
-        //   - Stochastic DFlash2 draft q(·): accept prob = min(1, p(d)/q(d)), residual = norm(max(0, p(x) - q(x))).
-        //   - Point-mass n-gram draft q(d)=1: accept prob = p(d), residual = p with d removed.
-        auto lookup_q = [&](uint32_t r, int32_t tok_id) -> float {
-            if (!has_stochastic_draft) return (tok_id == draft_ids[r]) ? 1.0f : 0.0f;
-            const auto& qd = draft_dists[r];
-            for (uint32_t i = 0; i < qd.count; ++i) {
-                if (qd.ids[i] == tok_id) return qd.probs[i];
-            }
-            return 0.0f;
-        };
-        std::vector<std::pair<float, int32_t>> dist;
-        for (uint32_t r = 0; r < n_draft_verify; ++r) {
-            build_dist(r, dist);
-            const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(r));
-            const int32_t d = draft_ids[r];
-            float pd = 0.0f;
-            for (const auto& pr : dist) {
-                if (pr.second == d) { pd = pr.first; break; }
-            }
-            const float qd = lookup_q(r, d);
-            const float accept_prob = (qd > 0.0f) ? std::min(1.0f, pd / qd) : pd;
-            if (ops::philox_u01(params.seed, sample_pos, ops::kPhiloxAccept) < accept_prob) {
-                ++matched_drafts;
-                cur_recent.push_back(d);
+                gpu_top_ids.resize(static_cast<size_t>(V) * eff_k);
+                gpu_top_vals.resize(static_cast<size_t>(V) * eff_k);
+                if (!cuda_copy_d2h_async(gpu_top_ids.data(), d_tk_ids, gpu_top_ids.size() * sizeof(int32_t), stream_, err))
+                    return false;
+                if (!cuda_copy_d2h_async(gpu_top_vals.data(), d_tk_vals, gpu_top_vals.size() * sizeof(float), stream_, err))
+                    return false;
+                if (!cuda_stream_sync(stream_, err)) return false;
             } else {
-                // Exact residual distribution: max(0, p(x) - q(x)), renormalized
-                float rem = 0.0f;
-                for (const auto& pr : dist) {
-                    const float qx = lookup_q(r, pr.second);
-                    const float diff = pr.first - qx;
-                    if (diff > 0.0f) rem += diff;
-                }
-                if (rem <= 0.0f) {
-                    bonus_tok = d;
+                all_logits.resize(static_cast<size_t>(V) * S::kVocabSize);
+                if (!cuda_copy_d2h_async(all_logits.data(), d_logits_, all_logits.size() * sizeof(float), stream_, err))
+                    return false;
+                if (!cuda_stream_sync(stream_, err)) return false;
+            }
+
+            std::vector<int32_t> cur_recent;
+            if (has_rep_pen && !gpu_rep_pen_applied) cur_recent = recent_tokens;
+            auto build_dist = [&](uint32_t r, std::vector<std::pair<float, int32_t>>& dist_out) {
+                if (use_gpu_topk) {
+                    dist_out.resize(eff_k);
+                    const size_t base = static_cast<size_t>(r) * eff_k;
+                    for (uint32_t i = 0; i < eff_k; ++i) {
+                        dist_out[i] = {gpu_top_vals[base + i], gpu_top_ids[base + i]};
+                    }
                 } else {
-                    float draw = ops::philox_u01(params.seed, sample_pos, ops::kPhiloxCorrect) * rem;
-                    bonus_tok = d;  // overwritten below; last positive-mass token is the float-rounding fallback
+                    float* lr = all_logits.data() + static_cast<size_t>(r) * S::kVocabSize;
+                    if (has_rep_pen && !gpu_rep_pen_applied) {
+                        const float rp = params.repetition_penalty;
+                        for (int32_t t : cur_recent) {
+                            if (t >= 0 && static_cast<uint32_t>(t) < S::kVocabSize) {
+                                lr[t] = (lr[t] > 0.0f) ? (lr[t] / rp) : (lr[t] * rp);
+                            }
+                        }
+                    }
+                    if (params.temperature <= 0.0f) {
+                        const int32_t best = static_cast<int32_t>(std::max_element(lr, lr + S::kVocabSize) - lr);
+                        dist_out = {{1.0f, best}};
+                        return;
+                    }
+                    dist_out.clear();
+                    dist_out.reserve(S::kVocabSize);
+                    for (uint32_t i = 0; i < S::kVocabSize; ++i) dist_out.emplace_back(lr[i], static_cast<int32_t>(i));
+                    std::nth_element(dist_out.begin(), dist_out.begin() + eff_k, dist_out.end(),
+                                     [](const auto& a, const auto& b) { return a.first > b.first; });
+                    dist_out.resize(eff_k);
+                    std::sort(dist_out.begin(), dist_out.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+                }
+                const float inv_t = 1.0f / params.temperature;
+                const float ml = dist_out[0].first;
+                float sum = 0.0f;
+                for (auto& pr : dist_out) {
+                    pr.first = std::exp((pr.first - ml) * inv_t);
+                    sum += pr.first;
+                }
+                for (auto& pr : dist_out) pr.first /= sum;
+                if (params.top_p < 1.0f) {
+                    float cum = 0.0f;
+                    uint32_t cut = eff_k;
+                    for (uint32_t i = 0; i < eff_k; ++i) {
+                        cum += dist_out[i].first;
+                        if (cum >= params.top_p) { cut = i + 1u; break; }
+                    }
+                    dist_out.resize(cut);
+                    float nsum = 0.0f;
+                    for (const auto& pr : dist_out) nsum += pr.first;
+                    for (auto& pr : dist_out) pr.first /= nsum;
+                }
+            };
+
+            // Stage 2: Duplicate-ID probability aggregation in lookup_q!
+            auto lookup_q = [&](uint32_t r, int32_t tok_id) -> float {
+                if (!has_stochastic_draft) return (tok_id == draft_ids[r]) ? 1.0f : 0.0f;
+                const auto& qd = draft_dists[r];
+                float q_sum = 0.0f;
+                for (uint32_t i = 0; i < qd.count; ++i) {
+                    if (qd.ids[i] == tok_id) q_sum += qd.probs[i];
+                }
+                return q_sum;
+            };
+            std::vector<std::pair<float, int32_t>> dist;
+            for (uint32_t r = 0; r < n_draft_verify; ++r) {
+                build_dist(r, dist);
+                const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(r));
+                const int32_t d = draft_ids[r];
+                float pd = 0.0f;
+                for (const auto& pr : dist) {
+                    if (pr.second == d) { pd = pr.first; break; }
+                }
+                const float qd = lookup_q(r, d);
+                const float accept_prob = (qd > 0.0f) ? std::min(1.0f, pd / qd) : pd;
+                if (ops::philox_u01(params.seed, sample_pos, ops::kPhiloxAccept) < accept_prob) {
+                    ++matched_drafts;
+                    if (has_rep_pen && !gpu_rep_pen_applied) cur_recent.push_back(d);
+                } else {
+                    float rem = 0.0f;
                     for (const auto& pr : dist) {
                         const float qx = lookup_q(r, pr.second);
                         const float diff = pr.first - qx;
-                        if (diff <= 0.0f) continue;
-                        bonus_tok = pr.second;
-                        draw -= diff;
-                        if (draw <= 0.0f) break;
+                        if (diff > 0.0f) rem += diff;
                     }
+                    if (rem <= 0.0f) {
+                        bonus_tok = d;
+                    } else {
+                        float draw = ops::philox_u01(params.seed, sample_pos, ops::kPhiloxCorrect) * rem;
+                        bonus_tok = d;
+                        for (const auto& pr : dist) {
+                            const float qx = lookup_q(r, pr.second);
+                            const float diff = pr.first - qx;
+                            if (diff <= 0.0f) continue;
+                            bonus_tok = pr.second;
+                            draw -= diff;
+                            if (draw <= 0.0f) break;
+                        }
+                    }
+                    break;
                 }
-                break;
             }
-        }
-        if (bonus_tok < 0) {
-            build_dist(n_draft_verify, dist);
-            const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(n_draft_verify));
-            float draw = ops::philox_u01(params.seed, sample_pos, ops::kPhiloxBonus);
-            bonus_tok = dist.back().second;
-            for (const auto& pr : dist) {
-                draw -= pr.first;
-                if (draw <= 0.0f) { bonus_tok = pr.second; break; }
+            if (bonus_tok < 0) {
+                build_dist(n_draft_verify, dist);
+                const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(n_draft_verify));
+                float draw = ops::philox_u01(params.seed, sample_pos, ops::kPhiloxBonus);
+                bonus_tok = dist.back().second;
+                for (const auto& pr : dist) {
+                    draw -= pr.first;
+                    if (draw <= 0.0f) { bonus_tok = pr.second; break; }
+                }
             }
         }
     }

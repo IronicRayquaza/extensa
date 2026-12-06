@@ -1929,6 +1929,231 @@ void test_stage1_fixes() {
     std::printf("[PASS] stage1_f1_tiny_row_quant_guards (FP8, NVFP4-4/6, Q6_32 zero NaN/Inf on 1e-38/subnormal)\n");
 }
 
+void test_stage2_stochastic_gpu_and_block_verify() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    std::string err;
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(16ull << 20, err), err.c_str());
+
+    // 1. Philox4x32-10 Host vs Device bit-exact parity across 10,000 tuples
+    {
+        constexpr uint32_t kN = 10000u;
+        const uint64_t seed = 0x123456789ABCDEF0ull;
+        std::vector<uint32_t> h_pos(kN), h_purp(kN);
+        for (uint32_t i = 0; i < kN; ++i) {
+            h_pos[i] = i * 7u + 3u;
+            h_purp[i] = i % 8u;
+        }
+        auto* d_pos = static_cast<uint32_t*>(arena.alloc(kN * sizeof(uint32_t), 256));
+        auto* d_purp = static_cast<uint32_t*>(arena.alloc(kN * sizeof(uint32_t), 256));
+        auto* d_u01 = static_cast<float*>(arena.alloc(kN * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pos, h_pos.data(), kN * sizeof(uint32_t), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_purp, h_purp.data(), kN * sizeof(uint32_t), err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::test_philox_u01_gpu(seed, d_pos, d_purp, kN, d_u01, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> h_u01(kN);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_u01.data(), d_u01, kN * sizeof(float), err), err.c_str());
+        for (uint32_t i = 0; i < kN; ++i) {
+            const float ref = ops::philox_u01(seed, h_pos[i], h_purp[i]);
+            EXTENSA_ASSERT(h_u01[i] == ref);
+        }
+        std::printf("[PASS] stage2_philox_host_device_parity (%u tuples, 0 ULP diff)\n", kN);
+    }
+
+    // 2. Duplicate supplement ID guard + out_lse parity in topk_logprobs
+    {
+        constexpr uint32_t kRows = 2u, kVocab = 256u, kTotalVocab = 512u, kSupp = 8u, kTopK = 16u;
+        std::vector<float> h_lo(kRows * kVocab, -2.0f);
+        h_lo[0 * kVocab + 10] = 5.0f;
+        h_lo[0 * kVocab + 20] = 4.0f;
+        h_lo[1 * kVocab + 5] = 6.0f;
+        std::vector<int32_t> h_sp_ids = {10, 20, 300, 301, 5, 400, 512, -1};  // 10,20,5 overlap vocab; 512,-1 OOB!
+        std::vector<float> h_sp_logits(kRows * kSupp, -1.0f);
+        h_sp_logits[0 * kSupp + 0] = 5.0f;   // duplicate of id=10!
+        h_sp_logits[0 * kSupp + 2] = 4.5f;   // valid supplement id=300
+        h_sp_logits[1 * kSupp + 4] = 6.0f;   // duplicate of id=5!
+        h_sp_logits[1 * kSupp + 5] = 5.5f;   // valid supplement id=400
+
+        auto* d_lo = static_cast<float*>(arena.alloc(h_lo.size() * 4u, 256));
+        auto* d_sp = static_cast<float*>(arena.alloc(h_sp_logits.size() * 4u, 256));
+        auto* d_sp_ids = static_cast<int32_t*>(arena.alloc(h_sp_ids.size() * 4u, 256));
+        auto* d_sp_cnt = static_cast<uint32_t*>(arena.alloc(256u, 256));
+        auto* d_scr = static_cast<float*>(arena.alloc(
+            dflash2_kernels::topk_logprobs_scratch_floats(kRows, kTotalVocab, kTopK) * 4u, 256));
+        auto* d_ids = static_cast<int32_t*>(arena.alloc(kRows * kTopK * 4u, 256));
+        auto* d_lp = static_cast<float*>(arena.alloc(kRows * kTopK * 4u, 256));
+        auto* d_lse = static_cast<float*>(arena.alloc(kRows * 4u, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_lo, h_lo.data(), h_lo.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_sp, h_sp_logits.data(), h_sp_logits.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_sp_ids, h_sp_ids.data(), h_sp_ids.size() * 4u, err), err.c_str());
+        const uint32_t sp_n = kSupp;
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_sp_cnt, &sp_n, 4u, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(dflash2_kernels::topk_logprobs(
+                               d_lo, kRows, kVocab, kTopK, d_scr, d_ids, d_lp, nullptr, err,
+                               d_sp, 0u, kSupp, d_sp_ids, d_sp_cnt, kTotalVocab, d_lse),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<int32_t> got_ids(kRows * kTopK);
+        std::vector<float> got_lse(kRows);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_ids.data(), d_ids, got_ids.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_lse.data(), d_lse, kRows * 4u, err), err.c_str());
+
+        // Row 0 top-3 must be 10 (5.0), 300 (4.5), 20 (4.0) with ZERO duplicates!
+        EXTENSA_ASSERT(got_ids[0] == 10 && got_ids[1] == 300 && got_ids[2] == 20);
+        for (uint32_t a = 0; a < kTopK; ++a) {
+            for (uint32_t b = a + 1u; b < kTopK; ++b) {
+                EXTENSA_ASSERT(got_ids[a] != got_ids[b]);
+            }
+        }
+        EXTENSA_ASSERT(std::isfinite(got_lse[0]) && got_lse[0] > 5.0f);
+        std::printf("[PASS] stage2_topk_logprobs_dup_supp_guard (0 dups, lse=%.4f)\n", got_lse[0]);
+    }
+
+    // 3. GPU stochastic verification exactness: Block Verify vs Token Verify TVD, duplicate-ID q, zero residual, EOS!
+    {
+        // Construct a 2-step (V=3) Markov distribution over 4 tokens {10, 11, 12, 13}:
+        // Target p1 = [0.45, 0.30, 0.15, 0.10], draft q1 = [0.60, 0.20, 0.15, 0.05]
+        // Target p2(x1) varies by x1; draft q2(x1) differs so p1/q1 < 1 < p2/q2 occurs frequently!
+        const int32_t toks[4] = {10, 11, 12, 13};
+        const double p1[4] = {0.45, 0.30, 0.15, 0.10};
+        const double q1[4] = {0.60, 0.20, 0.15, 0.05};
+        const double p2[4][4] = {
+            {0.50, 0.25, 0.15, 0.10},
+            {0.20, 0.40, 0.25, 0.15},
+            {0.10, 0.20, 0.50, 0.20},
+            {0.25, 0.25, 0.25, 0.25},
+        };
+        const double q2[4][4] = {
+            {0.35, 0.35, 0.20, 0.10},
+            {0.30, 0.30, 0.20, 0.20},
+            {0.20, 0.25, 0.35, 0.20},
+            {0.40, 0.20, 0.20, 0.20},
+        };
+
+        auto* d_tk_ids = static_cast<int32_t*>(arena.alloc(16u * 4u * sizeof(int32_t), 256));
+        auto* d_tk_vals = static_cast<float*>(arena.alloc(16u * 4u * sizeof(float), 256));
+        auto* d_dids = static_cast<int32_t*>(arena.alloc(16u * sizeof(int32_t), 256));
+        auto* d_ddists = static_cast<DraftPosDist*>(arena.alloc(4u * sizeof(DraftPosDist), 256));
+        auto* d_res = static_cast<kernels::VerifyAcceptResult*>(arena.alloc(sizeof(kernels::VerifyAcceptResult), 256));
+
+        auto run_mc = [&](bool use_block, double& out_tvd, double& out_al) {
+            constexpr uint32_t kTrials = 4000u;
+            uint32_t cnt[4][4]{};
+            uint64_t total_matched = 0;
+            std::mt19937 rng(2026u);
+            std::uniform_real_distribution<double> uni(0.0, 1.0);
+            auto draw_cat = [&](const double* ps) -> int {
+                double u = uni(rng);
+                for (int i = 0; i < 4; ++i) {
+                    u -= ps[i];
+                    if (u <= 0.0) return i;
+                }
+                return 3;
+            };
+            for (uint32_t t = 0; t < kTrials; ++t) {
+                const int d0 = draw_cat(q1);
+                const int d1 = draw_cat(q2[d0]);
+                // Pack sorted target logits (T=1.0, top_p=1.0 -> exact probs p1, p2[d0], p2[d1])
+                int32_t h_tk_ids[12];
+                float h_tk_vals[12];
+                auto pack_row = [&](int r, const double* ps) {
+                    std::pair<float, int32_t> arr[4];
+                    for (int i = 0; i < 4; ++i) arr[i] = {static_cast<float>(std::log(ps[i])), toks[i]};
+                    std::sort(arr, arr + 4, [](const auto& a, const auto& b) { return a.first > b.first; });
+                    for (int i = 0; i < 4; ++i) {
+                        h_tk_ids[r * 4 + i] = arr[i].second;
+                        h_tk_vals[r * 4 + i] = arr[i].first;
+                    }
+                };
+                pack_row(0, p1);
+                pack_row(1, p2[d0]);
+                pack_row(2, p2[d1]);
+
+                DraftPosDist h_dd[2]{};
+                // Deliberately split q1[0]=0.60 into TWO duplicate entries (0.35 + 0.25) to verify duplicate-ID sum!
+                h_dd[0].count = 5u;
+                h_dd[0].ids[0] = toks[0]; h_dd[0].probs[0] = 0.35f;
+                h_dd[0].ids[1] = toks[0]; h_dd[0].probs[1] = 0.25f;
+                h_dd[0].ids[2] = toks[1]; h_dd[0].probs[2] = static_cast<float>(q1[1]);
+                h_dd[0].ids[3] = toks[2]; h_dd[0].probs[3] = static_cast<float>(q1[2]);
+                h_dd[0].ids[4] = toks[3]; h_dd[0].probs[4] = static_cast<float>(q1[3]);
+                h_dd[1].count = 4u;
+                for (int i = 0; i < 4; ++i) {
+                    h_dd[1].ids[i] = toks[i];
+                    h_dd[1].probs[i] = static_cast<float>(q2[d0][i]);
+                }
+                int32_t h_dids[2] = {toks[d0], toks[d1]};
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tk_ids, h_tk_ids, sizeof(h_tk_ids), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tk_vals, h_tk_vals, sizeof(h_tk_vals), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_dids, h_dids, sizeof(h_dids), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ddists, h_dd, sizeof(h_dd), err), err.c_str());
+
+                EXTENSA_ASSERT_MSG(kernels::verify_accept_stochastic_batch(
+                                       d_tk_ids, d_tk_vals, 3u, 4u, d_dids, d_ddists, true, use_block,
+                                       1.0f, 1.0f, 1000ull + t, 10, 999, 998, d_res, nullptr, err),
+                                   err.c_str());
+                kernels::VerifyAcceptResult res{};
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(&res, d_res, sizeof(res), err), err.c_str());
+                total_matched += res.matched_drafts;
+
+                int x0 = -1, x1 = -1;
+                if (res.matched_drafts == 2u) {
+                    x0 = d0; x1 = d1;
+                } else if (res.matched_drafts == 1u) {
+                    x0 = d0; x1 = res.bonus_tok - 10;
+                } else {
+                    x0 = res.bonus_tok - 10;
+                    x1 = draw_cat(p2[x0]);  // exact autoregressive continuation
+                }
+                EXTENSA_ASSERT(x0 >= 0 && x0 < 4 && x1 >= 0 && x1 < 4);
+                cnt[x0][x1] += 1u;
+            }
+            double tvd = 0.0;
+            for (int a = 0; a < 4; ++a) {
+                for (int b = 0; b < 4; ++b) {
+                    tvd += std::fabs(static_cast<double>(cnt[a][b]) / kTrials - p1[a] * p2[a][b]);
+                }
+            }
+            out_tvd = 0.5 * tvd;
+            out_al = 1.0 + static_cast<double>(total_matched) / kTrials;
+        };
+
+        double tvd_tok = 0.0, al_tok = 0.0, tvd_blk = 0.0, al_blk = 0.0;
+        run_mc(false, tvd_tok, al_tok);
+        run_mc(true, tvd_blk, al_blk);
+        EXTENSA_ASSERT(tvd_tok < 0.035);
+        EXTENSA_ASSERT(tvd_blk < 0.035);
+        EXTENSA_ASSERT(al_blk > al_tok);  // Block Verify strictly beats Token Verify!
+
+        // Test EOS truncation & zero-residual p==q edge case
+        {
+            int32_t h_tk_ids[8] = {999, 10, 11, 12, 10, 11, 12, 13};
+            float h_tk_vals[8] = {10.0f, -10.0f, -10.0f, -10.0f, 10.0f, -10.0f, -10.0f, -10.0f};
+            int32_t h_dids[2] = {999, 10};
+            DraftPosDist h_dd[2]{};
+            h_dd[0].count = 1u; h_dd[0].ids[0] = 999; h_dd[0].probs[0] = 1.0f;
+            h_dd[1].count = 1u; h_dd[1].ids[0] = 10;  h_dd[1].probs[0] = 1.0f;
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tk_ids, h_tk_ids, sizeof(h_tk_ids), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tk_vals, h_tk_vals, sizeof(h_tk_vals), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_dids, h_dids, sizeof(h_dids), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ddists, h_dd, sizeof(h_dd), err), err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::verify_accept_stochastic_batch(
+                                   d_tk_ids, d_tk_vals, 2u, 4u, d_dids, d_ddists, true, true,
+                                   1.0f, 1.0f, 42ull, 5, 999, 998, d_res, nullptr, err),
+                               err.c_str());
+            kernels::VerifyAcceptResult res{};
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(&res, d_res, sizeof(res), err), err.c_str());
+            EXTENSA_ASSERT(res.stopped_on_eos == 1u && res.accepted == 1u && res.bonus_tok == -1);
+        }
+
+        std::printf("[PASS] stage2_block_verify_exact_tvd (tok_tvd=%.4f AL=%.3f | blk_tvd=%.4f AL=%.3f | dup-q & EOS exact)\n",
+                    tvd_tok, al_tok, tvd_blk, al_blk);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1936,6 +2161,7 @@ int main() {
     test_stop_sequence_filter_and_host_mem();
     test_fp8_quant_gpu();
     test_stage1_fixes();
+    test_stage2_stochastic_gpu_and_block_verify();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
     test_phase6_kernels();

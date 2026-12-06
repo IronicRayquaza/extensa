@@ -244,6 +244,10 @@ private:
     uint32_t spec_window_{8};
     uint32_t draft_oov_rej_{0};
     uint32_t draft_oov_rounds_{0};
+    // Stage 2 causal 6-grid EMA for lossless stochastic draft temperature calibration ({0.45,0.55,0.65,0.75,0.85,0.95})
+    std::array<std::array<float, 6>, 2> stoch_beta_ema_{};
+    float stoch_beta_low_{0.75f};
+    float stoch_beta_high_{0.85f};
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;
@@ -347,6 +351,10 @@ private:
     float* d_verify_gdn_gate_{nullptr};  // [30, 8, 32]
     float* d_verify_gdn_beta_{nullptr};  // [30, 8, 32]
     int32_t* d_verify_argmax_ids_{nullptr};
+    kernels::VerifyAcceptResult* d_verify_res_{nullptr};
+    int32_t* d_verify_draft_ids_{nullptr};
+    int32_t* d_pen_ids_{nullptr};
+    uint32_t* d_pen_counts_{nullptr};
 
     // Grouped GPU MoE scratch (for prefill B<=32 & verify B<=8)
     float* d_b_moe_inter_{nullptr};         // [32 * 8, 512]
@@ -393,6 +401,8 @@ private:
     uint32_t* h_g_pair_tok_{nullptr};
     float* h_g_pair_w_{nullptr};
     int32_t* h_verify_argmax_ids_{nullptr};
+    kernels::VerifyAcceptResult* h_verify_res_{nullptr};
+    int32_t* h_verify_draft_ids_{nullptr};
     float* h_b_mixed_{nullptr};            // 32 x 2048 (256 KB)
     float* h_b_cpu_out_{nullptr};          // 32 x 2048 (256 KB)
     uint16_t* h_b_emb_{nullptr};           // 32 x 2048 (128 KB)

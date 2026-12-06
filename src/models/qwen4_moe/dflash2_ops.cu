@@ -1,4 +1,5 @@
 #include "extensa/models/qwen4_moe/dflash2.hpp"
+#include "extensa/ops/philox.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -420,6 +421,7 @@ __device__ __forceinline__ void block_best_256(float& bv, int32_t& bi, float* s_
 // Runs 100x faster than single-block scan (~0.04 ms total for 7 x 248,320!).
 __global__ void topk_chunk_kernel(const float* __restrict__ logits,
                                   uint32_t vocab,
+                                  uint32_t total_vocab,
                                   const float* __restrict__ sp_logits,
                                   uint32_t sp_id_base,
                                   uint32_t sp_count,
@@ -460,16 +462,24 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
 
     float mx = -FLT_MAX;
     for (uint32_t i = tid; i < n; i += 256u) {
-        const float v = src[i];
+        bool valid = true;
+        if (is_sp && sp_ids != nullptr) {
+            const int32_t sid = sp_ids[i];
+            valid = (sid >= static_cast<int32_t>(vocab) && static_cast<uint32_t>(sid) < total_vocab);
+        }
+        const float v = valid ? src[i] : -FLT_MAX;
         s_x[i] = v;
-        mx = fmaxf(mx, v);
+        if (valid) mx = fmaxf(mx, v);
     }
     int32_t dummy = 0;
     block_best_256(mx, dummy, s_v, s_i, tid);
 
     float sum = 0.0f;
-    for (uint32_t i = tid; i < n; i += 256u) {
-        sum += expf(s_x[i] - mx);
+    if (mx > -FLT_MAX * 0.5f) {
+        for (uint32_t i = tid; i < n; i += 256u) {
+            const float v = s_x[i];
+            if (v > -FLT_MAX * 0.5f) sum += expf(v - mx);
+        }
     }
     sum = warp_sum(sum);
     if ((tid & 31u) == 0) s_v[tid >> 5] = sum;
@@ -490,6 +500,7 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
         int32_t bi = 0x7fffffff;
         for (uint32_t i = tid; i < n; i += 256u) {
             const float v = s_x[i];
+            if (v <= -FLT_MAX * 0.5f) continue;
             const int32_t idx = (is_sp && sp_ids != nullptr) ? sp_ids[i] : static_cast<int32_t>(i0 + i);
             if (topk_after(v, idx, pv, pi) && topk_better(v, idx, bv, bi)) {
                 bv = v;
@@ -498,7 +509,7 @@ __global__ void topk_chunk_kernel(const float* __restrict__ logits,
         }
         block_best_256(bv, bi, s_v, s_i, tid);
         if (tid == 0) {
-            reinterpret_cast<int32_t*>(part)[2u + k] = bi;
+            reinterpret_cast<int32_t*>(part)[2u + k] = (bv > -FLT_MAX * 0.5f) ? bi : -1;
             part[2u + kTopkMaxK + k] = bv;
         }
         pv = bv;
@@ -512,7 +523,8 @@ __global__ void topk_merge_kernel(uint32_t vocab,
                                   uint32_t n_chunks,
                                   const float* __restrict__ scratch,
                                   int32_t* __restrict__ out_ids,
-                                  float* __restrict__ out_lp) {
+                                  float* __restrict__ out_lp,
+                                  float* __restrict__ out_lse) {
     const uint32_t row = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const float* parts = scratch + static_cast<size_t>(row) * n_chunks * kTopkPartStride;
@@ -541,6 +553,7 @@ __global__ void topk_merge_kernel(uint32_t vocab,
         float tot = 0.0f;
         for (int w = 0; w < 8; ++w) tot += s_v[w];
         s_lse = mx + logf(tot);
+        if (out_lse != nullptr) out_lse[row] = s_lse;
     }
     __syncthreads();
     const float lse = s_lse;
@@ -647,6 +660,224 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
             out_tokens[p] = best_id;
             if (out_probs != nullptr) out_probs[p] = expf(fminf(0.0f, best_lp));
             s_prev = best_id;
+        }
+        __syncthreads();
+        prev = s_prev;
+    }
+}
+
+// GPU stochastic rank-256 bilinear candidate path sampler (1 block x 512 threads, CUDA Graph native!).
+// Hybrid 16-bilinear + up to 64 support widening + exact raw-logit repetition penalty + Philox4x32-10.
+__device__ __forceinline__ uint32_t lookup_pen_count_dev(const int32_t* __restrict__ pen_ids,
+                                                         const uint32_t* __restrict__ pen_counts,
+                                                         uint32_t n_pen,
+                                                         int32_t tok) {
+    uint32_t lo = 0u, hi = n_pen;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) >> 1;
+        const int32_t v = pen_ids[mid];
+        if (v < tok) lo = mid + 1u;
+        else hi = mid;
+    }
+    return (lo < n_pen && pen_ids[lo] == tok) ? pen_counts[lo] : 0u;
+}
+
+__global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
+                                           const float* __restrict__ cand_lp,
+                                           const float* __restrict__ cand_lse,
+                                           const float* __restrict__ sel_h,
+                                           const uint16_t* __restrict__ pred_cb,
+                                           const uint16_t* __restrict__ succ_cb,
+                                           const int32_t* __restrict__ anchor_tok_dev,
+                                           const DraftStochParams* __restrict__ params,
+                                           const int32_t* __restrict__ pen_ids,
+                                           const uint32_t* __restrict__ pen_counts,
+                                           uint32_t n_pos,
+                                           uint32_t cand_stride,
+                                           uint32_t vocab_size,
+                                           int32_t* __restrict__ out_tokens,
+                                           float* __restrict__ out_probs,
+                                           DraftPosDist* __restrict__ out_dists) {
+    const uint32_t tid = threadIdx.x;   // 0..511
+    const uint32_t warp = tid >> 5;     // 0..15
+    const uint32_t lane = tid & 31u;    // 0..31
+    __shared__ float s_ph[256];
+    __shared__ float s_dot[16];
+    __shared__ float s_score[DraftPosDist::kMaxK];
+    __shared__ float s_lp[DraftPosDist::kMaxK];
+    __shared__ int32_t s_cid[DraftPosDist::kMaxK];
+    __shared__ int32_t s_prev;
+
+    const DraftStochParams sp = *params;
+    const uint32_t eff_k = min(max(sp.eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
+    const uint32_t n_bi = min(eff_k, 16u);
+    const float target_t = fmaxf(sp.target_temp, 1e-4f);
+    const float inv_target_t = 1.0f / target_t;
+    const bool has_rp = (sp.rep_penalty != 1.0f);
+
+    int32_t prev = *anchor_tok_dev;
+    for (uint32_t p = 0u; p < n_pos; ++p) {
+        if (tid < 256u) {
+            const uint32_t prev_u =
+                (prev >= 0 && static_cast<uint32_t>(prev) < vocab_size) ? static_cast<uint32_t>(prev) : 0u;
+            s_ph[tid] = __bfloat162float(__ushort_as_bfloat16(pred_cb[static_cast<size_t>(prev_u) * 256u + tid])) *
+                        sel_h[static_cast<size_t>(p) * 256u + tid];
+        }
+        __syncthreads();
+
+        // 16 warps concurrently fetch top-16 successor rows via 128-bit coalesced PCIe loads
+        if (warp < n_bi) {
+            const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + warp];
+            const uint32_t cid_u =
+                (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
+            const uint4 raw = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
+            const uint32_t r0 = lane * 8u;
+            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+            float dot = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint16_t lo = static_cast<uint16_t>(words[j] & 0xFFFFu);
+                const uint16_t hi = static_cast<uint16_t>(words[j] >> 16);
+                dot += s_ph[r0 + j * 2u] * __bfloat162float(__ushort_as_bfloat16(lo));
+                dot += s_ph[r0 + j * 2u + 1u] * __bfloat162float(__ushort_as_bfloat16(hi));
+            }
+            dot = warp_sum(dot);
+            if (lane == 0u) s_dot[warp] = dot;
+        }
+        __syncthreads();
+
+        // Parallel score assembly + exact raw-logit repetition penalty for all c in [0..eff_k)
+        if (tid < eff_k) {
+            const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + tid];
+            float lp = cand_lp[static_cast<size_t>(p) * cand_stride + tid];
+            if (has_rp && cid >= 0) {
+                uint32_t cnt = (pen_ids != nullptr && sp.n_pen > 0u)
+                                   ? lookup_pen_count_dev(pen_ids, pen_counts, sp.n_pen, cid)
+                                   : 0u;
+                for (uint32_t prev_p = 0u; prev_p < p; ++prev_p) {
+                    if (out_tokens[prev_p] == cid) ++cnt;
+                }
+                if (cnt > 0u) {
+                    const float lse = (cand_lse != nullptr) ? cand_lse[p] : 0.0f;
+                    float z = lp + lse;
+                    for (uint32_t r = 0u; r < cnt; ++r) {
+                        z = (z > 0.0f) ? __fdiv_rn(z, sp.rep_penalty) : __fmul_rn(z, sp.rep_penalty);
+                    }
+                    lp = z - lse;
+                }
+            }
+            float dot_val = 0.0f;
+            if (tid < n_bi) {
+                dot_val = s_dot[tid];
+            } else {
+                float sum_d = 0.0f;
+                for (uint32_t b = 0u; b < n_bi; ++b) sum_d += s_dot[b];
+                dot_val = sum_d / static_cast<float>(n_bi);
+            }
+            s_score[tid] = lp + dot_val;
+            s_lp[tid] = lp;
+            s_cid[tid] = cid;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            // Insertion sort <= 64 elements descending (tie-break smaller token ID)
+            for (uint32_t i = 1u; i < eff_k; ++i) {
+                const float ks = s_score[i];
+                const float klp = s_lp[i];
+                const int32_t ki = s_cid[i];
+                uint32_t j = i;
+                while (j > 0u && (s_score[j - 1u] < ks || (s_score[j - 1u] == ks && s_cid[j - 1u] > ki))) {
+                    s_score[j] = s_score[j - 1u];
+                    s_lp[j] = s_lp[j - 1u];
+                    s_cid[j] = s_cid[j - 1u];
+                    --j;
+                }
+                s_score[j] = ks;
+                s_lp[j] = klp;
+                s_cid[j] = ki;
+            }
+
+            // Compute nominal entropy H_p at target_temp for causal stratum selection & AdaEDL window proxy
+            const float max_s = s_score[0];
+            float sum_nom = 0.0f;
+            float probs_nom[DraftPosDist::kMaxK];
+            for (uint32_t i = 0u; i < eff_k; ++i) {
+                const float ex = expf((s_score[i] - max_s) * inv_target_t);
+                probs_nom[i] = ex;
+                sum_nom += ex;
+            }
+            const float inv_nom = (sum_nom > 0.0f) ? (1.0f / sum_nom) : (1.0f / static_cast<float>(eff_k));
+            float H_p = 0.0f;
+            for (uint32_t i = 0u; i < eff_k; ++i) {
+                const float pi = probs_nom[i] * inv_nom;
+                if (pi > 1e-7f) H_p -= pi * logf(pi);
+            }
+
+            // Select causal calibrated draft temperature multiplier
+            float mult = (sp.fixed_mult > 0.0f) ? sp.fixed_mult
+                                                : ((H_p < 1.2f) ? sp.beta_low_h : sp.beta_high_h);
+            mult = fminf(1.25f, fmaxf(0.35f, mult));
+            const float inv_dt = 1.0f / fmaxf(mult * target_t, 1e-4f);
+
+            float probs[DraftPosDist::kMaxK];
+            float sum = 0.0f;
+            for (uint32_t i = 0u; i < eff_k; ++i) {
+                probs[i] = expf((s_score[i] - max_s) * inv_dt);
+                sum += probs[i];
+            }
+            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(eff_k));
+            for (uint32_t i = 0u; i < eff_k; ++i) probs[i] *= inv_sum;
+
+            uint32_t cut = eff_k;
+            if (sp.top_p < 1.0f) {
+                float cum = 0.0f;
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    cum += probs[i];
+                    if (cum >= sp.top_p) {
+                        cut = i + 1u;
+                        break;
+                    }
+                }
+                float nsum = 0.0f;
+                for (uint32_t i = 0u; i < cut; ++i) nsum += probs[i];
+                if (nsum > 0.0f) {
+                    const float inv_n = 1.0f / nsum;
+                    for (uint32_t i = 0u; i < cut; ++i) probs[i] *= inv_n;
+                }
+            }
+
+            if (out_dists != nullptr) {
+                DraftPosDist& dist = out_dists[p];
+                dist.count = cut;
+                dist.raw_count = eff_k;
+                dist.entropy = H_p;
+                for (uint32_t i = 0u; i < cut; ++i) {
+                    dist.ids[i] = s_cid[i];
+                    dist.probs[i] = probs[i];
+                }
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    dist.raw_ids[i] = s_cid[i];
+                    dist.raw_scores[i] = s_score[i];
+                }
+            }
+
+            const uint32_t sample_pos = static_cast<uint32_t>(sp.base_pos + 1 + static_cast<int32_t>(p));
+            float draw = ops::philox_u01(sp.seed, sample_pos, ops::kPhiloxDraft);
+            uint32_t pick = cut - 1u;
+            for (uint32_t i = 0u; i < cut; ++i) {
+                draw -= probs[i];
+                if (draw <= 0.0f) {
+                    pick = i;
+                    break;
+                }
+            }
+            const int32_t chosen_id = s_cid[pick];
+            out_tokens[p] = chosen_id;
+            if (out_probs != nullptr) {
+                out_probs[p] = expf(fminf(0.0f, s_lp[pick]));
+            }
+            s_prev = chosen_id;
         }
         __syncthreads();
         prev = s_prev;
@@ -809,24 +1040,26 @@ bool topk_logprobs(const float* logits_dev,
                    uint32_t sp_count,
                    const int32_t* sp_ids_dev,
                    const uint32_t* sp_count_dev,
-                   uint32_t total_vocab) {
+                   uint32_t total_vocab,
+                   float* out_lse_dev) {
     if (top_k == 0 || top_k > kTopkMaxK) {
         err = "topk_logprobs requires 1 <= top_k <= 64";
         return false;
     }
     const uint32_t n_lo_chunks = (vocab + kTopkChunk - 1u) / kTopkChunk;
     const uint32_t n_chunks = n_lo_chunks + ((sp_logits_dev != nullptr && sp_count > 0) ? 1u : 0u);
-    auto cs = static_cast<cudaStream_t>(stream);
-    topk_chunk_kernel<<<dim3(n_chunks, rows), 256u, 0, cs>>>(
-        logits_dev, vocab, sp_logits_dev, sp_id_base, sp_count, sp_ids_dev, sp_count_dev,
-        top_k, n_lo_chunks, n_chunks, scratch_dev);
-    if (!check_launch("topk_chunk", err)) return false;
     const uint32_t max_valid_id = (total_vocab > 0u)
                                       ? total_vocab
                                       : ((sp_logits_dev != nullptr && sp_count > 0)
                                              ? std::max(vocab, sp_id_base + sp_count)
                                              : vocab);
-    topk_merge_kernel<<<rows, 256u, 0, cs>>>(max_valid_id, top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev);
+    auto cs = static_cast<cudaStream_t>(stream);
+    topk_chunk_kernel<<<dim3(n_chunks, rows), 256u, 0, cs>>>(
+        logits_dev, vocab, max_valid_id, sp_logits_dev, sp_id_base, sp_count, sp_ids_dev, sp_count_dev,
+        top_k, n_lo_chunks, n_chunks, scratch_dev);
+    if (!check_launch("topk_chunk", err)) return false;
+    topk_merge_kernel<<<rows, 256u, 0, cs>>>(
+        max_valid_id, top_k, n_chunks, scratch_dev, out_ids_dev, out_lp_dev, out_lse_dev);
     return check_launch("topk_merge", err);
 }
 
@@ -853,6 +1086,37 @@ bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
         cand_ids_dev, cand_lp_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
         n_pos, top_k, vocab_size, out_tokens_dev, out_probs_dev);
     return check_launch("dflash2_lazy_select", err);
+}
+
+bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
+                                const float* cand_lp_dev,
+                                const float* cand_lse_dev,
+                                const float* sel_h_dev,
+                                const uint16_t* pred_cb_dev,
+                                const uint16_t* succ_cb_dev,
+                                const int32_t* anchor_tok_dev,
+                                const DraftStochParams* stoch_params_dev,
+                                const int32_t* pen_ids_dev,
+                                const uint32_t* pen_counts_dev,
+                                uint32_t n_pos,
+                                uint32_t cand_stride,
+                                uint32_t rank,
+                                uint32_t vocab_size,
+                                int32_t* out_tokens_dev,
+                                float* out_probs_dev,
+                                DraftPosDist* out_dists_dev,
+                                void* stream,
+                                std::string& err) {
+    if (rank != 256u || cand_stride == 0u || cand_stride > DraftPosDist::kMaxK) {
+        err = "lazy_sample_candidate_path requires rank == 256 and 1 <= cand_stride <= 64";
+        return false;
+    }
+    if (n_pos == 0u) return true;
+    dflash2_lazy_sample_kernel<<<1u, 512u, 0, static_cast<cudaStream_t>(stream)>>>(
+        cand_ids_dev, cand_lp_dev, cand_lse_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
+        stoch_params_dev, pen_ids_dev, pen_counts_dev, n_pos, cand_stride, vocab_size,
+        out_tokens_dev, out_probs_dev, out_dists_dev);
+    return check_launch("dflash2_lazy_sample", err);
 }
 
 }  // namespace extensa::models::qwen4_moe::dflash2_kernels

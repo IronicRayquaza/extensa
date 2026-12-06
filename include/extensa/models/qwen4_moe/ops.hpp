@@ -3,6 +3,10 @@
 #include <cstdint>
 #include <string>
 
+namespace extensa::models::qwen4_moe {
+struct DraftPosDist;
+}  // namespace extensa::models::qwen4_moe
+
 namespace extensa::models::qwen4_moe::kernels {
 
 // Replicate BF16 token embeddings [batch, hidden] -> FP32 R[batch, hc, hidden].
@@ -503,5 +507,47 @@ bool apply_repetition_penalty_batch(float* logits_dev,
                                     float repetition_penalty,
                                     void* stream,
                                     std::string& err);
+
+struct alignas(16) VerifyAcceptResult {
+    uint32_t matched_drafts{0};
+    uint32_t accepted{1};
+    int32_t bonus_tok{-1};
+    uint32_t stopped_on_eos{0};
+    float pos0_entropy{0.0f};
+    uint32_t has_ov_grid{0};
+    float ov_grid[6]{};  // counterfactual sum min(p_0, q_0(beta_m)) for beta in {0.45,0.55,0.65,0.75,0.85,0.95}
+    uint32_t pad[2]{};
+};
+
+// Stage 2 On-GPU Exact Stochastic Verification (Token-Level Leviathan-Chen OR Sun et al. Block Verification):
+// Consumes GPU top-K target logits (`tk_ids_dev`, `tk_vals_dev`) and VRAM `draft_dists_dev` (or point-mass
+// `draft_ids_dev` when `has_stoch_draft == false`), runs exact temperature + top-p + duplicate-ID-summed
+// acceptance/residual/bonus + EOS stop + 6-grid counterfactual overlap telemetry in 1 CTA (~4 us)!
+bool verify_accept_stochastic_batch(const int32_t* tk_ids_dev,
+                                    const float* tk_vals_dev,
+                                    uint32_t V,
+                                    uint32_t eff_k,
+                                    const int32_t* draft_ids_dev,
+                                    const extensa::models::qwen4_moe::DraftPosDist* draft_dists_dev,
+                                    bool has_stoch_draft,
+                                    bool use_block_verify,
+                                    float temperature,
+                                    float top_p,
+                                    uint64_t seed,
+                                    int32_t base_pos,
+                                    int32_t eos_id,
+                                    int32_t eot_id,
+                                    VerifyAcceptResult* out_res_dev,
+                                    void* stream,
+                                    std::string& err);
+
+// Unit-test helper: evaluate device philox_u01 across N (seed, pos, purpose) tuples.
+bool test_philox_u01_gpu(uint64_t seed,
+                         const uint32_t* pos_dev,
+                         const uint32_t* purpose_dev,
+                         uint32_t count,
+                         float* out_u01_dev,
+                         void* stream,
+                         std::string& err);
 
 }  // namespace extensa::models::qwen4_moe::kernels

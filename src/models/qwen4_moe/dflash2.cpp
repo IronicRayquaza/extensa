@@ -125,24 +125,33 @@ namespace {
 
 void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
                                        const float* cand_lp,
+                                       const float* cand_lse,
                                        const float* sel_h,
                                        const uint16_t* pred_cb,
                                        const uint16_t* succ_cb,
                                        int32_t anchor_tok,
                                        int32_t base_pos,
                                        uint32_t n_pos,
-                                       uint32_t top_k,
+                                       uint32_t cand_stride,
+                                       uint32_t target_top_k,
                                        uint32_t rank,
-                                       float temperature,
+                                       float target_temp,
                                        float top_p,
                                        uint64_t seed,
+                                       float beta_low_h,
+                                       float beta_high_h,
+                                       float fixed_mult,
                                        int32_t* out_tokens,
                                        float* out_probs,
                                        DraftPosDist* out_dists) {
     std::vector<float> ph(rank);
-    const uint32_t eff_k = std::min<uint32_t>(top_k, DraftPosDist::kMaxK);
-    const float inv_t = 1.0f / std::max(temperature, 1e-4f);
+    const uint32_t eff_k = std::min<uint32_t>(std::max<uint32_t>(target_top_k, 1u),
+                                              std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK));
+    const uint32_t n_bi = std::min<uint32_t>(eff_k, 16u);
+    const float t_eff = std::max(target_temp, 1e-4f);
+    const float inv_target_t = 1.0f / t_eff;
     int32_t prev = anchor_tok;
+    (void) cand_lse;
 
     for (uint32_t p = 0; p < n_pos; ++p) {
         const uint16_t* pred_row = pred_cb + static_cast<size_t>(prev) * rank;
@@ -151,22 +160,30 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
             ph[r] = bf16_to_f32_host(pred_row[r]) * h_row[r];
         }
 
-        std::pair<float, uint32_t> scored[DraftPosDist::kMaxK];
-        for (uint32_t c = 0; c < eff_k; ++c) {
-            const int32_t cid = cand_ids[static_cast<size_t>(p) * top_k + c];
+        std::pair<float, int32_t> scored[DraftPosDist::kMaxK];
+        float sum_dot = 0.0f;
+        for (uint32_t c = 0; c < n_bi; ++c) {
+            const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + c];
             const uint16_t* succ_row = succ_cb + static_cast<size_t>(cid) * rank;
             float dot = 0.0f;
             for (uint32_t r = 0; r < rank; ++r) {
                 dot += ph[r] * bf16_to_f32_host(succ_row[r]);
             }
-            const float lp = cand_lp[static_cast<size_t>(p) * top_k + c];
-            scored[c] = {lp + dot, c};
+            sum_dot += dot;
+            const float lp = cand_lp[static_cast<size_t>(p) * cand_stride + c];
+            scored[c] = {lp + dot, cid};
         }
-        // Simple insertion sort on <=16 elements (faster than introsort & zero GCC false-positive warnings)
+        const float mean_dot = sum_dot / static_cast<float>(n_bi);
+        for (uint32_t c = n_bi; c < eff_k; ++c) {
+            const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + c];
+            const float lp = cand_lp[static_cast<size_t>(p) * cand_stride + c];
+            scored[c] = {lp + mean_dot, cid};
+        }
         for (uint32_t i = 1u; i < eff_k; ++i) {
             const auto key = scored[i];
             uint32_t j = i;
-            while (j > 0u && scored[j - 1u].first < key.first) {
+            while (j > 0u && (scored[j - 1u].first < key.first ||
+                              (scored[j - 1u].first == key.first && scored[j - 1u].second > key.second))) {
                 scored[j] = scored[j - 1u];
                 --j;
             }
@@ -174,6 +191,23 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
         }
 
         const float max_s = scored[0].first;
+        float probs_nom[DraftPosDist::kMaxK];
+        float sum_nom = 0.0f;
+        for (uint32_t i = 0; i < eff_k; ++i) {
+            probs_nom[i] = std::exp((scored[i].first - max_s) * inv_target_t);
+            sum_nom += probs_nom[i];
+        }
+        const float inv_nom = (sum_nom > 0.0f) ? (1.0f / sum_nom) : (1.0f / static_cast<float>(eff_k));
+        float H_p = 0.0f;
+        for (uint32_t i = 0; i < eff_k; ++i) {
+            const float pi = probs_nom[i] * inv_nom;
+            if (pi > 1e-7f) H_p -= pi * std::log(pi);
+        }
+
+        float mult = (fixed_mult > 0.0f) ? fixed_mult : ((H_p < 1.2f) ? beta_low_h : beta_high_h);
+        mult = std::clamp(mult, 0.35f, 1.25f);
+        const float inv_t = 1.0f / std::max(mult * t_eff, 1e-4f);
+
         float probs[DraftPosDist::kMaxK];
         float sum = 0.0f;
         for (uint32_t i = 0; i < eff_k; ++i) {
@@ -202,9 +236,15 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
 
         auto& dist = out_dists[p];
         dist.count = cut;
+        dist.raw_count = eff_k;
+        dist.entropy = H_p;
         for (uint32_t i = 0; i < cut; ++i) {
-            dist.ids[i] = cand_ids[static_cast<size_t>(p) * top_k + scored[i].second];
+            dist.ids[i] = scored[i].second;
             dist.probs[i] = probs[i];
+        }
+        for (uint32_t i = 0; i < eff_k; ++i) {
+            dist.raw_ids[i] = scored[i].second;
+            dist.raw_scores[i] = scored[i].first;
         }
 
         const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(p));
@@ -219,9 +259,7 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
         }
         const int32_t chosen_id = dist.ids[pick];
         out_tokens[p] = chosen_id;
-        // Use true full-vocab marginal probability exp(cand_lp) for calibrated adaptive verify window sizing!
-        const float chosen_lp = cand_lp[static_cast<size_t>(p) * top_k + scored[pick].second];
-        if (out_probs) out_probs[p] = std::exp(std::min(0.0f, chosen_lp));
+        if (out_probs) out_probs[p] = std::clamp(1.0f - 0.14f * H_p, 0.25f, 0.99f);
         prev = chosen_id;
     }
 }
@@ -255,7 +293,12 @@ void DFlash2Drafter::release() {
     h_emb_ = nullptr;
     h_cand_ids_ = nullptr;
     h_cand_lp_ = nullptr;
+    h_cand_lse_ = nullptr;
     h_sel_h_ = nullptr;
+    h_stoch_params_ = nullptr;
+    d_cand_lse_ = nullptr;
+    d_stoch_params_ = nullptr;
+    d_draft_dists_ = nullptr;
     h_anchor_pos_ = nullptr;
     d_anchor_pos_ = nullptr;
     h_supp_ids_ = nullptr;
@@ -286,6 +329,7 @@ void DFlash2Drafter::reset_supplement() {
     supp_count_ = 0;
     const uint32_t sp_end = std::min<uint32_t>(cfg_.vocab_size, kSpecialBase + kSpecialCount);
     for (uint32_t id = kSpecialBase; id < sp_end && supp_count_ < kMaxSuppTokens; ++id) {
+        if (draft_vocab_limit_ > 0u && id < draft_vocab_limit_) continue;
         h_supp_ids_[supp_count_++] = static_cast<int32_t>(id);
         supp_bitset_[id >> 3] |= static_cast<uint8_t>(1u << (id & 7u));
     }
@@ -556,9 +600,12 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_up_ = alloc_f32(static_cast<uint64_t>(B) * FF);
     d_mlp_h_ = alloc_f32(static_cast<uint64_t>(B) * FF);
     d_sel_h_out_ = alloc_f32(static_cast<uint64_t>(B) * cfg_.selector_rank);
-    d_cand_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(B) * cfg_.selector_top_k * sizeof(int32_t), 256));
-    d_cand_lp_ = alloc_f32(static_cast<uint64_t>(B) * cfg_.selector_top_k);
-    d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, cfg_.selector_top_k));
+    d_cand_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(B) * DraftPosDist::kMaxK * sizeof(int32_t), 256));
+    d_cand_lp_ = alloc_f32(static_cast<uint64_t>(B) * DraftPosDist::kMaxK);
+    d_cand_lse_ = alloc_f32(B);
+    d_stoch_params_ = static_cast<DraftStochParams*>(runtime_vram_.alloc(sizeof(DraftStochParams), 256));
+    d_draft_dists_ = static_cast<DraftPosDist*>(runtime_vram_.alloc(16ull * sizeof(DraftPosDist), 256));
+    d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK));
     d_sp_logits_ = alloc_f32(static_cast<uint64_t>(B) * kMaxSuppTokens);
     d_anchor_pos_ = static_cast<int32_t*>(runtime_vram_.alloc(256, 256));
     d_supp_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxSuppTokens) * sizeof(int32_t), 256));
@@ -569,14 +616,16 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     if (!cuda_alloc_pinned_small(h_pinned_, 128ull << 10, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_);
     h_emb_ = reinterpret_cast<uint16_t*>(hb);                  // 32 KB (8 * 2048 * 2)
-    h_cand_ids_ = reinterpret_cast<int32_t*>(hb + 65536);      // up to 4 KB
-    h_cand_lp_ = reinterpret_cast<float*>(hb + 69632);         // up to 4 KB
+    h_cand_ids_ = reinterpret_cast<int32_t*>(hb + 65536);      // up to 4 KB (16 * 64 * 4)
+    h_cand_lp_ = reinterpret_cast<float*>(hb + 69632);         // up to 4 KB (16 * 64 * 4)
     h_sel_h_ = reinterpret_cast<float*>(hb + 73728);           // 8 KB (8 * 256 * 4)
     h_anchor_pos_ = reinterpret_cast<int32_t*>(hb + 81920);    // 8 bytes ([0]=pos, [1]=anchor_tok)
     h_supp_ids_ = reinterpret_cast<int32_t*>(hb + 82176);      // 2 KB (512 * 4)
     h_supp_count_ = reinterpret_cast<uint32_t*>(hb + 84224);   // 4 bytes
     h_out_draft_ = reinterpret_cast<int32_t*>(hb + 84480);     // 64 bytes
     h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);// 64 bytes (contiguous with h_out_draft_!)
+    h_cand_lse_ = reinterpret_cast<float*>(hb + 84736);        // 64 bytes
+    h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + 84992); // 64 bytes
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
 
@@ -657,7 +706,17 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                            DraftPosDist* out_dists,
                            float draft_temp,
                            float draft_top_p,
-                           uint64_t draft_seed) {
+                           uint64_t draft_seed,
+                           uint32_t target_top_k,
+                           float rep_penalty,
+                           const int32_t* pen_ids_dev,
+                           const uint32_t* pen_counts_dev,
+                           uint32_t n_pen,
+                           float beta_low_h,
+                           float beta_high_h,
+                           float fixed_mult,
+                           bool* out_gpu_stoch_used) {
+    if (out_gpu_stoch_used) *out_gpu_stoch_used = false;
     if (!loaded_) {
         err = "dflash2: drafter not loaded";
         return false;
@@ -703,11 +762,32 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         supp_dirty_ = false;
     }
 
-    const bool stochastic = (draft_temp > 0.0f && out_dists != nullptr);
-    bool gpu_sel_active = use_gpu_selector_ && !stochastic;
+    const bool stochastic = (draft_temp > 0.0f && (out_dists != nullptr || out_gpu_stoch_used != nullptr));
+    bool gpu_sel_active = use_gpu_selector_;
     if (const char* env_cpu = std::getenv("EXTENSA_CPU_SELECTOR")) {
         if (std::atoi(env_cpu) != 0) gpu_sel_active = false;
     }
+    const uint32_t k_cand = cfg_.selector_top_k;
+    const uint32_t eff_k_clamped = std::min<uint32_t>(
+        std::max<uint32_t>(target_top_k > 0u ? target_top_k : k_cand, 1u), k_cand);
+    if (stochastic && gpu_sel_active) {
+        DraftStochParams sp{};
+        sp.seed = draft_seed;
+        sp.base_pos = pos;
+        sp.target_temp = draft_temp;
+        sp.top_p = draft_top_p;
+        sp.eff_k = eff_k_clamped;
+        sp.rep_penalty = rep_penalty;
+        sp.n_pen = (pen_ids_dev && pen_counts_dev) ? n_pen : 0u;
+        sp.beta_low_h = beta_low_h;
+        sp.beta_high_h = beta_high_h;
+        sp.fixed_mult = fixed_mult;
+        *h_stoch_params_ = sp;
+        if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams), stream, err)) return false;
+    }
+
+    const void* g_pen_ids = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_ids_dev) : nullptr;
+    const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
 
     void* graph_exec = nullptr;
     for (const auto& g : draft_graphs_) {
@@ -715,7 +795,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             g.eff_vocab == eff_vocab &&
             g.logits == static_cast<const void*>(d_logits_buf) &&
             g.stream == stream &&
-            g.gpu_sel == gpu_sel_active) {
+            g.gpu_sel == gpu_sel_active &&
+            g.stochastic == stochastic &&
+            g.pen_ids == g_pen_ids &&
+            g.pen_counts == g_pen_cnt) {
             graph_exec = g.exec;
             break;
         }
@@ -785,36 +868,55 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                d_xn_, d_sp_logits_, D1, stream, err)) {
                     return false;
                 }
-                if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, eff_vocab, cfg_.selector_top_k,
+                if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, eff_vocab, k_cand,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     d_sp_logits_, 0u, kMaxSuppTokens,
-                                                    d_supp_ids_, d_supp_count_, cfg_.vocab_size)) {
+                                                    d_supp_ids_, d_supp_count_, cfg_.vocab_size,
+                                                    stochastic ? d_cand_lse_ : nullptr)) {
                     return false;
                 }
             } else {
                 if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
-                if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, cfg_.selector_top_k,
-                                                    d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err)) {
+                if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, k_cand,
+                                                    d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
+                                                    nullptr, 0u, 0u, nullptr, nullptr, 0u,
+                                                    stochastic ? d_cand_lse_ : nullptr)) {
                     return false;
                 }
             }
             if (!ops::gemv_fp8_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
 
-            // 4. GPU Lazy Rank-256 Selector (reads 60.9 KB over PCIe, D2Hs only 128 B!) or CPU fallback (~8 KB D2H)
+            // 4. GPU Lazy Rank-256 Selector (reads 60.9 KB over PCIe, D2Hs only 128 B!) or CPU fallback
             if (gpu_sel_active) {
-                if (!dflash2_kernels::lazy_select_candidate_path(
-                        d_cand_ids_, d_cand_lp_, d_sel_h_out_,
-                        static_cast<const uint16_t*>(d_pred_cb_mapped_),
-                        static_cast<const uint16_t*>(d_succ_cb_mapped_),
-                        d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
-                        d_out_draft_, d_out_probs_, stream, err)) {
-                    return false;
+                if (stochastic) {
+                    if (!dflash2_kernels::lazy_sample_candidate_path(
+                            d_cand_ids_, d_cand_lp_, d_cand_lse_, d_sel_h_out_,
+                            static_cast<const uint16_t*>(d_pred_cb_mapped_),
+                            static_cast<const uint16_t*>(d_succ_cb_mapped_),
+                            d_anchor_pos_ + 1, d_stoch_params_, pen_ids_dev, pen_counts_dev,
+                            D1, k_cand, cfg_.selector_rank, cfg_.vocab_size,
+                            d_out_draft_, d_out_probs_, d_draft_dists_, stream, err)) {
+                        return false;
+                    }
+                } else {
+                    if (!dflash2_kernels::lazy_select_candidate_path(
+                            d_cand_ids_, d_cand_lp_, d_sel_h_out_,
+                            static_cast<const uint16_t*>(d_pred_cb_mapped_),
+                            static_cast<const uint16_t*>(d_succ_cb_mapped_),
+                            d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
+                            d_out_draft_, d_out_probs_, stream, err)) {
+                        return false;
+                    }
                 }
                 if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 32u * sizeof(uint32_t), stream, err)) return false;
             } else {
-                const uint64_t cand_n = static_cast<uint64_t>(D1) * cfg_.selector_top_k;
+                const uint64_t cand_n = static_cast<uint64_t>(D1) * k_cand;
                 if (!cuda_copy_d2h_async(h_cand_ids_, d_cand_ids_, cand_n * sizeof(int32_t), stream, err)) return false;
                 if (!cuda_copy_d2h_async(h_cand_lp_, d_cand_lp_, cand_n * sizeof(float), stream, err)) return false;
+                if (stochastic) {
+                    if (!cuda_copy_d2h_async(h_cand_lse_, d_cand_lse_, static_cast<uint64_t>(D1) * sizeof(float), stream, err))
+                        return false;
+                }
                 if (!cuda_copy_d2h_async(h_sel_h_, d_sel_h_out_, static_cast<uint64_t>(D1) * cfg_.selector_rank * sizeof(float),
                                          stream, err)) {
                     return false;
@@ -835,7 +937,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             err = end_err;
             return false;
         }
-        if (draft_graphs_.size() >= 4u) {
+        if (draft_graphs_.size() >= 8u) {
             if (draft_graphs_.front().exec) cuda_graph_exec_destroy(draft_graphs_.front().exec);
             draft_graphs_.erase(draft_graphs_.begin());
         }
@@ -846,6 +948,9 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         entry.logits = static_cast<const void*>(d_logits_buf);
         entry.stream = stream;
         entry.gpu_sel = gpu_sel_active;
+        entry.stochastic = stochastic;
+        entry.pen_ids = g_pen_ids;
+        entry.pen_counts = g_pen_cnt;
         draft_graphs_.push_back(entry);
         graph_exec = exec;
     }
@@ -856,6 +961,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     if (gpu_sel_active) {
         std::memcpy(out_draft, h_out_draft_, static_cast<size_t>(D1) * sizeof(int32_t));
         if (out_probs) std::memcpy(out_probs, h_out_probs_, static_cast<size_t>(D1) * sizeof(float));
+        if (stochastic && out_gpu_stoch_used) *out_gpu_stoch_used = true;
     } else {
         const uint16_t* pred_ptr = h_pred_cb_mapped_
             ? static_cast<const uint16_t*>(h_pred_cb_mapped_)
@@ -864,10 +970,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             ? static_cast<const uint16_t*>(h_succ_cb_mapped_)
             : host_succ_cb_.data();
         if (stochastic) {
-            dflash2_sample_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
+            dflash2_sample_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_cand_lse_, h_sel_h_,
                                               pred_ptr, succ_ptr,
-                                              anchor_tok, pos, D1, cfg_.selector_top_k, cfg_.selector_rank,
+                                              anchor_tok, pos, D1, k_cand, eff_k_clamped, cfg_.selector_rank,
                                               draft_temp, draft_top_p, draft_seed,
+                                              beta_low_h, beta_high_h, fixed_mult,
                                               out_draft, out_probs, out_dists);
         } else {
             dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,

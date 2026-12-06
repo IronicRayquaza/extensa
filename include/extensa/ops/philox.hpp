@@ -2,6 +2,12 @@
 
 #include <cstdint>
 
+#ifdef __CUDACC__
+#define EXTENSA_HD __host__ __device__ __forceinline__
+#else
+#define EXTENSA_HD inline
+#endif
+
 namespace extensa::ops {
 
 // Stateless Philox4x32-10 counter-based PRNG (SPEC-09 §3.2.3):
@@ -10,7 +16,7 @@ struct Philox4x32 {
     uint32_t v[4];
 };
 
-inline Philox4x32 philox4x32_10(uint64_t seed, uint32_t ctr0, uint32_t ctr1, uint32_t ctr2 = 0u, uint32_t ctr3 = 0u) {
+EXTENSA_HD Philox4x32 philox4x32_10(uint64_t seed, uint32_t ctr0, uint32_t ctr1, uint32_t ctr2 = 0u, uint32_t ctr3 = 0u) {
     constexpr uint32_t kMul0 = 0xD2511F53u;
     constexpr uint32_t kMul1 = 0xCD9E8D57u;
     constexpr uint32_t kWeyl0 = 0x9E3779B9u;
@@ -20,6 +26,9 @@ inline Philox4x32 philox4x32_10(uint64_t seed, uint32_t ctr0, uint32_t ctr1, uin
     uint32_t k1 = static_cast<uint32_t>(seed >> 32);
     uint32_t c0 = ctr0, c1 = ctr1, c2 = ctr2, c3 = ctr3;
 
+#ifdef __CUDACC__
+#pragma unroll
+#endif
     for (int round = 0; round < 10; ++round) {
         const uint64_t p0 = static_cast<uint64_t>(kMul0) * c0;
         const uint64_t p1 = static_cast<uint64_t>(kMul1) * c2;
@@ -38,7 +47,7 @@ inline Philox4x32 philox4x32_10(uint64_t seed, uint32_t ctr0, uint32_t ctr1, uin
 }
 
 // Convert 32-bit uniform output to [0, 1) float with exact 24-bit mantissa spacing.
-inline float philox_u01(uint64_t seed, uint32_t position, uint32_t purpose, uint32_t sub_seq = 0u) {
+EXTENSA_HD float philox_u01(uint64_t seed, uint32_t position, uint32_t purpose, uint32_t sub_seq = 0u) {
     const auto r = philox4x32_10(seed, position, purpose, sub_seq, 0u);
     return static_cast<float>(r.v[0] >> 8) * (1.0f / 16777216.0f);
 }
@@ -49,6 +58,9 @@ enum PhiloxPurpose : uint32_t {
     kPhiloxCorrect = 2u,
     kPhiloxBonus = 3u,
     kPhiloxDraft = 4u,
+    kPhiloxDraftB = 5u,
+    kPhiloxTreeAccept = 6u,
+    kPhiloxTreeCorrect = 7u,
 };
 
 }  // namespace extensa::ops

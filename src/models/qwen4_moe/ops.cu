@@ -1,5 +1,7 @@
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/ops/fp_unpack.cuh"
+#include "extensa/ops/philox.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -2374,6 +2376,300 @@ __global__ void apply_repetition_penalty_batch_kernel(float* __restrict__ logits
     *slot = x;
 }
 
+__global__ void test_philox_u01_kernel(uint64_t seed,
+                                       const uint32_t* __restrict__ pos,
+                                       const uint32_t* __restrict__ purpose,
+                                       uint32_t count,
+                                       float* __restrict__ out_u01) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    out_u01[idx] = ops::philox_u01(seed, pos[idx], purpose[idx]);
+}
+
+__device__ __forceinline__ double lookup_q_sum_dev(const DraftPosDist* __restrict__ draft_dists,
+                                                   const int32_t* __restrict__ draft_ids,
+                                                   bool has_stoch_draft,
+                                                   uint32_t r,
+                                                   int32_t tok_id) {
+    if (!has_stoch_draft) return (tok_id == draft_ids[r]) ? 1.0 : 0.0;
+    const DraftPosDist& qd = draft_dists[r];
+    double s = 0.0;
+    const uint32_t cnt = min(qd.count, DraftPosDist::kMaxK);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (qd.ids[i] == tok_id) s += static_cast<double>(qd.probs[i]);
+    }
+    return s;
+}
+
+__global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_ids,
+                                                const float* __restrict__ tk_vals,
+                                                uint32_t V,
+                                                uint32_t eff_k,
+                                                const int32_t* __restrict__ draft_ids,
+                                                const DraftPosDist* __restrict__ draft_dists,
+                                                bool has_stoch_draft,
+                                                bool use_block_verify,
+                                                float temperature,
+                                                float top_p,
+                                                uint64_t seed,
+                                                int32_t base_pos,
+                                                int32_t eos_id,
+                                                int32_t eot_id,
+                                                VerifyAcceptResult* __restrict__ out_res) {
+    constexpr uint32_t kMaxV = 16u;
+    constexpr uint32_t kMaxK = 64u;
+    __shared__ int32_t s_p_ids[kMaxV][kMaxK];
+    __shared__ float s_p_probs[kMaxV][kMaxK];
+    __shared__ uint32_t s_p_cnt[kMaxV];
+
+    const uint32_t tid = threadIdx.x;  // 0..255
+    const uint32_t wid = tid >> 5;     // 0..7
+    const uint32_t lane = tid & 31u;   // 0..31
+    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+
+    // 1. All 8 warps build exact normalized target distributions p_0 .. p_{V-1} in parallel
+    for (uint32_t r = wid; r < V; r += 8u) {
+        if (lane == 0u) {
+            const size_t base = static_cast<size_t>(r) * eff_k;
+            const float ml = tk_vals[base];
+            float sum = 0.0f;
+            for (uint32_t i = 0u; i < eff_k; ++i) {
+                s_p_ids[r][i] = tk_ids[base + i];
+                const float ex = expf((tk_vals[base + i] - ml) * inv_t);
+                s_p_probs[r][i] = ex;
+                sum += ex;
+            }
+            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(eff_k));
+            for (uint32_t i = 0u; i < eff_k; ++i) s_p_probs[r][i] *= inv_sum;
+
+            uint32_t cut = eff_k;
+            if (top_p < 1.0f) {
+                float cum = 0.0f;
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    cum += s_p_probs[r][i];
+                    if (cum >= top_p) {
+                        cut = i + 1u;
+                        break;
+                    }
+                }
+                float nsum = 0.0f;
+                for (uint32_t i = 0u; i < cut; ++i) nsum += s_p_probs[r][i];
+                if (nsum > 0.0f) {
+                    const float inv_n = 1.0f / nsum;
+                    for (uint32_t i = 0u; i < cut; ++i) s_p_probs[r][i] *= inv_n;
+                }
+            }
+            s_p_cnt[r] = cut;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t n_draft = (V > 0u) ? (V - 1u) : 0u;
+
+    // 2. Warps 1..6 compute 6-grid counterfactual overlap at position 0 in parallel with Warp 0's accept/reject!
+    if (wid >= 1u && wid <= 6u && lane == 0u) {
+        static constexpr float kBetaGrid[6] = {0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f};
+        const uint32_t m = wid - 1u;
+        float ov = 0.0f;
+        if (has_stoch_draft && n_draft > 0u && draft_dists != nullptr) {
+            const DraftPosDist& q0 = draft_dists[0];
+            const uint32_t rk = min(q0.raw_count, kMaxK);
+            if (rk > 0u) {
+                const float inv_dt = 1.0f / fmaxf(kBetaGrid[m] * temperature, 1e-4f);
+                const float max_s = q0.raw_scores[0];
+                float qp[kMaxK];
+                float qsum = 0.0f;
+                for (uint32_t i = 0u; i < rk; ++i) {
+                    qp[i] = expf((q0.raw_scores[i] - max_s) * inv_dt);
+                    qsum += qp[i];
+                }
+                const float inv_qs = (qsum > 0.0f) ? (1.0f / qsum) : (1.0f / static_cast<float>(rk));
+                for (uint32_t i = 0u; i < rk; ++i) qp[i] *= inv_qs;
+                uint32_t qcut = rk;
+                if (top_p < 1.0f) {
+                    float cum = 0.0f;
+                    for (uint32_t i = 0u; i < rk; ++i) {
+                        cum += qp[i];
+                        if (cum >= top_p) {
+                            qcut = i + 1u;
+                            break;
+                        }
+                    }
+                    float nsum = 0.0f;
+                    for (uint32_t i = 0u; i < qcut; ++i) nsum += qp[i];
+                    if (nsum > 0.0f) {
+                        const float inv_n = 1.0f / nsum;
+                        for (uint32_t i = 0u; i < qcut; ++i) qp[i] *= inv_n;
+                    }
+                }
+                const uint32_t pc = s_p_cnt[0];
+                for (uint32_t i = 0u; i < pc; ++i) {
+                    const int32_t pid = s_p_ids[0][i];
+                    float qx = 0.0f;
+                    for (uint32_t j = 0u; j < qcut; ++j) {
+                        if (q0.raw_ids[j] == pid) qx += qp[j];
+                    }
+                    ov += fminf(s_p_probs[0][i], qx);
+                }
+            }
+        }
+        out_res->ov_grid[m] = ov;
+    }
+
+    // 3. Thread 0 runs exact Token-Level Leviathan-Chen OR Sun et al. Block Verification (in FP64 for zero drift)
+    if (tid == 0u) {
+        auto lookup_p = [&](uint32_t r, int32_t tok_id) -> double {
+            const uint32_t pc = s_p_cnt[r];
+            for (uint32_t i = 0u; i < pc; ++i) {
+                if (s_p_ids[r][i] == tok_id) return static_cast<double>(s_p_probs[r][i]);
+            }
+            return 0.0;
+        };
+
+        auto sample_from_p = [&](uint32_t r, uint32_t sample_pos, uint32_t purpose) -> int32_t {
+            const uint32_t pc = s_p_cnt[r];
+            double draw = static_cast<double>(ops::philox_u01(seed, sample_pos, purpose));
+            int32_t pick = s_p_ids[r][pc - 1u];
+            for (uint32_t i = 0u; i < pc; ++i) {
+                draw -= static_cast<double>(s_p_probs[r][i]);
+                if (draw <= 0.0) {
+                    pick = s_p_ids[r][i];
+                    break;
+                }
+            }
+            return pick;
+        };
+
+        auto sample_residual = [&](uint32_t r, double rho_scale, int32_t fallback_tok, uint32_t sample_pos) -> int32_t {
+            const uint32_t pc = s_p_cnt[r];
+            double rem = 0.0;
+            for (uint32_t i = 0u; i < pc; ++i) {
+                const double qx = lookup_q_sum_dev(draft_dists, draft_ids, has_stoch_draft, r, s_p_ids[r][i]);
+                const double diff = rho_scale * static_cast<double>(s_p_probs[r][i]) - qx;
+                if (diff > 0.0) rem += diff;
+            }
+            if (rem <= 0.0) return fallback_tok;
+            double draw = static_cast<double>(ops::philox_u01(seed, sample_pos, ops::kPhiloxCorrect)) * rem;
+            int32_t chosen = fallback_tok;  // overwritten by last positive-mass token (Opus P2 #8)
+            for (uint32_t i = 0u; i < pc; ++i) {
+                const double qx = lookup_q_sum_dev(draft_dists, draft_ids, has_stoch_draft, r, s_p_ids[r][i]);
+                const double diff = rho_scale * static_cast<double>(s_p_probs[r][i]) - qx;
+                if (diff <= 0.0) continue;
+                chosen = s_p_ids[r][i];
+                draw -= diff;
+                if (draw <= 0.0) break;
+            }
+            return chosen;
+        };
+
+        uint32_t matched = 0u;
+        int32_t bonus_tok = -1;
+
+        if (n_draft == 0u) {
+            bonus_tok = sample_from_p(0u, static_cast<uint32_t>(base_pos + 1), ops::kPhiloxBonus);
+        } else if (use_block_verify && has_stoch_draft) {
+            // Exact Block Verification (Sun et al., NeurIPS 2024, Algorithm 4)
+            double rho[kMaxV + 1u];
+            rho[0] = 1.0;
+            for (uint32_t j = 0u; j < n_draft; ++j) {
+                const int32_t d = draft_ids[j];
+                const double pd = lookup_p(j, d);
+                const double qd = lookup_q_sum_dev(draft_dists, draft_ids, true, j, d);
+                rho[j + 1u] = (qd > 0.0) ? fmin(1.0, rho[j] * (pd / qd)) : 0.0;
+            }
+
+            bool resolved = false;
+            // Full-block test i = n_draft
+            const double u_full = static_cast<double>(
+                ops::philox_u01(seed, static_cast<uint32_t>(base_pos + static_cast<int32_t>(n_draft)),
+                                ops::kPhiloxAccept, 1u));
+            if (u_full < rho[n_draft]) {
+                matched = n_draft;
+                bonus_tok = sample_from_p(n_draft, static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(n_draft)),
+                                          ops::kPhiloxBonus);
+                resolved = true;
+            }
+
+            // Backward sub-block scan i = n_draft - 1 down to 1
+            if (!resolved) {
+                for (int i = static_cast<int>(n_draft) - 1; i >= 1; --i) {
+                    const uint32_t iu = static_cast<uint32_t>(i);
+                    const double ri = rho[iu];
+                    if (ri <= 0.0) continue;
+                    const uint32_t pc = s_p_cnt[iu];
+                    double z = 0.0;
+                    for (uint32_t k = 0u; k < pc; ++k) {
+                        const double qx = lookup_q_sum_dev(draft_dists, draft_ids, true, iu, s_p_ids[iu][k]);
+                        const double diff = ri * static_cast<double>(s_p_probs[iu][k]) - qx;
+                        if (diff > 0.0) z += diff;
+                    }
+                    // Exact identity: Zbar = sum_y max(0, q(y) - rho_i * p(y)) = Z + (1 - rho_i)
+                    const double zbar = z + (1.0 - ri);
+                    const double u_i = static_cast<double>(
+                        ops::philox_u01(seed, static_cast<uint32_t>(base_pos + i), ops::kPhiloxAccept, 1u));
+                    if (z > 0.0 && (zbar <= 0.0 || u_i < (z / zbar))) {
+                        matched = iu;
+                        bonus_tok = sample_residual(iu, ri, draft_ids[iu],
+                                                    static_cast<uint32_t>(base_pos + 1 + i));
+                        resolved = true;
+                        break;
+                    }
+                }
+            }
+
+            // Zero-match fallback i = 0
+            if (!resolved) {
+                matched = 0u;
+                bonus_tok = sample_residual(0u, 1.0, draft_ids[0], static_cast<uint32_t>(base_pos + 1));
+            }
+        } else {
+            // Exact Token-Level Leviathan-Chen rejection sampling
+            for (uint32_t r = 0u; r < n_draft; ++r) {
+                const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(r));
+                const int32_t d = draft_ids[r];
+                const double pd = lookup_p(r, d);
+                const double qd = lookup_q_sum_dev(draft_dists, draft_ids, has_stoch_draft, r, d);
+                const double accept_prob = (qd > 0.0) ? fmin(1.0, pd / qd) : pd;
+                if (static_cast<double>(ops::philox_u01(seed, sample_pos, ops::kPhiloxAccept)) < accept_prob) {
+                    ++matched;
+                } else {
+                    bonus_tok = sample_residual(r, 1.0, d, sample_pos);
+                    break;
+                }
+            }
+            if (bonus_tok < 0) {
+                bonus_tok = sample_from_p(n_draft, static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(n_draft)),
+                                          ops::kPhiloxBonus);
+            }
+        }
+
+        // Exact EOS/EOT stopping semantics (engine.cpp:2458-2471)
+        uint32_t accepted = matched + 1u;
+        uint32_t stopped_on_eos = 0u;
+        for (uint32_t i = 0u; i < matched; ++i) {
+            const int32_t dt = draft_ids[i];
+            if (dt == eos_id || dt == eot_id) {
+                accepted = i + 1u;
+                stopped_on_eos = 1u;
+                bonus_tok = -1;
+                break;
+            }
+        }
+
+        out_res->matched_drafts = matched;
+        out_res->accepted = accepted;
+        out_res->bonus_tok = bonus_tok;
+        out_res->stopped_on_eos = stopped_on_eos;
+        out_res->pos0_entropy = (has_stoch_draft && n_draft > 0u && draft_dists != nullptr)
+                                    ? draft_dists[0].entropy
+                                    : 0.0f;
+        out_res->has_ov_grid = (has_stoch_draft && n_draft > 0u && draft_dists != nullptr &&
+                                draft_dists[0].raw_count > 0u)
+                                   ? 1u
+                                   : 0u;
+    }
+}
+
 }  // namespace
 
 bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev, float* R_dev, uint32_t hidden, uint32_t hc,
@@ -2824,6 +3120,48 @@ bool apply_repetition_penalty_batch(float* logits_dev,
     apply_repetition_penalty_batch_kernel<<<dim3((n_pen + 127u) / 128u, batch), 128u, 0, cs>>>(
         logits_dev, vocab, pen_ids_dev, pen_counts_dev, n_pen, draft_ids_dev, n_draft, repetition_penalty);
     return check_launch("apply_repetition_penalty_batch", err);
+}
+
+bool verify_accept_stochastic_batch(const int32_t* tk_ids_dev,
+                                    const float* tk_vals_dev,
+                                    uint32_t V,
+                                    uint32_t eff_k,
+                                    const int32_t* draft_ids_dev,
+                                    const DraftPosDist* draft_dists_dev,
+                                    bool has_stoch_draft,
+                                    bool use_block_verify,
+                                    float temperature,
+                                    float top_p,
+                                    uint64_t seed,
+                                    int32_t base_pos,
+                                    int32_t eos_id,
+                                    int32_t eot_id,
+                                    VerifyAcceptResult* out_res_dev,
+                                    void* stream,
+                                    std::string& err) {
+    if (V == 0u || V > 16u || eff_k == 0u || eff_k > 64u) {
+        err = "verify_accept_stochastic_batch requires 1 <= V <= 16 and 1 <= eff_k <= 64";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    verify_accept_stochastic_kernel<<<1u, 256u, 0, cs>>>(
+        tk_ids_dev, tk_vals_dev, V, eff_k, draft_ids_dev, draft_dists_dev,
+        has_stoch_draft, use_block_verify, temperature, top_p, seed, base_pos,
+        eos_id, eot_id, out_res_dev);
+    return check_launch("verify_accept_stochastic_batch", err);
+}
+
+bool test_philox_u01_gpu(uint64_t seed,
+                         const uint32_t* pos_dev,
+                         const uint32_t* purpose_dev,
+                         uint32_t count,
+                         float* out_u01_dev,
+                         void* stream,
+                         std::string& err) {
+    if (count == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    test_philox_u01_kernel<<<(count + 255u) / 256u, 256u, 0, cs>>>(seed, pos_dev, purpose_dev, count, out_u01_dev);
+    return check_launch("test_philox_u01_gpu", err);
 }
 
 }  // namespace extensa::models::qwen4_moe::kernels
