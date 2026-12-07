@@ -1,0 +1,17 @@
+# Merging Two Sorted Vectors in C++20
+
+```cpp
+#include <vector>
+#include <algorithm>
+
+std::vector<int> mergeSortedVectors(const std::vector<int>& a, const std::vector<int>& b) {
+    std::vector<int> result;
+    result.reserve(a.size() + b.size());  // avoid reallocations
+    std::merge(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(result));
+    return result;
+}
+```
+
+## How It Works
+
+- **`std::merge`** performs the classic two-pointer

@@ -1,0 +1,24 @@
+[extensa] note: 11.78 GiB host RAM available (< 18.9 GiB for pinned experts) — using laptop-safe pageable expert arena.
+	Command being timed: "./build/extensa load-test /opt/models/qwen4-35b-a3b-nvfp4 --ctx 16384"
+	User time (seconds): 39.31
+	System time (seconds): 173.32
+	Percent of CPU this job got: 95%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 3:41.93
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 12777732
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 12962
+	Minor (reclaiming a frame) page faults: 1540162
+	Voluntary context switches: 44802
+	Involuntary context switches: 21246
+	Swaps: 0
+	File system inputs: 49282128
+	File system outputs: 16
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

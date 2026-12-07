@@ -1,0 +1,15 @@
+Model directory: /opt/models/qwen4-35b-a3b-nvfp4
+Architecture:    qwen4_moe (40 layers: 30 GDN + 10 QSA, H=2048, E=256 top-8, V=248320)
+Safetensors:     11 shards, 124267 tensors, 43.64 GiB total
+
+=== Extensa Memory Plan (Qwen4-35B-A3B on NVIDIA GeForce RTX 3050 Laptop GPU) ===
+  GPU: sm_86, 16 SMs, 4.00 GiB total / 3.22 GiB free, L2 1.5 MiB (persist 1.0 MiB)
+  [VRAM] Dense weights (Q6/FP8):      1.79 GiB
+  [VRAM] GDN state (FP32, L2-fit):    64.0 MiB (constant at any ctx)
+  [VRAM] QSA KV @ 16K (elastic):      2.0 MiB static (on-demand 1K pages + host cold spill)
+  [VRAM] Workspace / scratch:         48.0 MiB
+  [VRAM] Unified Expert Cache:        1.07 GiB (650 / 10240 slots = 6.3%)
+  [VRAM] Planned Total / Headroom:    2.97 GiB / 256 MiB
+  [RAM ] Pinned NVFP4 Experts:       16.88 GiB (GPU-mapped for dual-bus CPU+PCIe)
+  [RAM ] Host embed_tokens (BF16):    0.95 GiB
+  [NVMe] PLE N-gram table (FP8):     19.07 GiB (io_uring O_DIRECT, 0 GiB pinned RAM)

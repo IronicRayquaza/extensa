@@ -1,0 +1,7 @@
+[extensa] loading model from /opt/models/qwen4-35b-a3b-nvfp4 (ctx=8192, prompt=52 tok)...
+[extensa] note: 11.78 GiB host RAM available (< 18.9 GiB for pinned experts) — using laptop-safe pageable expert arena.
+[extensa] ready: dense=15.43s, experts=237.96s, vram_cache=780/10240 slots (warm=0 in 0.00s)
+[extensa] prefill: 52 tok in 50.25s (1.0 tok/s, cache hit 28.9%)
+[extensa] decode: 128 tok in 125.26s (1.02 tok/s | cache hit 45.3% | ple_io 167.7ms | miss_cpu 92552.5ms)
+[profile ms/tok] hc=34.38 gdn=66.31 qsa=16.79 rtr+sh=22.65 miss_dma=0.00 moe_gpu=793.43 lm_head=26.45 ple_gpu=1.39 ple_io=1.32
+wall=449.55 s maxrss=12780636 KB majflt=491360

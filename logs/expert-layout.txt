@@ -1,0 +1,17 @@
+experts found: 10240
+experts split across shards: 2
+distinct relative layouts: 10238  most common spans: {2751883636: 1, 2753456476: 1, 2755029316: 1}
+start alignment (4K-aligned?, offset mod 64): {(False, 56): 1166, (False, 16): 1166, (False, 8): 1166, (False, 48): 1165}
+example layout (1 expert(s)):
+  +         0       4 B      F32 down_proj.input_scale
+  +         4       4 B      F32 down_proj.weight_scale_2
+  +         8       4 B      F32 gate_proj.input_scale
+  +        12       4 B      F32 gate_proj.weight_scale_2
+  +        16       4 B      F32 up_proj.input_scale
+  +        20       4 B      F32 up_proj.weight_scale_2
+  +2469161332   65536 B  F8_E4M3 down_proj.weight_scale
+  +2469226868   65536 B  F8_E4M3 gate_proj.weight_scale
+  +2469292404   65536 B  F8_E4M3 up_proj.weight_scale
+  +2750310772  524288 B       U8 down_proj.weight
+  +2750835060  524288 B       U8 gate_proj.weight
+  +2751359348  524288 B       U8 up_proj.weight
