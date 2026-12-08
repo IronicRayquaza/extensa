@@ -1,0 +1,7 @@
+**Three things to check:**
+
+1. **Fingerprint validation on load** — verify that the fingerprint check actually detects a stale or corrupted cache file (e.g., after a model update or partial write) and refuses to map it rather than silently serving wrong weights.
+
+2. **Huge-page fallback correctness** — confirm that when `madvise(MADV_HUGEPAGE)` or equivalent fails (fragmented memory, cgroup limits, non-thp-enabled kernel), the code degrades gracefully to normal pages without leaking the hint or crashing.
+
+3. **Read-only mapping lifetime vs. file lifecycle** — ensure the

@@ -1,0 +1,9 @@
+
+=== Extensa Phase 1 Real-Model Load Verified ===
+  Dense FP8 VRAM:         1.79 / 1.79 GiB used (loaded & quantized in 21.49s)
+  Host NVFP4 Experts:     16.88 GiB (10,240 slots packed in 0.10s, pinned=file-backed (--expert-store mmap), GPU-mapped=no)
+  VRAM Expert Cache:      649 / 10240 slots (1.07 GiB, bulk-DMA verified)
+  Live VRAM free:         3.22 GiB -> 0.36 GiB (delta 2.86 GiB)
+  PLE io_uring store:     5 files, 160003584 rows (19.07 GiB, O_DIRECT=ON, scale=0.005127)
+  PLE NVMe benchmark:     634.9 us / token (16 random 128B rows via io_uring, chk=30887)
+EXIT=0

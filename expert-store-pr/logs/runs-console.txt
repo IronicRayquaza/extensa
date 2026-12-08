@@ -1,0 +1,172 @@
+##### console of benchmark batch b81dzqwgn
+=== mmap-normal (09:13:23)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=normal)
+[extensa] prefill: 52 tok in 111.47s (0.5 tok/s, cache hit 43.9%)
+[extensa] decode: 128 tok in 141.51s (0.90 tok/s | cache hit 46.5% | ple_io 106.3ms | miss_cpu 103897.8ms)
+wall=316.26 s maxrss=9659816 KB majflt=51490
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=116647 KB/s; peak cache=11372 MB
+=== mmap-random (09:18:41)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 52 tok in 52.04s (1.0 tok/s, cache hit 44.1%)
+[extensa] decode: 128 tok in 76.94s (1.66 tok/s | cache hit 46.5% | ple_io 100.7ms | miss_cpu 49529.6ms)
+wall=310.25 s maxrss=12664608 KB majflt=2861965
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=56025 KB/s; peak cache=11407 MB
+=== mmap-long (09:23:53)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=normal)
+[extensa] prefill: 146 tok in 80.78s (1.8 tok/s, cache hit 22.4%)
+[extensa] decode: 128 tok in 111.87s (1.14 tok/s | cache hit 54.9% | ple_io 232.3ms | miss_cpu 78915.7ms)
+wall=251.50 s maxrss=10711980 KB majflt=23265
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=139648 KB/s; peak cache=11231 MB
+=== mmap-dflash (09:28:06)
+
+[exited with code 15]
+
+##### console of benchmark batch by3recqfz
+=== mmap-default (09:29:00)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 52 tok in 52.51s (1.0 tok/s, cache hit 44.7%)
+[extensa] decode: 128 tok in 88.03s (1.45 tok/s | cache hit 46.2% | ple_io 102.3ms | miss_cpu 58322.2ms)
+wall=168.55 s maxrss=12669908 KB majflt=2518014
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=104491 KB/s; peak cache=11350 MB
+=== mmap-long-random (09:31:51)
+
+[exited with code 15]
+
+##### console of benchmark batch boktolxku
+=== mmap-long-random (09:43:29)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 146 tok in 19.90s (7.3 tok/s, cache hit 27.4%)
+[extensa] decode: 128 tok in 74.20s (1.73 tok/s | cache hit 52.1% | ple_io 118.3ms | miss_cpu 46726.0ms)
+wall=122.12 s maxrss=12669280 KB majflt=444073
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=149147 KB/s; peak cache=11203 MB
+=== mmap-default (09:45:32)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 52 tok in 53.79s (1.0 tok/s, cache hit 44.8%)
+[extensa] decode: 128 tok in 74.90s (1.71 tok/s | cache hit 46.6% | ple_io 97.5ms | miss_cpu 47400.2ms)
+wall=178.40 s maxrss=12678448 KB majflt=2528681
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=96735 KB/s; peak cache=11398 MB
+=== mmap-normal (09:48:33)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=normal)
+[extensa] prefill: 52 tok in 60.62s (0.9 tok/s, cache hit 45.0%)
+[extensa] decode: 128 tok in 149.34s (0.86 tok/s | cache hit 45.9% | ple_io 125.5ms | miss_cpu 109984.0ms)
+wall=253.50 s maxrss=9753992 KB majflt=53684
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=133431 KB/s; peak cache=11411 MB
+=== mmap-dflash-random (09:52:49)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 52 tok in 56.02s (0.9 tok/s, cache hit 41.0%)
+[extensa] decode: 128 tok in 73.74s (1.74 tok/s | cache hit 35.4% | ple_io 83.4ms | miss_cpu 62965.4ms) | dflash2=5.77 tok/round (accept 80.2%, 22 rounds)
+[dflash2 ms/round] draft=56.14 verify=3292.41 rollback=0.41 commit=0.40 total=3349.36
+[verify  ms/round] hc=61.55 gdn=113.41 qsa=32.17 moe_all=2978.58 lm_head=42.82 ple_gpu=2.44 miss_cpu=2862.07 decode_hit=35.4%
+wall=183.15 s maxrss=12716236 KB majflt=2671583
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=100111 KB/s; peak cache=11343 MB
+=== ram-default (09:55:54)
+exit=1
+load error: insufficient host memory for offloaded NVFP4 experts: need ~17.82 GiB (32 GB RAM recommended for 8 GB GPUs; detected 12.67 GiB RAM + 0.00 GiB free swap); or pass --expert-store mmap to page experts from a one-time 16.88 GiB cach
+wall=8.22 s maxrss=371540 KB majflt=1480
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=49370 KB/s; peak cache=478 MB
+=== ram-long (09:56:03)
+exit=1
+load error: insufficient host memory for offloaded NVFP4 experts: need ~17.82 GiB (32 GB RAM recommended for 8 GB GPUs; detected 12.67 GiB RAM + 0.00 GiB free swap); or pass --expert-store mmap to page experts from a one-time 16.88 GiB cach
+wall=2.71 s maxrss=371796 KB majflt=1480
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=109020 KB/s; peak cache=430 MB
+=== mmap-default (09:56:06)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 52 tok in 55.48s (0.9 tok/s, cache hit 45.0%)
+[extensa] decode: 128 tok in 77.16s (1.66 tok/s | cache hit 46.0% | ple_io 102.3ms | miss_cpu 49302.7ms)
+wall=165.39 s maxrss=12691208 KB majflt=2534296
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=104619 KB/s; peak cache=11338 MB
+=== ram-default (09:58:55)
+exit=1
+load error: insufficient host memory for offloaded NVFP4 experts: need ~17.82 GiB (32 GB RAM recommended for 8 GB GPUs; detected 12.67 GiB RAM + 0.00 GiB free swap); or pass --expert-store mmap to page experts from a one-time 16.88 GiB cach
+wall=6.90 s maxrss=372032 KB majflt=1480
+swap-in avg=0 KB/s peak=0 KB/s; swap-out avg=0 KB/s; peak swap used=0 MB; file+swap read avg=54660 KB/s; peak cache=426 MB
+GEN_DONE
+
+[exited with code 0]
+
+##### console of benchmark batch b999axpnz
+=== ram-default (09:59:08)
+exit=0
+[extensa] hint: the expert arena does not fit in RAM and will swap. --expert-store mmap (EXTENSA_EXPERT_STORE=mmap) pages experts from a one-time 16.88 GiB cache file instead.
+[extensa] prefill: 52 tok in 96.19s (0.5 tok/s, cache hit 45.1%)
+[extensa] decode: 128 tok in 117.91s (1.09 tok/s | cache hit 46.7% | ple_io 204.2ms | miss_cpu 82646.9ms)
+wall=486.93 s maxrss=12797632 KB majflt=478364
+swap-in avg=11284 KB/s peak=80152 KB/s; swap-out avg=34573 KB/s; peak swap used=10771 MB; file+swap read avg=64951 KB/s; peak cache=5849 MB
+=== ram-long (10:07:18)
+exit=0
+[extensa] hint: the expert arena does not fit in RAM and will swap. --expert-store mmap (EXTENSA_EXPERT_STORE=mmap) pages experts from a one-time 16.88 GiB cache file instead.
+[extensa] prefill: 146 tok in 166.81s (0.9 tok/s, cache hit 26.6%)
+[extensa] decode: 128 tok in 56.59s (2.26 tok/s | cache hit 51.5% | ple_io 127.3ms | miss_cpu 37979.4ms)
+wall=519.64 s maxrss=12782656 KB majflt=366448
+swap-in avg=17151 KB/s peak=73358 KB/s; swap-out avg=36953 KB/s; peak swap used=10223 MB; file+swap read avg=73270 KB/s; peak cache=5538 MB
+GEN_DONE
+
+[exited with code 0]
+
+##### console of benchmark batch bx9kmqec9
+NAME     TYPE      SIZE USED PRIO
+/dev/sdc partition  16G  46M   -2
+=== logits-mmap-a 10:16:19
+[extensa] dumped 29 logit rows (248320 floats each) to /root/runs/mmap/logits-mmap-a.f32 (slots=649)
+wall=85.17 s
+=== logits-mmap-b 10:17:44
+[extensa] dumped 29 logit rows (248320 floats each) to /root/runs/mmap/logits-mmap-b.f32 (slots=649)
+wall=77.80 s
+=== logits-ram-a 10:19:03
+[extensa] dumped 29 logit rows (248320 floats each) to /root/runs/mmap/logits-ram-a.f32 (slots=649)
+wall=281.31 s
+logits-mmap-a.f32 vs logits-mmap-b.f32: rows=29 bit-identical=True identical_rows=29/29 argmax_agree=29/29 max_abs_diff=0
+logits-mmap-a.f32 vs logits-ram-a.f32: rows=29 bit-identical=True identical_rows=29/29 argmax_agree=29/29 max_abs_diff=0
+logits-mmap-b.f32 vs logits-ram-a.f32: rows=29 bit-identical=True identical_rows=29/29 argmax_agree=29/29 max_abs_diff=0
+LOGITS_DONE
+=== mmap-default (10:23:55)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 52 tok in 56.03s (0.9 tok/s, cache hit 45.1%)
+[extensa] decode: 128 tok in 88.96s (1.44 tok/s | cache hit 46.9% | ple_io 104.2ms | miss_cpu 58806.7ms)
+wall=186.95 s maxrss=12605376 KB majflt=2532291
+swap-in avg=30 KB/s peak=2863 KB/s; swap-out avg=89 KB/s; peak swap used=0 MB; file+swap read avg=92621 KB/s; peak cache=11294 MB
+=== mmap-long-random (10:27:04)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 146 tok in 20.89s (7.0 tok/s, cache hit 29.0%)
+[extensa] decode: 128 tok in 37.41s (3.42 tok/s | cache hit 57.7% | ple_io 112.3ms | miss_cpu 20196.6ms)
+wall=109.90 s maxrss=12594840 KB majflt=331142
+swap-in avg=50 KB/s peak=2763 KB/s; swap-out avg=169 KB/s; peak swap used=5 MB; file+swap read avg=161974 KB/s; peak cache=11103 MB
+=== ram-long (10:28:56)
+exit=0
+[extensa] hint: the expert arena does not fit in RAM and will swap. --expert-store mmap (EXTENSA_EXPERT_STORE=mmap) pages experts from a one-time 16.88 GiB cache file instead.
+[extensa] prefill: 146 tok in 203.95s (0.7 tok/s, cache hit 31.6%)
+[extensa] decode: 128 tok in 51.80s (2.47 tok/s | cache hit 56.7% | ple_io 130.4ms | miss_cpu 31785.1ms)
+wall=546.97 s maxrss=12801368 KB majflt=378534
+swap-in avg=16342 KB/s peak=56920 KB/s; swap-out avg=33332 KB/s; peak swap used=8826 MB; file+swap read avg=68057 KB/s; peak cache=5535 MB
+=== mmap-long-random (10:38:06)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 146 tok in 22.59s (6.5 tok/s, cache hit 33.1%)
+[extensa] decode: 128 tok in 71.96s (1.78 tok/s | cache hit 54.1% | ple_io 124.4ms | miss_cpu 45441.4ms)
+wall=135.79 s maxrss=12581156 KB majflt=410289
+swap-in avg=56 KB/s peak=3771 KB/s; swap-out avg=169 KB/s; peak swap used=6 MB; file+swap read avg=132162 KB/s; peak cache=11096 MB
+=== mmap-default (10:40:23)
+exit=0
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] prefill: 52 tok in 57.95s (0.9 tok/s, cache hit 43.3%)
+[extensa] decode: 128 tok in 81.64s (1.57 tok/s | cache hit 45.6% | ple_io 106.7ms | miss_cpu 52977.1ms)
+wall=182.22 s maxrss=12614000 KB majflt=2552103
+swap-in avg=40 KB/s peak=3688 KB/s; swap-out avg=114 KB/s; peak swap used=2 MB; file+swap read avg=95082 KB/s; peak cache=11298 MB
+GEN_DONE
+NAME     TYPE      SIZE USED PRIO
+/dev/sdc partition  16G 1.8M   -2
+ROUND2_DONE
+
+[exited with code 0]
+

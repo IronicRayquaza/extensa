@@ -1,0 +1,5 @@
+**Three things to check:**
+
+1. **Fingerprint validation must be fail-closed.** If the fingerprint check silently falls through to loading weights from safetensors instead of aborting, a stale or corrupted cache file could serve wrong weights with no error surfaced to the caller.
+
+2. **The mmap lifetime must be tied to the model's ownership, not a raw pointer.** If the `mmap` region outlives the file descriptor or the backing file is truncated/unlinked while the mapping is live, reads return garbage or the process gets SIGBUS—especially dangerous on a path that is supposed to be the low-memory fallback

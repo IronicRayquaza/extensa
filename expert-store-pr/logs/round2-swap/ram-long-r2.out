@@ -1,0 +1,5 @@
+**Three things to check:**
+
+1. **Fingerprint validation must be fail-closed.** If the fingerprint check fails or the cache file is stale/corrupt, the code must refuse to map and fall back to the original shards or error out—never silently map mismatched weights, which would produce garbage output with no crash.
+
+2. **Read-only enforcement and page-fault safety under memory pressure.** Verify that the mmap uses `PROT_READ` (not writable), that the file cannot be truncated or replaced while mapped, and that the engine handles `SIGBUS` or equivalent on Linux when the backing file is modified or

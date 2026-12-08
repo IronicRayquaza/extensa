@@ -1,0 +1,15 @@
+```cpp
+#include <vector>
+#include <algorithm>
+
+std::vector<int> mergeSorted(const std::vector<int>& a, const std::vector<int>& b) {
+    std::vector<int> result;
+    result.reserve(a.size() + b.size());
+
+    std::merge(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(result));
+
+    return result;
+}
+```
+
+**Complexity:** The function runs in O(n + m) time, where n and m are the sizes of the two input vectors, because `std::merge` performs a single

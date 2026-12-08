@@ -1,0 +1,66 @@
+[extensa] removed stale partial expert store /tmp/extensa-expert-store-test-5838/.extensa-expert-store.bin.tmp.999999999
+[extensa] building expert store /tmp/extensa-expert-store-test-5838/.extensa-expert-store.bin (0.00 GiB, one-time)...
+[extensa]   expert store  50% (0.0 s)
+[extensa]   expert store 100% (0.0 s)
+[extensa] expert store ready in 0.0 s
+[PASS] json
+[PASS] tool_calling helpers (ordered JSON, schema typing, strict RFC 8259, token body)
+[PASS] tool_calling prompt parity + control IDs + tool result reordering
+[PASS] stop_sequence_filter_and_host_mem (MemTotal=12.7 GiB, MemAvail=12.0 GiB)
+[PASS] fp8_quant_gpu
+[PASS] expert_store_file_backed_arena (40 slots, build/validate/map/H2D parity)
+[PASS] stage1_f1_tiny_row_quant_guards (FP8, NVFP4-4/6, Q6_32 zero NaN/Inf on 1e-38/subnormal)
+[PASS] stage2_philox_host_device_parity (10000 tuples, 0 ULP diff)
+[PASS] stage2_topk_logprobs_dup_supp_guard (0 dups, lse=5.7934)
+[PASS] stage2_block_verify_exact_tvd (tok_tvd=0.0245 AL=2.572 | blk_tvd=0.0205 AL=2.647 | dup-q & EOS exact)
+[PASS] stage3_nvfp4_gate_up_swiglu_and_bf16_pair (swiglu_diff=0.00e+00, pair_diff=4.77e-06)
+[PASS] stage3_q6_lmhead_fused_argmax_topk (B=7 R=16384 K=64, 100% bit-exact IDs & val_diff=0.00e+00)
+[PASS] stage3_gdn_4cta_qsa_split2_dflash_swa_split2 (gdn=2.38e-07/0.00e+00, qsa=9.54e-06, swa=0.00e+00)
+[PASS] stage4_r4_gdn_immutable_conv_commit (accepted=1..8, 0.00e+00 bit-exact)
+[PASS] stage4_r4_ple_immutable_conv_commit (accepted=1..8, 0.00e+00 bit-exact)
+[PASS] stage4_r7_blas_borrowed_workspace (bind/gemm/detach clean)
+[PASS] stage5a_thp_pinned_arena (pinned=1 thp_reg=1)
+[PASS] stage5_cpu_determinism_and_device_moe_plan (cpu=0.00e+00x5, plan_diff=5.96e-08, all_miss=0)
+[PASS] stage6a_v16_immutable_conv_ple_commit (V=16, acc in {1,5,9,12,16}, 0.00e+00)
+[PASS] stage6b_vram_idx_pool_and_b16_select (B=16 & B=1, 100% exact cell IDs)
+[PASS] top3_vk_igpu_nvfp4_parity (skipped cleanly: no integrated Vulkan GPU with VK_EXT_external_memory_host)
+[PASS] top3_branching_tree_verify (PLE=0.00e+00, GDN_4CTA<1e-5, QSA_split2+compact=exact)
+[PASS] top3_radix_prefix_cache (6 branches, 17->7 unique KV pages dedup, leaf-LRU evict OK)
+[PASS] top3_json_schema_grammar (object+schema+enum+forced_literal, tok_forced=3)
+  [debug] gemv_fp8: ref[0]=2.1702 got[0]=2.2030 ref[1]=0.4700 got[1]=0.4188 max_abs_err=0.1206
+[PASS] gemv_bf16 (max_err=2.38e-06) + gemv_fp8 (max_abs=0.1206)
+  [debug] cublas_gemm_fp8_batch: b0(ref=2.2030 got=2.2217) b3(ref=3.8552 got=3.8310) max_diff=0.0522
+[PASS] cublas_gemm_fp8_batch (B=4, max_diff_vs_gemv=5.22e-02)
+[PASS] moe_router_top8 (exact top-8 IDs & renormalized weights)
+  [debug] cpu_nvfp4: ref[0]=-9.1716 cpu[0]=-9.2259 ref[1]=4.2516 cpu[1]=4.1175 max_abs=0.1342 max_rel=0.0315
+[PASS] nvfp4_experts_topk (gpu_err=3.81e-06, cpu_avx2_rel=0.0315)
+[PASS] ple_ngram_hash (EOS forward cut verified)
+[PASS] qsa_indexer_select + select_window (exact top-K blocks + tail cells)
+[PASS] gemv_fp8_batch TC (B=7, max_diff=1.24e-03)
+[PASS] dflash2_dyn_conv2 (max_diff=1.19e-07)
+[PASS] dflash2_topk_logprobs + candidate_path_cpu
+[PASS] nvfp4_experts_batch_grouped TC (B=6, max_diff=1.08e+00, rel=0.0002)
+[PASS] nvfp4_46_quant + gemv_nvfp4_batch TC (B=6, cos=0.99999)
+[PASS] hc_read_fused_fp8_batch Split-K TC (B=6, max_diff=9.34e-06)
+[PASS] hc_read_fused_q6_fp8_batch 4-SK Q6 + 2-tile up (B=6, max_diff=4.02e-05)
+[PASS] shared_expert_fused_fp8_batch TC (B=6, rel_out=0.00000, gate_diff=1.53e-05)
+[PASS] gdn_commit_all_layers 4-CTA/head FP32 (NL=2, ACC=5, max_diff=0.00e+00)
+[PASS] cpu_nvfp4 Bias-12 + 4-row ILP grouped_misses (B=6, rel_l2=0.0193)
+[PASS] Q6_32 TC vs BF16 & FP8 (B=6, q6_rel=0.01117 vs fp8_rel=0.01668, b1_diff=1.50e-03, gemm_rel=0.00236)
+[PASS] phase8_elastic_paged_kv (2060 tok, VRAM+MappedHost, sparse W=6, max_diff=0.00e+00)
+[PASS] phase9_gemv_q6_gather_batch (B=7, n_supp=37, max_diff=0.00e+00)
+[PASS] phase9_topk_dynamic_supplement (exact IDs, lp_diff=9.54e-07, empty-supp finite)
+[PASS] phase9_gpu_lazy_selector (7/7 exact token IDs, prob_diff=5.96e-08)
+[PASS] phase9b_argmax_and_topk64_batch (8 x 248320, exact ties & bit-exact top-64)
+[PASS] phase9b_qsa_gqa_window_parity (seq=135, W=6, max_diff=0.00e+00)
+[PASS] phase10_indexer_128k (32768 blks, W=8, 2047/2047 exact cells, 1.446 ms/layer -> 14.46 ms/10L)
+[PASS] phase10_ple_batched_window (B=24, 9-slot halo, max_diff=0.00e+00)
+[PASS] phase11_philox4x32_10 (10k draws, mean=0.5007, deterministic)
+[PASS] phase11_gpu_rep_penalty_batch (V=8, max_diff=0.00e+00)
+[PASS] phase11_replicate_embed_batch (V=8, max_diff=0.00e+00)
+[PASS] phase11_ple_verify_inline_snapshots (V=8, 7 snaps, max_diff=0.00e+00)
+[PASS] tokenizer_golden_qwen4 (36/36 exact IDs including <think> anti-injection)
+[PASS] safetensors_11_shards + io_uring_o_direct_parity (O_DIRECT=ON)
+[PASS] real_expert_store_parity (122880 ops, 16.88 GiB compared, pads zero)
+ALL EXTENSA UNIT TESTS PASSED!
+wall=179.47 s maxrss=735144 KB

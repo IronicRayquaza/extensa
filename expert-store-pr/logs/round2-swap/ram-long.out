@@ -1,0 +1,7 @@
+**Three things to check:**
+
+1. **Fingerprint validation must be fail-closed.** If the fingerprint check silently falls through to loading weights into RAM on mismatch, the exact OOM scenario this PR exists to prevent will still occur with no clear error message.
+
+2. **Correctness of the derived cache file's memory layout.** The offset arithmetic and stride calculations that map expert weights from the cache file into the inference kernel's expected tensor layout must be verified against the original safetensors shard format, including edge cases like partial last pages and non-power-of-two hidden dimensions.
+
+3. **Huge-page path must not regress

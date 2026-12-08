@@ -1,0 +1,7 @@
+[extensa] loading model from /opt/models/qwen4-35b-a3b-nvfp4 (ctx=8192, prompt=52 tok)...
+[extensa] expert store: mapped /opt/models/qwen4-35b-a3b-nvfp4/.extensa-expert-store.bin (16.88 GiB, reused, madvise=random)
+[extensa] ready: dense=31.67s, experts=0.15s, vram_cache=780/10240 slots (warm=780 in 109.15s)
+[extensa] prefill: 52 tok in 52.04s (1.0 tok/s, cache hit 44.1%)
+[extensa] decode: 128 tok in 76.94s (1.66 tok/s | cache hit 46.5% | ple_io 100.7ms | miss_cpu 49529.6ms)
+[profile ms/tok] hc=30.65 gdn=54.69 qsa=14.04 rtr+sh=21.01 miss_dma=0.00 moe_gpu=433.98 lm_head=22.06 ple_gpu=1.20 ple_io=0.79
+wall=310.25 s maxrss=12664608 KB majflt=2861965

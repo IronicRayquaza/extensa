@@ -1,0 +1,17 @@
+# Merging Two Sorted Vectors in C++20
+
+```cpp
+#include <vector>
+#include <algorithm>
+
+std::vector<int> mergeSortedVectors(const std::vector<int>& a, const std::vector<int>& b) {
+    std::vector<int> result;
+    result.reserve(a.size() + b.size());
+    std::ranges::merge(a, b, std::back_inserter(result));
+    return result;
+}
+```
+
+## How It Works
+
+- `std::ranges::merge` (introduced in C++20) takes two sorted ranges and produces a

@@ -1,0 +1,13 @@
+=== logits-mmap-a 10:16:19
+[extensa] dumped 29 logit rows (248320 floats each) to /root/runs/mmap/logits-mmap-a.f32 (slots=649)
+wall=85.17 s
+=== logits-mmap-b 10:17:44
+[extensa] dumped 29 logit rows (248320 floats each) to /root/runs/mmap/logits-mmap-b.f32 (slots=649)
+wall=77.80 s
+=== logits-ram-a 10:19:03
+[extensa] dumped 29 logit rows (248320 floats each) to /root/runs/mmap/logits-ram-a.f32 (slots=649)
+wall=281.31 s
+logits-mmap-a.f32 vs logits-mmap-b.f32: rows=29 bit-identical=True identical_rows=29/29 argmax_agree=29/29 max_abs_diff=0
+logits-mmap-a.f32 vs logits-ram-a.f32: rows=29 bit-identical=True identical_rows=29/29 argmax_agree=29/29 max_abs_diff=0
+logits-mmap-b.f32 vs logits-ram-a.f32: rows=29 bit-identical=True identical_rows=29/29 argmax_agree=29/29 max_abs_diff=0
+LOGITS_DONE

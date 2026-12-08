@@ -1,0 +1,7 @@
+**Three things to check:**
+
+1. **Fingerprint validation must be fail-closed.** If the fingerprint check silently falls through to loading weights into RAM on mismatch, the exact OOM scenario this PR exists to prevent will still occur with no clear error message.
+
+2. **Huge-page allocation must degrade gracefully.** If `madvise(MADV_HUGEPAGE)` or the equivalent fails (fragmented memory, cgroup limits, non-thp-enabled kernel), the code must not abort or silently fall back to a path that exhausts 16 GB.
+
+3. **Read-only mapping must be enforced at the
